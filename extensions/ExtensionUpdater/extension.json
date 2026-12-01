@@ -1,8 +1,8 @@
 {
   "id": "karinauts.tools.extension-updater",
   "name": "Extension Updater",
-  "version": "0.2.2",
-  "description": "Check and update Cove extensions from Gitea & GitHub manifest feeds, releases, and static ZIP URLs.",
+  "version": "0.3.0",
+  "description": "Check and update Cove extensions from a synced local .zip package cache, manifest feeds, releases, and static ZIP URLs.",
   "author": "Kari",
   "url": "https://gitea.tail971353.ts.net/gitea-admin/kari-downloads",
   "categories": [

@@ -33,6 +33,7 @@ public sealed record DiscoveredExtensionItem
     public IReadOnlyList<string>? Categories { get; init; }
     public string? Description { get; init; }
     public string DownloadUrl { get; init; } = string.Empty;
+    public string? FileName { get; init; }
     public string? Tag { get; init; }
     public string? Sha256 { get; init; }
     public string? UpdatedAt { get; init; }
@@ -45,6 +46,7 @@ public sealed record CheckSourcesResult(
 
 public sealed class ExtensionUpdaterService
 {
+    public const string DefaultLocalCacheDir = @"C:\Users\harls\Server\cove-data\extension-packages";
     public const string DefaultGiteaBaseUrl = "https://gitea.tail971353.ts.net";
     public const string DefaultFeedUrl =
         $"{DefaultGiteaBaseUrl}/gitea-admin/kari-downloads/releases/download/latest/latest-manifest.json";
@@ -87,7 +89,7 @@ public sealed class ExtensionUpdaterService
     private static HttpClient CreateDefaultHttpClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoveExtensionUpdater", "0.2.0"));
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoveExtensionUpdater", "0.3.0"));
         return client;
     }
 
@@ -95,42 +97,12 @@ public sealed class ExtensionUpdaterService
     [
         new ExtensionSourceEntry
         {
-            Id = "kari-downloads-feed",
-            Kind = "manifest-feed",
-            Label = "kari-downloads (Gitea)",
-            Url = DefaultFeedUrl,
-            Enabled = true,
-        },
-        new ExtensionSourceEntry
-        {
-            Id = "cove-librarian-feed",
-            Kind = "manifest-feed",
-            Label = "Cove Librarian (Gitea)",
-            Url = $"{DefaultGiteaBaseUrl}/gitea-admin/cove-librarian/releases/download/latest/latest-manifest.json",
-            Enabled = true,
-        },
-        new ExtensionSourceEntry
-        {
-            Id = "cove-apple-playback-feed",
-            Kind = "manifest-feed",
-            Label = "Cove Apple Playback (Gitea)",
-            Url = $"{DefaultGiteaBaseUrl}/gitea-admin/cove-apple-playback/releases/download/latest/latest-manifest.json",
-            Enabled = true,
-        },
-        new ExtensionSourceEntry
-        {
-            Id = "music-montage-app-feed",
-            Kind = "manifest-feed",
-            Label = "Music Montage (Gitea)",
-            Url = $"{DefaultGiteaBaseUrl}/gitea-admin/music-montage-app/releases/download/latest/latest-manifest.json",
-            Enabled = true,
-        },
-        new ExtensionSourceEntry
-        {
-            Id = "cove-ops-monitor-feed",
-            Kind = "manifest-feed",
-            Label = "Ops & Backups Monitor (Gitea)",
-            Url = $"{DefaultGiteaBaseUrl}/gitea-admin/cove-ops-monitor/releases/download/latest/latest-manifest.json",
+            Id = "local-extension-packages",
+            Kind = "local-cache",
+            Label = "Local Extension Packages Cache",
+            Url = Environment.GetEnvironmentVariable("COVE_EXTENSION_CACHE_DIR") is { Length: > 0 } envDir
+                ? envDir
+                : DefaultLocalCacheDir,
             Enabled = true,
         },
     ];
@@ -201,7 +173,12 @@ public sealed class ExtensionUpdaterService
         if (string.IsNullOrWhiteSpace(rawUrl))
             throw new ArgumentException("Source URL or GitHub owner/repo is required.");
 
-        if (kind == "github-release")
+        if (kind == "local-cache")
+        {
+            if (rawUrl.Contains("..", StringComparison.Ordinal) || !Path.IsPathRooted(rawUrl))
+                throw new ArgumentException($"Invalid local cache directory '{rawUrl}'. Expected an absolute folder path.");
+        }
+        else if (kind == "github-release")
         {
             var repoSlug = NormalizeGitHubRepo(rawUrl);
             if (!GitHubRepoSlugRegex.IsMatch(repoSlug) || repoSlug.Contains("..", StringComparison.Ordinal))
@@ -285,6 +262,9 @@ public sealed class ExtensionUpdaterService
             {
                 switch (NormalizeKind(source.Kind))
                 {
+                    case "local-cache":
+                        itemsBySource[idx] = await CheckLocalCacheAsync(source, ct);
+                        break;
                     case "manifest-feed":
                         itemsBySource[idx] = await CheckManifestFeedAsync(source, ct);
                         break;
@@ -423,6 +403,102 @@ public sealed class ExtensionUpdaterService
             fileName = "extension.zip";
 
         return (ms.ToArray(), fileName);
+    }
+
+    private static string ResolveSafeContainedPath(string rootDir, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) ||
+            fileName.Contains("..", StringComparison.Ordinal) ||
+            !string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"Invalid package filename '{fileName}'.");
+        }
+        var fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        var fullTarget = Path.GetFullPath(Path.Combine(fullRoot, fileName));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!fullTarget.StartsWith(fullRoot, cmp))
+            throw new UnauthorizedAccessException($"Path '{fileName}' escapes local cache directory.");
+        return fullTarget;
+    }
+
+    private async Task<List<DiscoveredExtensionItem>> CheckLocalCacheAsync(ExtensionSourceEntry source, CancellationToken ct)
+    {
+        if (!Directory.Exists(source.Url))
+            throw new DirectoryNotFoundException($"Local cache directory not found: '{source.Url}'.");
+
+        var manifestPath = ResolveSafeContainedPath(source.Url, "latest-manifest.json");
+        if (!File.Exists(manifestPath))
+            throw new FileNotFoundException($"Local cache manifest not found: '{manifestPath}'.");
+
+        var json = await File.ReadAllTextAsync(manifestPath, ct);
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var results = new List<DiscoveredExtensionItem>();
+
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("extensions", out var extsProp) &&
+            extsProp.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in extsProp.EnumerateObject())
+            {
+                var elem = prop.Value;
+                var id = GetString(elem, "id") ?? prop.Name;
+                var fileName = GetString(elem, "fileName") ?? $"{id}-latest.zip";
+                var zipPath = ResolveSafeContainedPath(source.Url, fileName);
+                var exists = File.Exists(zipPath);
+
+                results.Add(new DiscoveredExtensionItem
+                {
+                    SourceId = source.Id,
+                    SourceLabel = source.Label,
+                    SourceKind = "local-cache",
+                    ExtensionId = id,
+                    Name = GetString(elem, "name") ?? id,
+                    RemoteVersion = GetString(elem, "version"),
+                    MinCoveVersion = GetString(elem, "minCoveVersion"),
+                    Categories = GetStringList(elem, "categories"),
+                    Description = GetString(elem, "description"),
+                    DownloadUrl = $"local-cache://{source.Id}/{fileName}",
+                    FileName = fileName,
+                    Sha256 = GetString(elem, "sha256"),
+                    UpdatedAt = GetString(elem, "updatedAt"),
+                    Error = exists ? null : $"Cached package '{fileName}' not found on disk.",
+                });
+            }
+        }
+        else
+        {
+            throw new InvalidOperationException("Local cache latest-manifest.json must contain an 'extensions' object.");
+        }
+
+        return results;
+    }
+
+    public async Task<(byte[] Bytes, string FileName)> ReadLocalPackageBytesAsync(string sourceId, string fileName, CancellationToken ct = default)
+    {
+        if (!fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Only .zip package files can be loaded from local cache.");
+
+        var sources = await GetSourcesAsync(ct);
+        var source = sources.FirstOrDefault(s =>
+            s.Enabled &&
+            string.Equals(s.Id, sourceId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(NormalizeKind(s.Kind), "local-cache", StringComparison.OrdinalIgnoreCase));
+
+        if (source == null)
+            throw new InvalidOperationException($"Enabled local-cache source '{sourceId}' not found.");
+
+        var fullPath = ResolveSafeContainedPath(source.Url, fileName);
+        if (!File.Exists(fullPath))
+            throw new FileNotFoundException($"Cached extension package not found: '{fileName}'.");
+
+        var info = new FileInfo(fullPath);
+        if (info.Length > MaxZipInspectBytes)
+            throw new InvalidOperationException($"ZIP exceeds {MaxZipInspectBytes / (1024 * 1024)} MB limit.");
+
+        var bytes = await File.ReadAllBytesAsync(fullPath, ct);
+        return (bytes, Path.GetFileName(fullPath));
     }
 
     private async Task<List<DiscoveredExtensionItem>> CheckManifestFeedAsync(ExtensionSourceEntry source, CancellationToken ct)
@@ -783,6 +859,7 @@ public sealed class ExtensionUpdaterService
 
     public static string NormalizeKind(string? kind) => kind?.Trim().ToLowerInvariant() switch
     {
+        "local-cache" => "local-cache",
         "manifest-feed" => "manifest-feed",
         "gitea-release" => "gitea-release",
         "github-release" => "github-release",

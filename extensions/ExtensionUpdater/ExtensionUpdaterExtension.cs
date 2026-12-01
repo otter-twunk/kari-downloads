@@ -113,6 +113,21 @@ public sealed class ExtensionUpdaterExtension : CoveExtensionBase, IUIExtension,
                 return Results.BadRequest(new { message = ex.Message });
             }
         }).RequireCovePermission("extensions.install");
+
+        group.MapGet("/local-package", async ([FromQuery] string sourceId, [FromQuery] string fileName, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(sourceId) || string.IsNullOrWhiteSpace(fileName))
+                return Results.BadRequest(new { message = "sourceId and fileName are required." });
+            try
+            {
+                var (bytes, safeName) = await _service.ReadLocalPackageBytesAsync(sourceId, fileName, ct);
+                return Results.File(bytes, "application/zip", safeName);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+        }).RequireCovePermission("extensions.install");
     }
 }
 

@@ -17,7 +17,7 @@ import {
   Search,
 } from "@cove/runtime/lucide-react";
 
-type SourceKind = "manifest-feed" | "static-zip" | "gitea-release" | "github-release";
+type SourceKind = "local-cache" | "manifest-feed" | "static-zip" | "gitea-release" | "github-release";
 type StatusFilter = "all" | "updates" | "installed" | "available";
 type CategoryFilter = "all" | "downloaders" | "scrapers" | "tools";
 
@@ -43,6 +43,7 @@ interface DiscoveredItem {
   categories?: string[] | null;
   description?: string | null;
   downloadUrl: string;
+  fileName?: string | null;
   updatedAt?: string | null;
   error?: string | null;
 }
@@ -243,8 +244,33 @@ export function ExtensionUpdaterPage() {
     setUpdatingKey(itemKey);
     try {
       let res: Response;
+      const isLocalCache = item.sourceKind === "local-cache" || item.downloadUrl.startsWith("local-cache://");
       const isGiteaUrl = item.downloadUrl.toLowerCase().includes("gitea.tail971353.ts.net");
-      if (hasGiteaToken && isGiteaUrl) {
+      if (isLocalCache) {
+        const localFileName =
+          item.fileName ||
+          item.downloadUrl.split("/").pop() ||
+          `${item.extensionId || "extension"}-latest.zip`;
+        const localRes = await extensionFetch(
+          `/api/ext/extension-updater/local-package?sourceId=${encodeURIComponent(item.sourceId)}&fileName=${encodeURIComponent(localFileName)}`
+        );
+        if (!localRes.ok) {
+          const localErr = await localRes.json().catch(() => ({}));
+          setStatusLog((prev) => ({
+            ...prev,
+            [itemKey]: { ok: false, message: localErr.message || `Local package load failed (HTTP ${localRes.status})` },
+          }));
+          return false;
+        }
+        const blob = await localRes.blob();
+        const form = new FormData();
+        form.append("file", blob, localFileName);
+        form.append("trustUnverified", "true");
+        res = await extensionFetch("/api/extensions/install-from-zip", {
+          method: "POST",
+          body: form,
+        });
+      } else if (hasGiteaToken && isGiteaUrl) {
         const proxyRes = await extensionFetch("/api/ext/extension-updater/download-proxy", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -464,6 +490,7 @@ export function ExtensionUpdaterPage() {
                 className="w-full px-3 py-2 rounded-lg border text-sm"
                 style={{ background: "var(--bg-elevated)", borderColor: "var(--border-subtle)" }}
               >
+                <option value="local-cache">Local Package Cache Directory</option>
                 <option value="manifest-feed">Manifest JSON Feed</option>
                 <option value="gitea-release">Gitea Repo Release</option>
                 <option value="static-zip">Static ZIP URL</option>
@@ -479,7 +506,7 @@ export function ExtensionUpdaterPage() {
                 type="text"
                 value={newLabel}
                 onChange={(e) => setNewLabel(e.target.value)}
-                placeholder="e.g. External Plugin Name"
+                placeholder="e.g. Local Extension Packages Cache"
                 className="w-full px-3 py-2 rounded-lg border text-sm"
                 style={{ background: "var(--bg-elevated)", borderColor: "var(--border-subtle)" }}
               />
@@ -487,7 +514,9 @@ export function ExtensionUpdaterPage() {
 
             <div>
               <label className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
-                {newKind === "github-release"
+                {newKind === "local-cache"
+                  ? "Local Cache Folder Path"
+                  : newKind === "github-release"
                   ? "GitHub Repo (owner/repo or URL)"
                   : newKind === "gitea-release"
                   ? "Gitea Repo URL (https://host/owner/repo)"
@@ -499,7 +528,9 @@ export function ExtensionUpdaterPage() {
                 value={newUrl}
                 onChange={(e) => setNewUrl(e.target.value)}
                 placeholder={
-                  newKind === "github-release"
+                  newKind === "local-cache"
+                    ? "C:\\Users\\harls\\Server\\cove-data\\extension-packages"
+                    : newKind === "github-release"
                     ? "owner/repo"
                     : newKind === "gitea-release"
                     ? "https://gitea.tail971353.ts.net/gitea-admin/my-plugin"
@@ -565,7 +596,8 @@ export function ExtensionUpdaterPage() {
         </form>
       )}
 
-      {/* Gitea Auth Token Bar */}
+      {/* Gitea Auth Token Bar (only shown when a remote Gitea source is configured) */}
+      {sources.some((s) => s.kind !== "local-cache" && s.url.toLowerCase().includes("gitea.")) && (
       <div
         className="p-3 rounded-xl border flex flex-wrap items-center justify-between gap-3"
         style={{ background: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
@@ -613,6 +645,7 @@ export function ExtensionUpdaterPage() {
           )}
         </div>
       </div>
+      )}
 
       {/* Errors */}
       {checkErrors.length > 0 && (

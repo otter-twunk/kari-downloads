@@ -27,7 +27,7 @@ public sealed class ExtensionUpdaterTests
         var ui = extension.GetUIManifest();
         Assert.NotNull(ui);
         Assert.Contains(ui.Pages, p => p.ComponentName == "ExtensionUpdaterPage");
-        Assert.Equal("0.2.2", extension.Version);
+        Assert.Equal("0.3.0", extension.Version);
     }
 
     [Fact]
@@ -38,9 +38,9 @@ public sealed class ExtensionUpdaterTests
         service.AttachStore(store);
 
         var initial = await service.GetSourcesAsync();
-        Assert.Equal(5, initial.Count);
-        Assert.All(initial, s => Assert.Equal("manifest-feed", s.Kind));
-        Assert.Contains(initial, s => s.Url.Contains("gitea.tail971353.ts.net/gitea-admin/kari-downloads"));
+        Assert.Single(initial);
+        Assert.Equal("local-cache", initial[0].Kind);
+        Assert.Contains("extension-packages", initial[0].Url);
 
         var added = await service.UpsertSourceAsync(new ExtensionSourceEntry
         {
@@ -52,7 +52,7 @@ public sealed class ExtensionUpdaterTests
 
         Assert.Equal("ext-custom-zip", added.Id);
         var afterAdd = await service.GetSourcesAsync();
-        Assert.Equal(6, afterAdd.Count);
+        Assert.Equal(2, afterAdd.Count);
 
         // Reject invalid URLs or bad GitHub/Gitea repo slugs
         await Assert.ThrowsAsync<ArgumentException>(() => service.UpsertSourceAsync(new ExtensionSourceEntry
@@ -76,7 +76,7 @@ public sealed class ExtensionUpdaterTests
         var deleted = await service.DeleteSourceAsync("ext-custom-zip");
         Assert.True(deleted);
         var afterDelete = await service.GetSourcesAsync();
-        Assert.Equal(5, afterDelete.Count);
+        Assert.Single(afterDelete);
     }
 
     [Fact]
