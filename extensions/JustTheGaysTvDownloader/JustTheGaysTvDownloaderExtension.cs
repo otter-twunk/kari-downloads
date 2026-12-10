@@ -1252,34 +1252,10 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         }
     }
 
+    // Cove bundles FFmpeg in its instance folder but does not pass its ffmpegPath to extensions,
+    // so the old PATH-only lookup never found it on a native Windows install.
     public static string ResolveFfmpegPath(IConfiguration? configuration)
-    {
-        var configured = configuration?["ffmpegPath"]
-            ?? configuration?["Extensions:karinauts.downloaders.just-the-gays-tv:ffmpegPath"];
-        if (!string.IsNullOrWhiteSpace(configured) && (File.Exists(configured) || !configured.Contains(Path.DirectorySeparatorChar)))
-            return configured.Trim();
-
-        string[] candidates = OperatingSystem.IsWindows()
-            ? [
-                "ffmpeg.exe",
-                @"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
-                @"C:\ffmpeg\bin\ffmpeg.exe"
-              ]
-            : [
-                "ffmpeg",
-                "/opt/homebrew/bin/ffmpeg",
-                "/usr/local/bin/ffmpeg",
-                "/usr/bin/ffmpeg"
-              ];
-
-        foreach (var candidate in candidates)
-        {
-            if (Path.IsPathRooted(candidate) && File.Exists(candidate))
-                return candidate;
-        }
-
-        return "ffmpeg";
-    }
+        => FfmpegLocator.Resolve(configuration, "karinauts.downloaders.just-the-gays-tv");
 
     internal static bool IsFfmpegAvailable(string ffmpegBinary)
     {

@@ -63,7 +63,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 await semaphore.WaitAsync(ct);
                 try
                 {
-                    var urlMatches = await downloaderService.MatchUrlAsync(url, ct);
+                    var urlMatches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, ct), ct);
                     var best = SelectPreferredMatch(urlMatches);
                     results[index] = new
                     {

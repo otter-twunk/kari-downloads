@@ -22,6 +22,7 @@
   <ItemGroup>
     <Compile Include="..\..\extensions\Shared\DownloaderUtilities.cs" Link="Shared\DownloaderUtilities.cs" />
     <Compile Include="..\..\extensions\Shared\ScraperUtilities.cs" Link="Shared\ScraperUtilities.cs" />
+    <Compile Include="..\..\extensions\Shared\SiteRequestGate.cs" Link="Shared\SiteRequestGate.cs" />
   </ItemGroup>
 
   <ItemGroup>
