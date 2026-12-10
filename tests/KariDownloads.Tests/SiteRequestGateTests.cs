@@ -92,6 +92,53 @@ public sealed class SiteRequestGateTests : IDisposable
     }
 
     [Fact]
+    public async Task AutomatedTrafficBlockPage_BlocksHost()
+    {
+        var handler = new ScriptedHandler(_ => Html(
+            HttpStatusCode.Forbidden,
+            "<title>Access denied</title><h1>Request blocked</h1><p>Our security systems stopped this request. " +
+            "This can happen when traffic from your network, VPN or browser looks automated.</p>"));
+        using var client = new HttpClient(handler);
+
+        var ex = await Assert.ThrowsAsync<SiteRateLimitedException>(() =>
+            SiteRequestGate.FetchHtmlAsync(client, "https://justthegays.tv/video/a-b-q3b15", Interval, CancellationToken.None));
+
+        Assert.Equal("justthegays.tv", ex.Host);
+        Assert.Contains("automated traffic, HTTP 403", ex.Message);
+        await Assert.ThrowsAsync<SiteRateLimitedException>(() =>
+            SiteRequestGate.FetchHtmlAsync(client, "https://justthegays.tv/video/c-d-x1y2z", Interval, CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task CloudflareMitigatedResponse_BlocksHost()
+    {
+        var handler = new ScriptedHandler(_ =>
+        {
+            var response = Html(HttpStatusCode.Forbidden, "<title>Just a moment...</title>");
+            response.Headers.TryAddWithoutValidation("cf-mitigated", "challenge");
+            return response;
+        });
+        using var client = new HttpClient(handler);
+
+        var ex = await Assert.ThrowsAsync<SiteRateLimitedException>(() =>
+            SiteRequestGate.FetchHtmlAsync(client, "https://example.net/page", Interval, CancellationToken.None));
+
+        Assert.Contains("Cloudflare challenge, HTTP 403", ex.Message);
+    }
+
+    [Fact]
+    public async Task PlainForbidden_IsAnOrdinaryError()
+    {
+        var handler = new ScriptedHandler(_ => Html(HttpStatusCode.Forbidden, "<html>members only</html>"));
+        using var client = new HttpClient(handler);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            SiteRequestGate.FetchHtmlAsync(client, "https://example.com/private", Interval, CancellationToken.None));
+        Assert.False(SiteRequestGate.IsBlocked("https://example.com/"));
+    }
+
+    [Fact]
     public async Task OrdinaryErrorsAndSucuriPages_DoNotBlock()
     {
         var handler = new ScriptedHandler(request =>

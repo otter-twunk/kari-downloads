@@ -6,7 +6,8 @@ namespace KariDownloads.Shared;
 /// <summary>
 /// Paces requests to a site that rate-limits, and stops sending them once the site says to back off.
 /// Requests to one host run one at a time, at least <c>minInterval</c> apart. A 429, or a firewall
-/// challenge (Sucuri answers with a 307 or 403/503 page), blocks the host until its Retry-After expires
+/// challenge or block (a Sucuri 307 or 403/503 page, a Cloudflare cf-mitigated response, or
+/// justthegays.tv's "looks automated" 403 page), blocks the host until its Retry-After expires
 /// (20 minutes when none is given); requests in that window fail at once without touching the network,
 /// because every refused request restarts the firewall's timer. Challenges are never answered.
 /// </summary>
@@ -112,6 +113,22 @@ internal static class SiteRequestGate
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
             reason = "HTTP 429 Too Many Requests";
+            return true;
+        }
+
+        // justthegays.tv's own firewall page: "Request blocked ... looks automated" (HTTP 403).
+        if (status == 403
+            && (body.Contains("looks automated", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("Request blocked", StringComparison.OrdinalIgnoreCase)))
+        {
+            reason = "the site's firewall blocked the request as automated traffic, HTTP 403";
+            return true;
+        }
+
+        // Cloudflare marks challenge and block responses with cf-mitigated.
+        if (response.Headers.Contains("cf-mitigated"))
+        {
+            reason = $"Cloudflare challenge, HTTP {status}";
             return true;
         }
 

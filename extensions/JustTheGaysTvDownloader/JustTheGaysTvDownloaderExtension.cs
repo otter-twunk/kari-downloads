@@ -995,14 +995,39 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         throw new InvalidOperationException($"Failed to fetch HLS manifest from {url} after 3 attempts: {lastEx?.Message}", lastEx);
     }
 
+    // justthegays.tv's firewall blocks clients that look automated; requests go through SiteRequestGate,
+    // which paces them and stops on a block instead of retrying into it.
+    internal static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
+
+    private static readonly IReadOnlyDictionary<string, string> BrowserDocumentHeaders = new Dictionary<string, string>
+    {
+        ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        ["sec-ch-ua"] = "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+        ["sec-ch-ua-mobile"] = "?0",
+        ["sec-ch-ua-platform"] = "\"macOS\"",
+        ["sec-fetch-dest"] = "document",
+        ["sec-fetch-mode"] = "navigate",
+        ["sec-fetch-site"] = "none",
+        ["upgrade-insecure-requests"] = "1"
+    };
+
     private static async Task<string> FetchHtmlWithRetryAsync(
         HttpClient client,
         string url,
         CancellationToken ct,
         IReadOnlyDictionary<string, string>? headers = null)
     {
+        var merged = new Dictionary<string, string>(BrowserDocumentHeaders, StringComparer.OrdinalIgnoreCase);
+        if (headers != null)
+        {
+            foreach (var (k, v) in headers)
+                merged[k] = v;
+        }
+
         Exception? lastEx = null;
 
+        // Only server errors and dropped connections are retried. A 429 or a firewall block stops the
+        // host in SiteRequestGate (SiteRateLimitedException propagates), and other 4xx answers are final.
         for (var attempt = 1; attempt <= 3; attempt++)
         {
             ct.ThrowIfCancellationRequested();
@@ -1015,40 +1040,13 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
-                request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-                request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
-                request.Headers.TryAddWithoutValidation("sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"");
-                request.Headers.TryAddWithoutValidation("sec-ch-ua-mobile", "?0");
-                request.Headers.TryAddWithoutValidation("sec-ch-ua-platform", "\"macOS\"");
-                request.Headers.TryAddWithoutValidation("sec-fetch-dest", "document");
-                request.Headers.TryAddWithoutValidation("sec-fetch-mode", "navigate");
-                request.Headers.TryAddWithoutValidation("sec-fetch-site", "none");
-                request.Headers.TryAddWithoutValidation("upgrade-insecure-requests", "1");
-
-                if (headers != null)
-                {
-                    foreach (var (k, v) in headers)
-                        request.Headers.TryAddWithoutValidation(k, v);
-                }
-
-                using var response = await client.SendAsync(request, ct);
-
-                if (response.StatusCode == HttpStatusCode.TooManyRequests)
-                {
-                    var retryAfter = response.Headers.RetryAfter?.Delta?.TotalSeconds ?? 2.0;
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(retryAfter, 8.0)), ct);
-                    continue;
-                }
-
-                if ((int)response.StatusCode is >= 500 and <= 504)
-                    continue;
-
-                response.EnsureSuccessStatusCode();
-                return await response.Content.ReadAsStringAsync(ct);
+                return await SiteRequestGate.FetchHtmlAsync(client, url, SiteRequestInterval, ct, merged);
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or TimeoutException)
+            catch (HttpRequestException ex) when (ex.StatusCode is null || (int)ex.StatusCode >= 500)
+            {
+                lastEx = ex;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
             {
                 lastEx = ex;
             }
