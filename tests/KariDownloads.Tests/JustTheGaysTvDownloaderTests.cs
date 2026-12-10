@@ -334,4 +334,90 @@ public sealed class JustTheGaysTvDownloaderTests
             ["-analyzeduration", "30000000", "-probesize", "50000000", "-map", "0:v:0", "-map", "0:a?"],
             args);
     }
+
+    private const string LockdownPageUrl = "https://justthegays.tv/video/alex-doe-fucks-sam-roe-8vztd";
+
+    private static string BuildLockdownEraHtml(string lockdownValue) => $$$"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+            <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"VideoObject","name":"Alex Doe fucks Sam Roe","thumbnailUrl":"https://cdn.gff.network/019e29e2-b76a-7285-88b5-d929640e5166/thumbnails/2026/11/alex-doe-fucks-sam-roe-8vztd-bdd603f2.jpg","uploadDate":"2026-11-18T11:07:53.497Z","duration":"PT22M7S","contentUrl":"https://justthegays.tv/play/alex-doe-fucks-sam-roe-8vztd/manifest","embedUrl":"https://justthegays.tv/embed/alex-doe-fucks-sam-roe-8vztd","actor":[{"@type":"Person","name":"Alex Doe"},{"@type":"Person","name":"Sam Roe"}]}
+            </script>
+            <meta property="og:video" content="https://justthegays.tv/embed/alex-doe-fucks-sam-roe-8vztd"/>
+        </head>
+        <body>
+            <script>
+                __sveltekit_12bgnzq = {
+                    env: {"PUBLIC_PLAYBACK_LOCKDOWN":"{{{lockdownValue}}}"},
+                    data: [{type:"data",data:{}},{type:"data",data:{video:{id:"1794994975140-fq1ouxg",slug:"alex-doe-fucks-sam-roe-8vztd",title:"Alex Doe fucks Sam Roe",jtg_title:"Alex Doe fucks Sam Roe",duration:1327,thumbnail:"2026/11/alex-doe-fucks-sam-roe-8vztd-bdd603f2.avif",url:"2026/11/alex-doe-fucks-sam-roe-8vztd-c42c6bd9.mp4",webm:"2026/11/alex-doe-fucks-sam-roe-8vztd-c42c6bd9/preview.webm",cdn:null,upload_date:"2026-11-18T11:07:53.497Z",has720P:false,has1080P:false,categories:[{id:"anal",name:"Anal"}],performers:[{id:"alex-doe",name:"Alex Doe",slug:"alex-doe-76"},{id:"sam-roe",name:"Sam Roe",slug:"sam-roe-19"}]},inQuickies:false,related:[]}}]
+                };
+            </script>
+        </body>
+        </html>
+        """;
+
+    [Fact]
+    public async Task JustTheGaysTv_PlaybackLockdown_FailsClearlyWithoutFetchingGatedManifest()
+    {
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(LockdownPageUrl, BuildLockdownEraHtml("true"));
+
+        var extension = new JustTheGaysTvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var match = await extension.MatchAsync(LockdownPageUrl, CancellationToken.None);
+        Assert.NotNull(match);
+        Assert.Equal("Alex Doe fucks Sam Roe", match.Label);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(
+            new DownloaderRequest(
+                JustTheGaysTvDownloaderExtension.PrimaryDownloaderId,
+                LockdownPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["justthegays.tv", "cdn.gff.network"])),
+            harness,
+            CancellationToken.None));
+
+        Assert.Contains("playback lockdown", ex.Message);
+        Assert.Contains("/play/alex-doe-fucks-sam-roe-8vztd/manifest", ex.Message);
+        Assert.DoesNotContain(harness.ProgressUpdates, p => p.Progress > 5.0);
+    }
+
+    [Fact]
+    public async Task JustTheGaysTv_NoLockdown_UsesPublicCdnHlsInsteadOfGatedManifest()
+    {
+        const string publicM3u8Url = "https://cdn.gff.network/019e29e2-b76a-7285-88b5-d929640e5166/videos/2026/11/alex-doe-fucks-sam-roe-8vztd-c42c6bd9/index.m3u8";
+        const string segUrl = "https://cache-slc-fbs-01.gff.network/019e29e2-b76a-7285-88b5-d929640e5166/videos/2026/11/alex-doe-fucks-sam-roe-8vztd-c42c6bd9/seg0.ts?expires=1796928410";
+        const string mediaM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:10.0,
+            https://cache-slc-fbs-01.gff.network/019e29e2-b76a-7285-88b5-d929640e5166/videos/2026/11/alex-doe-fucks-sam-roe-8vztd-c42c6bd9/seg0.ts?expires=1796928410
+            #EXT-X-ENDLIST
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(LockdownPageUrl, BuildLockdownEraHtml("false"))
+            .MapHtml(publicM3u8Url, mediaM3u8)
+            .MapBytes(segUrl, Encoding.ASCII.GetBytes("SEGMENT_ZERO_DATA"), "video/mp2t");
+
+        var extension = new JustTheGaysTvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                JustTheGaysTvDownloaderExtension.PrimaryDownloaderId,
+                LockdownPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["justthegays.tv", "cdn.gff.network", "cache-slc-fbs-01.gff.network"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("Alex Doe fucks Sam Roe.mp4", result.OriginalFilename);
+        Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
+        Assert.Equal(["Alex Doe", "Sam Roe"], result.InlineVideoMetadata!.PerformerNames);
+    }
 }

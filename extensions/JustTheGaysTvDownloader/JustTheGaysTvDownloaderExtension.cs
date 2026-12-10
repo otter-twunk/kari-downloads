@@ -38,6 +38,16 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         @"video:\{(?<video>.*?)\},(?:inQuickies|related):",
         RegexOptions.Singleline | RegexOptions.Compiled);
 
+    // The site's SvelteKit env flag. When "true" the player only offers the gated
+    // https://justthegays.tv/play/<slug>/manifest endpoint, which refuses non-player clients.
+    private static readonly Regex TvPlaybackLockdownRegex = new(
+        @"PUBLIC_PLAYBACK_LOCKDOWN\\?""\s*:\s*\\?""true\\?""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex TvCdnBucketRegex = new(
+        @"https://cdn\.gff\.network/(?<bucket>[0-9a-fA-F][0-9a-fA-F-]{7,})/",
+        RegexOptions.Compiled);
+
     private static readonly Regex TvBootstrapClipRegex = new(
         @"clip:\{(?<clip>.*?)\},(?:siblings|pindex|related|uses):",
         RegexOptions.Singleline | RegexOptions.Compiled);
@@ -143,6 +153,15 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         var client = CreateHttpClient(host);
         var normalizedUrl = NormalizeSupportedUrl(request.Url);
         var pageInfo = await InspectPageAsync(normalizedUrl, client, ct);
+
+        if (pageInfo.PlaybackLocked)
+        {
+            throw new InvalidOperationException(
+                "JustTheGays.tv only offers this video through its protected player " +
+                $"({pageInfo.MediaUrl}), which refuses downloaders" +
+                (pageInfo.PlaybackLockdown ? " because the site's playback lockdown is switched on" : string.Empty) +
+                ". Nothing was downloaded; retry once the site serves the video publicly again.");
+        }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -327,11 +346,14 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
         var has720P = false;
         var has1080P = false;
+        string? videoFilePath = null;
 
         var bootstrapMatch = TvBootstrapVideoRegex.Match(html);
         if (bootstrapMatch.Success)
         {
             var videoBlock = bootstrapMatch.Groups["video"].Value;
+
+            videoFilePath = ExtractJsStringProperty(videoBlock, "url");
 
             title ??= ExtractJsStringProperty(videoBlock, "jtg_title")
                 ?? ExtractJsStringProperty(videoBlock, "title");
@@ -416,8 +438,16 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
             ?? DownloaderUtilities.ExtractMetaContent(html, "twitter:player:stream")
             ?? ExtractGenericMediaUrl(html, pageUrl);
 
+        // A justthegays.tv URL here is the gated /play/.../manifest or the /embed/ HTML page, never media.
+        // Without lockdown the site's own player streams <cdn>/videos/<file>/index.m3u8, so use that.
+        var playbackLockdown = TvPlaybackLockdownRegex.IsMatch(html);
+        if (!playbackLockdown && (string.IsNullOrWhiteSpace(mediaUrl) || IsSitePageUrl(mediaUrl)))
+            mediaUrl = BuildPublicHlsUrl(html, videoFilePath) ?? mediaUrl;
+
         if (string.IsNullOrWhiteSpace(mediaUrl))
             throw new InvalidOperationException($"Could not locate a video stream URL on {pageUrl}");
+
+        var playbackLocked = IsSitePageUrl(mediaUrl);
 
         if (performers.Count == 0)
         {
@@ -497,7 +527,9 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
             DurationSeconds: durationSeconds,
             PerformerNames: ScraperUtilities.DeduplicateStrings(performers),
             TagNames: ScraperUtilities.DeduplicateStrings(tags),
-            QualityOptions: qualityOptions);
+            QualityOptions: qualityOptions,
+            PlaybackLocked: playbackLocked,
+            PlaybackLockdown: playbackLockdown);
     }
 
     private async Task<string> DownloadHlsStreamAsync(
@@ -1457,5 +1489,27 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         double? DurationSeconds,
         List<string> PerformerNames,
         List<string> TagNames,
-        IReadOnlyList<DownloaderQualityOption>? QualityOptions);
+        IReadOnlyList<DownloaderQualityOption>? QualityOptions,
+        bool PlaybackLocked = false,
+        bool PlaybackLockdown = false);
+
+    private static bool IsSitePageUrl(string? url)
+    {
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && DownloaderUtilities.IsHost(uri, "justthegays.tv");
+    }
+
+    private static string? BuildPublicHlsUrl(string html, string? videoFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(videoFilePath)
+            || videoFilePath.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var bucketMatch = TvCdnBucketRegex.Match(html);
+        if (!bucketMatch.Success)
+            return null;
+
+        var path = Regex.Replace(videoFilePath.Trim().TrimStart('/'), @"\.mp4$", string.Empty, RegexOptions.IgnoreCase);
+        return $"https://cdn.gff.network/{bucketMatch.Groups["bucket"].Value}/videos/{path}/index.m3u8";
+    }
 }
