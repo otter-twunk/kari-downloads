@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Cove.Core.Auth;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 using Cove.Plugins;
@@ -19,7 +20,16 @@ internal static class AccessApiPolicy
 {
     public static IResult? EnsureAuthorized(HttpContext http, bool isMutation)
     {
-        if (http.User?.Identity?.IsAuthenticated != true)
+        var principalAccessor = http.RequestServices?.GetService<ICurrentPrincipalAccessor>();
+        var covePrincipal = principalAccessor?.Current;
+        var isCoveAuthenticated = covePrincipal is
+        {
+            Kind: PrincipalKind.User or PrincipalKind.ApiToken or PrincipalKind.System
+        };
+        var isAspNetAuthenticated = covePrincipal == null
+            && http.User?.Identity?.IsAuthenticated == true;
+
+        if (!isCoveAuthenticated && !isAspNetAuthenticated)
             return Results.Json(new { code = "AUTHENTICATION_REQUIRED" }, statusCode: StatusCodes.Status401Unauthorized);
 
         if (isMutation)
