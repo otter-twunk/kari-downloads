@@ -82,6 +82,19 @@ export interface PersistentQueueState {
   updatedAt?: string;
 }
 
+export interface RedactedSiteSession {
+  siteKey: string;
+  cookieNames: string[];
+  cookieCount: number;
+  userAgent?: string | null;
+  capturedAt: string;
+  expiresAt?: string | null;
+  isExpired: boolean;
+  barrierState: string;
+  barrierMessage?: string | null;
+  barrierRetryAt?: string | null;
+}
+
 const LOCAL_CACHE_KEY = "cove.batchDownloader.queue.v1";
 
 const EMPTY_QUEUE: PersistentQueueState = {
@@ -138,6 +151,7 @@ export function BatchDownloadPage() {
 
   // Persistent Download Queue State
   const [queueState, setQueueState] = useState<PersistentQueueState>(loadCachedQueue);
+  const [sessions, setSessions] = useState<RedactedSiteSession[]>([]);
   const [submitSummary, setSubmitSummary] = useState<{
     queued: number;
     skipped: Array<{ url: string; reason: string }>;
@@ -149,6 +163,19 @@ export function BatchDownloadPage() {
       window.localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(next));
     } catch {
       // ignore storage errors
+    }
+  }, []);
+
+  const fetchSessions = useCallback(async () => {
+    try {
+      const res = await extensionFetch("/api/ext/batch-downloader/sessions");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data?.sessions)) {
+        setSessions(data.sessions);
+      }
+    } catch {
+      // ignore transient fetch errors
     }
   }, []);
 
@@ -166,7 +193,8 @@ export function BatchDownloadPage() {
   // Initial load on mount
   useEffect(() => {
     void fetchQueueState();
-  }, [fetchQueueState]);
+    void fetchSessions();
+  }, [fetchQueueState, fetchSessions]);
 
   // Poll persistent queue while Running
   useEffect(() => {
@@ -176,10 +204,11 @@ export function BatchDownloadPage() {
 
     const interval = window.setInterval(() => {
       void fetchQueueState();
+      void fetchSessions();
     }, 1500);
 
     return () => window.clearInterval(interval);
-  }, [fetchQueueState, queueState.runnerStatus, queueState.runningCount]);
+  }, [fetchQueueState, fetchSessions, queueState.runnerStatus, queueState.runningCount]);
 
   // Extract URLs from raw text
   const extractedUrls = useMemo(() => {
@@ -405,6 +434,13 @@ export function BatchDownloadPage() {
           autoApplyMetadata,
           allowDuplicates,
           autoStart,
+          generate: {
+            thumbnails: genThumbnails,
+            previews: genPreviews,
+            sprites: genSprites,
+            phashes: genPhashes,
+            md5: genMd5,
+          },
         }),
       });
 
@@ -501,6 +537,15 @@ export function BatchDownloadPage() {
     if (res.ok) applyQueueState(await res.json());
   };
 
+  const handleDeleteSession = async (siteKey: string) => {
+    const res = await extensionFetch(`/api/ext/batch-downloader/sessions/${encodeURIComponent(siteKey)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      void fetchSessions();
+    }
+  };
+
   const processedQueueCount =
     queueState.completedCount + queueState.skippedCount + queueState.failedCount;
   const overallQueuePercent =
@@ -566,6 +611,39 @@ export function BatchDownloadPage() {
           </div>
         )}
       </div>
+
+      {/* Pushed Site Sessions (from Cove Downloader Helper) */}
+      {sessions.length > 0 && (
+        <div className="rounded-xl border border-border bg-card/60 px-4 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-medium text-muted mr-1">Site Sessions:</span>
+          {sessions.map((s) => {
+            const hasBarrier = s.barrierState && s.barrierState !== "READY";
+            const tone = s.isExpired || hasBarrier
+              ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+            return (
+              <span
+                key={s.siteKey}
+                title={s.barrierMessage || `${s.cookieCount} wanted cookie(s): ${s.cookieNames.join(", ")}`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${tone}`}
+              >
+                <span className="font-medium">{s.siteKey}</span>
+                <span className="opacity-80">
+                  {hasBarrier ? s.barrierState : s.isExpired ? "Expired" : `${s.cookieCount} cookies`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteSession(s.siteKey)}
+                  title={`Revoke ${s.siteKey} session`}
+                  className="ml-0.5 hover:text-foreground cursor-pointer"
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
 
       {/* Persistent Download Queue Panel */}
       {queueState.totalCount > 0 && (

@@ -47,7 +47,7 @@ return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
     ct);
 ```
 
-It finalizes the file and returns the result with `LocalPath` and `OriginalFilename` following any extension
+It finalizes the file, records `InlineVideoMetadata` in the `KariDownloadsBridge` cache (when `InlineVideoMetadata` is present) so `BatchDownloader` can fall back to it if no URL scraper matches, and returns the result with `LocalPath` and `OriginalFilename` following any extension
 change (e.g. `.ts` to `.mp4`). `LocalPath` may be a file name in `host.TempDirectory` or an absolute path; the
 same form comes back.
 
@@ -80,14 +80,14 @@ Also:
 
 | Downloader | Version | Notes |
 |---|---|---|
-| JustTheGays.com | 0.1.7 | The site serves MP4s with the index at the end; this is where the fix matters most |
-| JustTheGays.tv | 0.1.9 | Own HLS remux already writes faststart MP4; the step confirms it and fixes `.ts` fallbacks |
-| BoyfriendTV | 0.1.7 | Own HLS remux already writes faststart MP4; the step confirms it |
-| Gay0day | 0.1.4 | Direct download |
-| GayFappy | 0.1.3 | Video results only; gallery ZIPs are marked not video |
-| Gayporntube | 0.1.4 | Direct download |
-| Thisvid | 0.1.4 | Direct download |
-| X / Twitter | 0.1.3 | Video results only; photo and gallery results are marked not video |
+| JustTheGays.com | 0.1.8 | The site serves MP4s with the index at the end; this is where the fix matters most |
+| JustTheGays.tv | 0.1.10 | Own HLS remux already writes faststart MP4; the step confirms it and fixes `.ts` fallbacks |
+| BoyfriendTV | 0.1.8 | Own HLS remux already writes faststart MP4; the step confirms it |
+| Gay0day | 0.1.5 | Direct download |
+| GayFappy | 0.1.4 | Video results only; gallery ZIPs are marked not video |
+| Gayporntube | 0.1.5 | Direct download |
+| Thisvid | 0.1.5 | Direct download |
+| X / Twitter | 0.1.4 | Video results only; photo and gallery results are marked not video |
 
 ## Tests
 

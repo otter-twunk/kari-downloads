@@ -60,6 +60,8 @@ internal static class MediaFinalizer
         var fullPath = rooted ? result.LocalPath : System.IO.Path.Combine(host.TempDirectory, result.LocalPath);
 
         var finalized = await FinalizeVideoAsync(fullPath, ffmpegPath, host, ct);
+        if (result.InlineVideoMetadata is { } inlineMetadata)
+            await KariDownloadsBridge.RecordInlineVideoMetadataAsync(inlineMetadata, ct);
         host.ReportProgress(100.0, "Completed download.");
         if (string.Equals(finalized.Path, fullPath, StringComparison.OrdinalIgnoreCase))
             return result;

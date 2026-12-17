@@ -60,8 +60,10 @@ internal sealed class BoyfriendtvAuthHelper
             ["Referer"] = origin + "/"
         };
 
-        var cookie = await ResolveCookieAsync(client, targetUrl, origin, services, configuration, extensionId, extensionName, ct);
+        var (cookie, userAgent) = await ResolveSessionAsync(client, targetUrl, origin, services, configuration, extensionId, extensionName, ct);
         headers["Cookie"] = EnsureAgeVerifiedCookie(cookie);
+        if (!string.IsNullOrWhiteSpace(userAgent))
+            headers["User-Agent"] = userAgent;
         return headers;
     }
 
@@ -107,23 +109,32 @@ internal sealed class BoyfriendtvAuthHelper
     {
         if (IsCloudflareChallenge(statusCode, html))
         {
-            throw new InvalidOperationException(
-                $"BoyfriendTV returned a Cloudflare challenge for {url} (HTTP {(int)statusCode}). " +
-                "If this persists, sign in via your browser and paste your Cookie header into the extension's Cookie Header setting.");
+            var msg = $"BoyfriendTV returned a Cloudflare challenge for {url} (HTTP {(int)statusCode}). " +
+                "Open boyfriend.tv in your browser, pass the check, and click Push Session in Cove Downloader Helper.";
+            _ = KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.ChallengeRequired, msg, null, CancellationToken.None);
+            var ex = new InvalidOperationException(msg);
+            ex.Data["KariBarrier"] = SiteBarrierKind.ChallengeRequired.ToString();
+            throw ex;
         }
 
         if (statusCode == HttpStatusCode.Unauthorized || statusCode == HttpStatusCode.Forbidden)
         {
-            throw new InvalidOperationException(
-                $"BoyfriendTV denied access to {url} (HTTP {(int)statusCode}). " +
-                "Check the BoyfriendTV login on the Cove Downloads page. " + CookieInstructions);
+            var msg = $"BoyfriendTV denied access to {url} (HTTP {(int)statusCode}). " +
+                "Check the BoyfriendTV login on the Cove Downloads page or push a fresh session from your browser.";
+            _ = KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.LoginRequired, msg, null, CancellationToken.None);
+            var ex = new InvalidOperationException(msg);
+            ex.Data["KariBarrier"] = SiteBarrierKind.LoginRequired.ToString();
+            throw ex;
         }
 
         if (IsAgeVerificationOrLoginWall(html))
         {
-            throw new InvalidOperationException(
-                $"BoyfriendTV returned an age-verification or login wall for {url}. " +
-                "Videos are only served to signed-in, age-verified accounts. " + CookieInstructions);
+            var msg = $"BoyfriendTV returned an age-verification or login wall for {url}. " +
+                "Videos are only served to signed-in, age-verified accounts. Sign in via your browser and click Push Session.";
+            _ = KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.AgeConfirmationRequired, msg, null, CancellationToken.None);
+            var ex = new InvalidOperationException(msg);
+            ex.Data["KariBarrier"] = SiteBarrierKind.AgeConfirmationRequired.ToString();
+            throw ex;
         }
     }
 
@@ -248,7 +259,7 @@ internal sealed class BoyfriendtvAuthHelper
         }
     }
 
-    private async Task<string?> ResolveCookieAsync(
+    private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(
         HttpClient client,
         string targetUrl,
         string origin,
@@ -261,24 +272,29 @@ internal sealed class BoyfriendtvAuthHelper
         // 1. Explicit cookie setting in extension configuration takes precedence if set
         var configuredCookie = GetConfiguredCookie(configuration, extensionId, extensionName);
         if (!string.IsNullOrWhiteSpace(configuredCookie))
-            return configuredCookie;
+            return (configuredCookie, null);
 
-        // 2. Live Cove Downloader Credentials (Downloads page > site login entry)
+        // 2. Pushed browser session via Cove Downloader Helper / Session Vault
+        var pushed = await KariDownloadsBridge.TryGetSiteSessionAsync(targetUrl, ct);
+        if (pushed != null)
+            return (pushed.CookieHeader, pushed.UserAgent);
+
+        // 3. Live Cove Downloader Credentials (Downloads page > site login entry)
         var login = FindSiteLogin(services?.GetService<IDownloaderSiteLoginProvider>(), targetUrl);
         if (login == null)
-            return null;
+            return (null, null);
 
         // A browser Cookie header pasted into the Password field is used as-is. This is the
         // reliable path: BoyfriendTV's /login/ page sits behind a Cloudflare bot challenge.
         if (TryParseCookieHeader(login.Password, out var pastedCookie))
-            return pastedCookie;
+            return (pastedCookie, null);
 
         if (string.IsNullOrWhiteSpace(login.Password))
-            return null;
+            return (null, null);
 
         var credKey = $"{origin}|{login.Username}|{login.SavedAt?.Ticks ?? 0}|{login.Password.GetHashCode()}";
         if (_sessions.TryGetValue(credKey, out var cached) && cached.Expiry > DateTime.UtcNow)
-            return cached.CookieHeader;
+            return (cached.CookieHeader, null);
 
         if (_failedCredentials.TryGetValue(credKey, out var failure) && failure.RetryAfter > DateTime.UtcNow)
             throw new InvalidOperationException(failure.Message);
@@ -287,7 +303,7 @@ internal sealed class BoyfriendtvAuthHelper
         try
         {
             if (_sessions.TryGetValue(credKey, out cached) && cached.Expiry > DateTime.UtcNow)
-                return cached.CookieHeader;
+                return (cached.CookieHeader, null);
 
             if (_failedCredentials.TryGetValue(credKey, out failure) && failure.RetryAfter > DateTime.UtcNow)
                 throw new InvalidOperationException(failure.Message);
@@ -295,7 +311,7 @@ internal sealed class BoyfriendtvAuthHelper
             var sessionCookie = await PerformLoginAsync(client, origin, login, ct);
             _sessions[credKey] = new CachedSession(sessionCookie, DateTime.UtcNow.AddMinutes(30));
             _failedCredentials.TryRemove(credKey, out _);
-            return sessionCookie;
+            return (sessionCookie, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

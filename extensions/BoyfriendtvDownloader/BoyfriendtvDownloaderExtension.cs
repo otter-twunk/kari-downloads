@@ -75,6 +75,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -242,7 +243,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             _configuration,
             SafeExtensionId,
             SafeExtensionName,
-            DownloaderUtilities.DefaultUserAgent);
+            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
+                ? pushedUa
+                : DownloaderUtilities.DefaultUserAgent);
 
         using var response = await BoyfriendtvAuthHelper.SendWithRateLimitRetryAsync(
             client,
@@ -252,7 +255,10 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                 request.Headers.UserAgent.TryParseAdd(userAgent);
                 request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
                 foreach (var (key, value) in headers)
-                    request.Headers.TryAddWithoutValidation(key, value);
+                {
+                    if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
+                        request.Headers.TryAddWithoutValidation(key, value);
+                }
                 return request;
             },
             ct);
@@ -565,7 +571,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             _configuration,
             SafeExtensionId,
             SafeExtensionName,
-            DownloaderUtilities.DefaultUserAgent);
+            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
+                ? pushedUa
+                : DownloaderUtilities.DefaultUserAgent);
 
         var origin = BoyfriendtvAuthHelper.GetOrigin(pageUrl);
         var headerSb = new StringBuilder();
@@ -574,7 +582,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         headerSb.Append($"Referer: {pageUrl}\r\n");
         foreach (var (k, v) in headers)
         {
-            if (!k.Equals("Origin", StringComparison.OrdinalIgnoreCase) && !k.Equals("Referer", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(k, "User-Agent", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(k, "Origin", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(k, "Referer", StringComparison.OrdinalIgnoreCase))
                 headerSb.Append($"{k}: {v}\r\n");
         }
 

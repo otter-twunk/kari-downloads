@@ -1,8 +1,8 @@
 # AGENTS.md
 
-> Operational contract for autonomous agents (**Antigravity**, **Claude Code**, **Codex**) operating in **`kari-downloads`** (`/Users/kari/dev/kari-downloads`). Read this **before taking any action**.
+> Operational contract for autonomous agents (**Antigravity**, **Claude Code**, **Codex**) operating in **`kari-downloads`** (`C:\Users\harls\Server\cove-dev\kari-downloads`). Read this **before taking any action**.
 
-**Repo one-line:** Multi-extension repository for Kari's Cove desktop server plugins, tools, native UI extensions, media downloaders (`IDownloaderProvider`), and metadata scrapers (`IScraperProvider` and native YAML `scraper-pack` extensions), built against upstream `yourcove/cove` (`Cove.Sdk` / `Cove.Plugins` / `Cove.Core` `v1.7.0`) contracts.
+**Repo one-line:** Multi-extension repository for Kari's Cove desktop server plugins, tools, native UI extensions, media downloaders (`IDownloaderProvider`), and metadata scrapers (`IScraperProvider` and native YAML `scraper-pack` extensions), built against upstream `yourcove/cove` (`Cove.Sdk` / `Cove.Plugins` / `Cove.Core` `v1.8.0`) contracts.
 
 ---
 
@@ -81,6 +81,7 @@ This automatically generates the project/manifest under `extensions/<Name>/`, co
 - **Studio Fallback**: Always populate a sensible `StudioName` fallback on scraped scenes/galleries so imported items are attributable in Cove.
 - **Patch Version Bump on Every Release**: All extensions (downloaders, scrapers, UI, etc.) must receive a patch bump (`0.0.1`, e.g. `0.1.0` -> `0.1.1`) in `extension.json` whenever changes are made and a new release is created.
 - **Host-Provided Assemblies**: Never explicitly reference or copy-local `Cove.Sdk`, `Cove.Core`, `Cove.Plugins`, `Microsoft.EntityFrameworkCore*`, `Npgsql*`, or `Pgvector*` inside individual extension `.csproj` files — `Directory.Build.targets` wires them compile-only and strips them from publish output.
+- **Cross-Extension Sharing (`KariDownloadsBridge`)**: Because Cove loads each extension DLL into an isolated `AssemblyLoadContext`, cross-extension communication over `IExtensionServiceExchange` must use BCL delegates (such as `Func<string, string?, CancellationToken, Task<string?>>` with JSON payloads in `extensions/Shared/KariDownloadsBridge.cs`) rather than custom shared DTO types.
 
 ### Phase 4: Offline Fixture Testing
 Every compiled downloader and scraper must have unit tests in `tests/KariDownloads.Tests/<Name>Tests.cs` using `FakeDownloaderHost` (`tests/KariDownloads.Tests/Infrastructure/FakeDownloaderHost.cs`):
@@ -94,25 +95,28 @@ Before finishing any task, run:
 npm run verify
 ```
 
-All three stages must pass with **zero errors**:
+All four stages must pass with **zero errors**:
 1. `node scripts/validate-extension-repo.mjs` — validates `extensions/catalog.json`, every `extension.json`, setting/dependency schemas, and version floors.
-2. `dotnet test MultiExtensionTemplate.slnx -c Release` — runs all xUnit tests in `KariDownloads.Tests`.
-3. `node scripts/package-extension.mjs` — publishes Release builds, verifies zero leaked host DLLs, and packages `artifacts/packages/<id>-<version>.zip`.
+2. `node scripts/build-extension-ui.mjs` — bundles native UI extensions (`dist/bundle.js` + `dist/bundle.css`).
+3. `dotnet test MultiExtensionTemplate.slnx -c Release` — runs all xUnit tests in `KariDownloads.Tests`.
+4. `node scripts/package-extension.mjs` — publishes Release builds, verifies zero leaked host DLLs, and packages `artifacts/packages/<id>-<version>.zip`.
 
 ---
 
-## 2. Repository Map & Upstream References
+## 3. Repository Map & Upstream References
 
 ```text
 kari-downloads/
 ├── AGENTS.md                        # Primary agent operational contract
 ├── CLAUDE.md                        # Claude Code pointer & quick reference
-├── Directory.Build.props            # .NET 10 + Cove SDK/Core version wiring (1.7.0)
+├── Directory.Build.props            # .NET 10 + Cove SDK/Core version wiring (1.8.0)
 ├── Directory.Build.targets          # Compile-only Cove host contract wiring & DLL stripping
 ├── MultiExtensionTemplate.slnx      # .NET 10 XML solution file (.slnx)
 ├── extensions/
 │   ├── catalog.json                 # Single source of truth for all extensions & tag prefixes
 │   ├── Shared/                      # Shared C# helpers linked into extensions
+│   │   ├── KariDownloadsBridge.cs   # Cross-ALC BCL delegate bridge (HTML cache, metadata, sessions, barriers)
+│   │   ├── SiteRequestGate.cs       # Per-host pacing, firewall cooldowns & 2-min GET HTML cache
 │   │   ├── DownloaderUtilities.cs   # Streaming download, progress, gallery ZIP, HTML/meta helpers
 │   │   ├── ScraperUtilities.cs      # JSON-LD, OpenGraph, ISO date, code & HTML helpers
 │   │   ├── FfmpegLocator.cs         # Finds Cove's bundled FFmpeg
@@ -123,6 +127,7 @@ kari-downloads/
 │   └── KariDownloads.Tests/         # Offline xUnit test suite & FakeDownloaderHost harness
 ├── scripts/
 │   ├── new-extension.mjs            # Deterministic extension & test scaffolder
+│   ├── build-extension-ui.mjs       # Extension UI bundler (esbuild)
 │   ├── validate-extension-repo.mjs  # Catalog, manifest, and YAML scraper-pack validator
 │   └── package-extension.mjs        # Local Release packager & host-DLL leak verifier
 └── .agents/plugins/cove-extension-builder/
@@ -142,28 +147,18 @@ kari-downloads/
 
 ### Upstream Reference Repositories
 - **GitHub Organization**: `https://github.com/yourcove` (`cove`, `docs-site`, `cove-extensions-ui`, `AI.Extensions`, `recommendations`, `communitydownloaders`, `communityscrapers`, `officialextensionregistry`)
-- **Local Read-Only Checkouts** (when running on Kari's workstation):
-  - `/Users/kari/cove-dev/upstream/docs-site` (official Cove developer documentation)
-  - `/Users/kari/cove-dev/upstream/cove` (`Cove.Sdk`, `Cove.Plugins`, `Cove.Core` `v1.7.0`)
-  - `/Users/kari/cove-dev/upstream/cove-extensions-ui` (official UI extensions: `Audios`, `CustomHomePage`, `SceneAnalytics`)
-  - `/Users/kari/cove-dev/upstream/AI.Extensions` (official AI, background jobs & embedding extensions)
-  - `/Users/kari/cove-dev/upstream/recommendations` (official recommendation engines & custom list filters/sorts)
-  - `/Users/kari/cove-dev/upstream/communitydownloaders`
-  - `/Users/kari/cove-dev/upstream/communityscrapers`
-  - `/Users/kari/cove-dev/forks/cove-scraper-logic`
-  - `/Users/kari/dev/karinauts-cove-devops`
 
 ---
 
-## 3. Release & Deployment Rules
+## 4. Release & Deployment Rules
 
 - **Never push or tag a release without Kari's explicit approval.**
 - **Patch Version Bump on Every Release**: Every modified extension (downloaders, scrapers, UI, etc.) must receive a patch bump (`0.0.1`) in `extension.json` when a new release is prepared.
 - Release tags follow `<tagPrefix>v< MAJOR.MINOR.PATCH >` (e.g., `my-downloader/v0.1.1`), where `tagPrefix` matches `extensions/catalog.json` and the version matches the bumped `version` in `extension.json`.
-- Pushing a matching tag triggers `.github/workflows/build.yml` to build, package, and attach `<id>-<version>.zip` to a GitHub Release, which can be installed in Cove via **Extensions › Install from URL**.
+- Pushing a matching tag triggers `.gitea/workflows/build.yml` to build, package, and attach `<id>-<version>.zip` to a Gitea Release, which can be installed in Cove via **Extensions › Install from URL**.
 - **Static Rolling-Release URLs & `latest-manifest.json` Feed**:
   - Cove's `POST /api/extensions/install-from-url` expects one `extension.json` per ZIP archive and does not track direct URLs for future updates.
-  - Alongside versioned releases, `.github/workflows/build.yml` maintains a rolling `latest` release (`--latest=false` so it never overrides the repository's primary release) providing:
-    - **Per-extension static ZIP URL**: `https://github.com/otter-twunk/kari-downloads/releases/download/latest/<extensionId>-latest.zip`
-    - **Repo-wide static manifest feed URL**: `https://github.com/otter-twunk/kari-downloads/releases/download/latest/latest-manifest.json`
+  - Alongside versioned releases, `.gitea/workflows/build.yml` maintains a rolling `latest` release providing:
+    - **Per-extension static ZIP URL**: `<repo-url>/releases/download/latest/<extensionId>-latest.zip`
+    - **Repo-wide static manifest feed URL**: `<repo-url>/releases/download/latest/latest-manifest.json`
   - In-app updaters (such as `ExtensionUpdater`) query `latest-manifest.json`, compare versions against installed extensions (`GET /api/extensions`), and trigger one-click installs/updates without requiring replacement of Cove's primary `ExtensionRegistryBaseUrl`.

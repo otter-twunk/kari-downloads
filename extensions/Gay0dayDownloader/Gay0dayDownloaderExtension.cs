@@ -43,6 +43,7 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 

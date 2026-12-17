@@ -137,6 +137,7 @@ public sealed class JustTheGaysComScraperExtension : CoveExtensionBase, IScraper
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 

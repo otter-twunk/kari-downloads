@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace KariDownloads.Tests;
 
+[Collection("SiteRequestGate")]
 public sealed class JustTheGaysComDownloaderTests
 {
     [Theory]

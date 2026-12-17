@@ -1,8 +1,11 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cove.Core.DTOs;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 using Cove.Plugins;
+using KariDownloads.Shared;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BatchDownloader;
@@ -25,6 +28,11 @@ public sealed record BatchDownloadQueueItemDto
     public List<int>? PerformerIds { get; init; }
     public bool AutoApplyMetadata { get; init; } = true;
     public bool AllowDuplicates { get; init; }
+    public bool CreateMissingTags { get; init; } = true;
+    public bool CreateMissingPerformers { get; init; } = true;
+    public bool CreateMissingStudio { get; init; } = true;
+    public bool MarkOrganized { get; init; }
+    public bool HydratePerformers { get; init; }
     public string Status { get; init; } = "Pending"; // "Pending" | "Running" | "Completed" | "Skipped" | "Failed"
     public double Progress { get; init; }
     public string? StatusMessage { get; init; }
@@ -52,6 +60,8 @@ public sealed record BatchDownloadQueuePersistedState
 {
     public string RunnerStatus { get; init; } = "Idle";
     public bool FinishAfterCurrent { get; init; }
+    public BatchGenerateOptionsDto? PendingGenerateOptions { get; init; }
+    public List<int>? PendingGenerateVideoIds { get; init; }
     public List<BatchDownloadQueueItemDto> Items { get; init; } = [];
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
 }
@@ -83,6 +93,12 @@ public sealed class BatchDownloadQueueService
 {
     private const string StoreKey = "queue.v1";
 
+    public BatchDownloadQueueService() : this(null) { }
+    internal BatchDownloadQueueService(LoopbackCoveApiClient? loopbackClient)
+    {
+        _loopbackClient = loopbackClient ?? new LoopbackCoveApiClient();
+    }
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -106,6 +122,7 @@ public sealed class BatchDownloadQueueService
 
     private readonly SemaphoreSlim _stateLock = new(1, 1);
     private readonly Dictionary<string, ActiveItemExecution> _activeExecutions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LoopbackCoveApiClient _loopbackClient;
 
     private IExtensionStore? _store;
     private bool _hydrated;
@@ -113,6 +130,8 @@ public sealed class BatchDownloadQueueService
     private bool _finishAfterCurrent;
     private string? _activeJobId;
     private bool _workerLoopActive;
+    private BatchGenerateOptionsDto? _pendingGenerateOptions;
+    private List<int> _pendingGenerateVideoIds = [];
     private List<BatchDownloadQueueItemDto> _items = [];
 
     public void AttachStore(IExtensionStore store)
@@ -218,6 +237,11 @@ public sealed class BatchDownloadQueueService
                         PerformerIds = request.PerformerIds?.Where(id => id > 0).Distinct().ToList(),
                         AutoApplyMetadata = request.AutoApplyMetadata ?? true,
                         AllowDuplicates = request.AllowDuplicates ?? false,
+                        CreateMissingTags = request.CreateMissingTags ?? true,
+                        CreateMissingPerformers = request.CreateMissingPerformers ?? true,
+                        CreateMissingStudio = request.CreateMissingStudio ?? true,
+                        MarkOrganized = request.MarkOrganized ?? false,
+                        HydratePerformers = request.HydratePerformers ?? false,
                         Status = "Pending",
                         Progress = 0,
                         AddedAt = DateTimeOffset.UtcNow,
@@ -299,6 +323,11 @@ public sealed class BatchDownloadQueueService
                     PerformerIds = request.PerformerIds?.Where(id => id > 0).Distinct().ToList(),
                     AutoApplyMetadata = request.AutoApplyMetadata ?? true,
                     AllowDuplicates = request.AllowDuplicates ?? false,
+                    CreateMissingTags = request.CreateMissingTags ?? true,
+                    CreateMissingPerformers = request.CreateMissingPerformers ?? true,
+                    CreateMissingStudio = request.CreateMissingStudio ?? true,
+                    MarkOrganized = request.MarkOrganized ?? false,
+                    HydratePerformers = request.HydratePerformers ?? false,
                     Status = "Pending",
                     Progress = 0,
                     AddedAt = DateTimeOffset.UtcNow,
@@ -314,6 +343,8 @@ public sealed class BatchDownloadQueueService
         try
         {
             await EnsureHydratedUnlockedAsync(ct);
+            if (request.Generate is { HasAnyEnabled: true })
+                _pendingGenerateOptions = request.Generate;
 
             foreach (var candidate in preparedItems)
             {
@@ -837,6 +868,22 @@ public sealed class BatchDownloadQueueService
                         progress: itemProgress,
                         execution.Cts.Token);
 
+                    string? metadataNote = null;
+                    var finalEntityIdBeforeLock = result?.EntityId ?? entityId;
+                    if (result != null &&
+                        execution.Reason != ItemCancelReason.Skip &&
+                        nextItem.AutoApplyMetadata &&
+                        finalEntityIdBeforeLock.HasValue &&
+                        entityType == DownloaderEntity.Video)
+                    {
+                        metadataNote = await ApplyPostImportMetadataAsync(
+                            sp,
+                            nextItem,
+                            finalEntityIdBeforeLock.Value,
+                            itemProgress,
+                            execution.Cts.Token);
+                    }
+
                     await _stateLock.WaitAsync(CancellationToken.None);
                     try
                     {
@@ -866,15 +913,26 @@ public sealed class BatchDownloadQueueService
                             else
                             {
                                 var finalEntityId = result.EntityId ?? entityId;
+                                if (finalEntityId.HasValue &&
+                                    entityType == DownloaderEntity.Video &&
+                                    _pendingGenerateOptions is { HasAnyEnabled: true } &&
+                                    !_pendingGenerateVideoIds.Contains(finalEntityId.Value))
+                                {
+                                    _pendingGenerateVideoIds.Add(finalEntityId.Value);
+                                }
+
+                                var baseMsg = finalEntityId.HasValue
+                                    ? $"Imported into {entityType} #{finalEntityId.Value}"
+                                    : $"Imported {nextItem.Label}";
                                 _items[idx] = _items[idx] with
                                 {
                                     EntityId = finalEntityId,
                                     ImportedEntityId = finalEntityId,
                                     Status = "Completed",
                                     Progress = 100,
-                                    StatusMessage = finalEntityId.HasValue
-                                        ? $"Imported into {entityType} #{finalEntityId.Value}"
-                                        : $"Imported {nextItem.Label}",
+                                    StatusMessage = string.IsNullOrWhiteSpace(metadataNote)
+                                        ? baseMsg
+                                        : $"{baseMsg} ({metadataNote})",
                                     CompletedAt = DateTimeOffset.UtcNow,
                                 };
                             }
@@ -935,19 +993,34 @@ public sealed class BatchDownloadQueueService
                 }
                 catch (Exception ex)
                 {
+                    var isBarrier = IsBarrierException(ex);
                     await _stateLock.WaitAsync(CancellationToken.None);
                     try
                     {
                         var idx = _items.FindIndex(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
                         if (idx >= 0)
                         {
-                            _items[idx] = _items[idx] with
+                            if (isBarrier)
                             {
-                                Status = "Failed",
-                                Progress = 0,
-                                StatusMessage = ex.Message,
-                                CompletedAt = DateTimeOffset.UtcNow,
-                            };
+                                _items[idx] = _items[idx] with
+                                {
+                                    Status = "Pending",
+                                    Progress = 0,
+                                    StatusMessage = $"Paused — {ex.Message}",
+                                };
+                                _runnerStatus = "Paused";
+                                _finishAfterCurrent = false;
+                            }
+                            else
+                            {
+                                _items[idx] = _items[idx] with
+                                {
+                                    Status = "Failed",
+                                    Progress = 0,
+                                    StatusMessage = ex.Message,
+                                    CompletedAt = DateTimeOffset.UtcNow,
+                                };
+                            }
                             await PersistUnlockedAsync(CancellationToken.None);
                         }
                     }
@@ -955,6 +1028,9 @@ public sealed class BatchDownloadQueueService
                     {
                         _stateLock.Release();
                     }
+
+                    if (isBarrier)
+                        break;
                 }
                 finally
                 {
@@ -973,6 +1049,9 @@ public sealed class BatchDownloadQueueService
         }
         finally
         {
+            List<int>? genIds = null;
+            BatchGenerateOptionsDto? genOpts = null;
+
             await _stateLock.WaitAsync(CancellationToken.None);
             try
             {
@@ -982,6 +1061,13 @@ public sealed class BatchDownloadQueueService
                 {
                     _runnerStatus = "Idle";
                     _finishAfterCurrent = false;
+                    if (_pendingGenerateOptions is { HasAnyEnabled: true } && _pendingGenerateVideoIds.Count > 0)
+                    {
+                        genIds = [.. _pendingGenerateVideoIds];
+                        genOpts = _pendingGenerateOptions;
+                        _pendingGenerateVideoIds.Clear();
+                        _pendingGenerateOptions = null;
+                    }
                 }
                 await PersistUnlockedAsync(CancellationToken.None);
                 var snap = BuildStateSnapshotUnlocked();
@@ -991,7 +1077,253 @@ public sealed class BatchDownloadQueueService
             {
                 _stateLock.Release();
             }
+
+            await using var cleanupScope = scopeFactory.CreateAsyncScope();
+            if (genIds is { Count: > 0 } && genOpts != null)
+            {
+                try
+                {
+                    jobProgress?.Report(0.99, $"Triggering generation for {genIds.Count} video(s)...");
+                    await _loopbackClient.TriggerGenerateAsync(cleanupScope.ServiceProvider, genIds, genOpts, CancellationToken.None);
+                }
+                catch
+                {
+                    // Best-effort post-download generation; imported media is preserved
+                }
+            }
+
+            await _loopbackClient.RevokeActiveTokenAsync(cleanupScope.ServiceProvider);
         }
+    }
+
+    private static bool IsBarrierException(Exception ex)
+    {
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur.Data.Contains("KariBarrier") ||
+                cur.GetType().Name is "SiteRateLimitedException" or "SiteBarrierException")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal async Task<string?> ApplyPostImportMetadataAsync(
+        IServiceProvider sp,
+        BatchDownloadQueueItemDto item,
+        int videoId,
+        Cove.Core.Interfaces.IJobProgress? progress,
+        CancellationToken ct)
+    {
+        try
+        {
+            progress?.Report(99, "Applying metadata...");
+            var metaUrl = !string.IsNullOrWhiteSpace(item.SourceUrl) ? item.SourceUrl! : item.Url;
+
+            var (matchedScraper, applied, detail) = await _loopbackClient.TryApplyScraperMetadataAsync(
+                sp,
+                videoId,
+                metaUrl,
+                item.StudioId.HasValue,
+                item.CreateMissingTags,
+                item.CreateMissingPerformers,
+                item.CreateMissingStudio,
+                item.MarkOrganized,
+                item.HydratePerformers,
+                ct);
+
+            if (matchedScraper)
+                return applied ? $"scraped via {detail}" : $"metadata warning: {detail}";
+
+            var inline = await KariDownloadsBridge.TryGetInlineVideoMetadataAsync([metaUrl, item.Url, item.RawUrl], ct);
+            if (inline == null)
+                return null;
+
+            await ApplyInlineVideoMetadataAsync(sp, videoId, inline, item.StudioId.HasValue, ct);
+            return "applied inline metadata";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return $"metadata warning: {ex.Message}";
+        }
+    }
+
+    internal static async Task ApplyInlineVideoMetadataAsync(
+        IServiceProvider sp,
+        int videoId,
+        ScrapedVideoDto meta,
+        bool hasPreselectedStudio,
+        CancellationToken ct)
+    {
+        var videoRepo = sp.GetService<IVideoRepository>();
+        if (videoRepo == null)
+            return;
+
+        var video = await videoRepo.GetByIdWithRelationsAsync(videoId, ct);
+        if (video == null)
+            return;
+
+        var changed = false;
+
+        var primaryBasename = video.Files?.FirstOrDefault()?.Path;
+        if (!string.IsNullOrWhiteSpace(primaryBasename))
+            primaryBasename = Path.GetFileName(primaryBasename);
+
+        var titleBlankOrRaw = string.IsNullOrWhiteSpace(video.Title)
+            || (!string.IsNullOrEmpty(primaryBasename) &&
+                (string.Equals(video.Title.Trim(), primaryBasename, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(video.Title.Trim(), Path.GetFileNameWithoutExtension(primaryBasename), StringComparison.OrdinalIgnoreCase)));
+
+        if (titleBlankOrRaw && !string.IsNullOrWhiteSpace(meta.Title))
+        {
+            video.Title = meta.Title.Trim();
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(video.Details) && !string.IsNullOrWhiteSpace(meta.Details))
+        {
+            video.Details = meta.Details.Trim();
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(video.Code) && !string.IsNullOrWhiteSpace(meta.Code))
+        {
+            video.Code = meta.Code.Trim();
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(video.Director) && !string.IsNullOrWhiteSpace(meta.Director))
+        {
+            video.Director = meta.Director.Trim();
+            changed = true;
+        }
+
+        if (!video.Date.HasValue && !string.IsNullOrWhiteSpace(meta.Date) &&
+            DateOnly.TryParseExact(meta.Date.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedDate))
+        {
+            video.Date = parsedDate;
+            changed = true;
+        }
+
+        if (meta.Urls != null)
+        {
+            foreach (var u in meta.Urls.Where(x => !string.IsNullOrWhiteSpace(x)))
+            {
+                if (!video.Urls.Any(existing => string.Equals(existing.Url, u.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    video.Urls.Add(new VideoUrl { Url = u.Trim() });
+                    changed = true;
+                }
+            }
+        }
+
+        if (!hasPreselectedStudio && !video.StudioId.HasValue && !string.IsNullOrWhiteSpace(meta.StudioName))
+        {
+            var studioRepo = sp.GetService<IStudioRepository>();
+            if (studioRepo != null)
+            {
+                var studioName = meta.StudioName.Trim();
+                var existingStudios = await studioRepo.FindAsync(new StudioFilter { Name = studioName }, new FindFilter { PerPage = 10 }, ct);
+                var studio = existingStudios.Items.FirstOrDefault(s => string.Equals(s.Name, studioName, StringComparison.OrdinalIgnoreCase))
+                    ?? await studioRepo.AddAsync(new Studio { Name = studioName }, ct);
+                video.StudioId = studio.Id;
+                changed = true;
+            }
+        }
+
+        if (meta.TagNames is { Count: > 0 })
+        {
+            var tagRepo = sp.GetService<ITagRepository>();
+            if (tagRepo != null)
+            {
+                var cleanTags = meta.TagNames.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (cleanTags.Count > 0)
+                {
+                    var tags = await tagRepo.FindOrCreateByNamesAsync(cleanTags, ct);
+                    var currentTagIds = new HashSet<int>(video.TagIds);
+                    foreach (var tag in tags.Values)
+                    {
+                        if (currentTagIds.Add(tag.Id))
+                        {
+                            video.VideoTags.Add(new VideoTag { TagId = tag.Id });
+                            changed = true;
+                        }
+                    }
+                    video.TagIds = [.. currentTagIds];
+                }
+            }
+        }
+
+        if (meta.PerformerNames is { Count: > 0 })
+        {
+            var perfRepo = sp.GetService<IPerformerRepository>();
+            if (perfRepo != null)
+            {
+                var cleanNames = meta.PerformerNames.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (cleanNames.Count > 0)
+                {
+                    var existingPerformers = await perfRepo.FindByNamesOrRemoteIdsAsync(cleanNames, null, [], ct);
+                    var byName = existingPerformers
+                        .Where(p => !string.IsNullOrWhiteSpace(p.Name))
+                        .GroupBy(p => p.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+                    var currentPerfIds = new HashSet<int>(video.PerformerIds);
+                    foreach (var name in cleanNames)
+                    {
+                        if (!byName.TryGetValue(name, out var perf))
+                        {
+                            perf = await perfRepo.AddAsync(new Performer { Name = name }, ct);
+                            byName[name] = perf;
+                        }
+                        if (currentPerfIds.Add(perf.Id))
+                        {
+                            video.VideoPerformers.Add(new VideoPerformer { PerformerId = perf.Id });
+                            changed = true;
+                        }
+                    }
+                    video.PerformerIds = [.. currentPerfIds];
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(video.ImageBlobId) && !string.IsNullOrWhiteSpace(meta.ImageUrl))
+        {
+            var blobService = sp.GetService<IBlobService>();
+            var httpFactory = sp.GetService<IHttpClientFactory>();
+            if (blobService != null && httpFactory != null &&
+                Uri.TryCreate(meta.ImageUrl, UriKind.Absolute, out var imgUri) &&
+                (imgUri.Scheme == Uri.UriSchemeHttp || imgUri.Scheme == Uri.UriSchemeHttps))
+            {
+                try
+                {
+                    using var client = httpFactory.CreateClient("batch-downloader-cover");
+                    using var res = await client.GetAsync(imgUri, HttpCompletionOption.ResponseHeadersRead, ct);
+                    var mediaType = res.Content.Headers.ContentType?.MediaType;
+                    if (res.IsSuccessStatusCode &&
+                        !string.IsNullOrWhiteSpace(mediaType) &&
+                        mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
+                        (res.Content.Headers.ContentLength ?? 0) <= 10 * 1024 * 1024)
+                    {
+                        await using var stream = await res.Content.ReadAsStreamAsync(ct);
+                        video.ImageBlobId = await blobService.StoreBlobAsync(stream, mediaType, ct);
+                        changed = true;
+                    }
+                }
+                catch
+                {
+                    // Ignore cover fetch errors
+                }
+            }
+        }
+
+        if (changed)
+            await videoRepo.UpdateAsync(video, ct);
     }
 
     private async Task UpdateItemProgressAsync(string itemId, double rawProgress, string? message, int? entityId = null)
@@ -1094,6 +1426,8 @@ public sealed class BatchDownloadQueueService
                 ? "Paused"
                 : "Idle";
             _finishAfterCurrent = false;
+            _pendingGenerateOptions = persisted.PendingGenerateOptions;
+            _pendingGenerateVideoIds = persisted.PendingGenerateVideoIds ?? [];
         }
         catch
         {
@@ -1109,6 +1443,8 @@ public sealed class BatchDownloadQueueService
         {
             RunnerStatus = _runnerStatus,
             FinishAfterCurrent = _finishAfterCurrent,
+            PendingGenerateOptions = _pendingGenerateOptions,
+            PendingGenerateVideoIds = _pendingGenerateVideoIds.Count > 0 ? _pendingGenerateVideoIds : null,
             Items = _items,
             UpdatedAt = DateTimeOffset.UtcNow,
         };

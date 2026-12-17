@@ -12,4 +12,8 @@
     <Content Include="dist\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\KariDownloadsBridge.cs" Link="Shared\KariDownloadsBridge.cs" />
+  </ItemGroup>
+
 </Project>

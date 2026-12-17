@@ -71,6 +71,7 @@ public sealed class BoyfriendtvScraperExtension : CoveExtensionBase, IScraperPro
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -426,13 +427,18 @@ public sealed class BoyfriendtvScraperExtension : CoveExtensionBase, IScraperPro
             _configuration,
             SafeExtensionId,
             SafeExtensionName,
-            ScraperUtilities.DefaultUserAgent);
+            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
+                ? pushedUa
+                : ScraperUtilities.DefaultUserAgent);
 
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.UserAgent.TryParseAdd(userAgent);
         request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
         foreach (var (key, value) in headers)
-            request.Headers.TryAddWithoutValidation(key, value);
+        {
+            if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
+                request.Headers.TryAddWithoutValidation(key, value);
+        }
 
         using var response = await client.SendAsync(request, ct);
         var html = await response.Content.ReadAsStringAsync(ct);

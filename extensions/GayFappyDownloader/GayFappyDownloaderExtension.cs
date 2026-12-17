@@ -127,6 +127,7 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 

@@ -75,6 +75,7 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -118,9 +119,11 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
 
         var sourceUrl = NormalizeVideoUrl(rawUrl!);
         var headers = GetDefaultHeaders();
-        var cookie = GetConfiguredCookie(sourceUrl);
+        var (cookie, userAgent) = await ResolveSessionAsync(sourceUrl, ct);
         if (!string.IsNullOrWhiteSpace(cookie))
             headers["Cookie"] = cookie;
+        if (!string.IsNullOrWhiteSpace(userAgent))
+            headers["User-Agent"] = userAgent;
 
         var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), sourceUrl, ct, headers);
         return ParseVideoHtml(html, sourceUrl, request.Input);
@@ -136,9 +139,11 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
 
         var searchUrl = $"https://thisvid.com/search/?q={Uri.EscapeDataString(query)}";
         var headers = GetDefaultHeaders();
-        var cookie = GetConfiguredCookie(searchUrl);
+        var (cookie, userAgent) = await ResolveSessionAsync(searchUrl, ct);
         if (!string.IsNullOrWhiteSpace(cookie))
             headers["Cookie"] = cookie;
+        if (!string.IsNullOrWhiteSpace(userAgent))
+            headers["User-Agent"] = userAgent;
 
         var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), searchUrl, ct, headers);
         return ParseSearchResultsHtml(html, searchUrl);
@@ -354,6 +359,22 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
             ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             ["Accept-Language"] = "en-US,en;q=0.9"
         };
+    }
+
+    private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(string url, CancellationToken ct)
+    {
+        var settingCookie = _configuration?["cookie"]
+            ?? _configuration?[$"{Id}:cookie"]
+            ?? _configuration?["ThisvidScraper:cookie"];
+
+        if (!string.IsNullOrWhiteSpace(settingCookie))
+            return (settingCookie, null);
+
+        var pushed = await KariDownloadsBridge.TryGetSiteSessionAsync(url, ct);
+        if (pushed != null)
+            return (pushed.CookieHeader, pushed.UserAgent);
+
+        return (GetConfiguredCookie(url), null);
     }
 
     private string? GetConfiguredCookie(string url)

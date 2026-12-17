@@ -83,6 +83,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 

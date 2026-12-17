@@ -94,6 +94,7 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -148,9 +149,11 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             ["Referer"] = pageInfo.PageUrl
         };
 
-        var cookie = GetConfiguredCookie(targetUrl);
+        var (cookie, userAgent) = await ResolveSessionAsync(targetUrl, ct);
         if (!string.IsNullOrWhiteSpace(cookie))
             headers["Cookie"] = cookie;
+        if (!string.IsNullOrWhiteSpace(userAgent))
+            headers["User-Agent"] = userAgent;
 
         host.ReportProgress(15.0, "Downloading video stream...");
         var localPath = await DownloaderUtilities.DownloadToTempFileAsync(
@@ -225,10 +228,10 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             return entry.Page;
 
         using var request = new HttpRequestMessage(HttpMethod.Get, targetUrl);
-        request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
+        var (cookie, userAgent) = await ResolveSessionAsync(targetUrl, ct);
+        request.Headers.UserAgent.TryParseAdd(string.IsNullOrWhiteSpace(userAgent) ? DownloaderUtilities.DefaultUserAgent : userAgent);
         request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
 
-        var cookie = GetConfiguredCookie(targetUrl);
         if (!string.IsNullOrWhiteSpace(cookie))
             request.Headers.TryAddWithoutValidation("Cookie", cookie);
 
@@ -529,6 +532,22 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             return relative.ToString();
 
         return null;
+    }
+
+    private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(string url, CancellationToken ct)
+    {
+        var settingCookie = _configuration?["cookie"]
+            ?? _configuration?[$"{Id}:cookie"]
+            ?? _configuration?["ThisvidDownloader:cookie"];
+
+        if (!string.IsNullOrWhiteSpace(settingCookie))
+            return (settingCookie, null);
+
+        var pushed = await KariDownloadsBridge.TryGetSiteSessionAsync(url, ct);
+        if (pushed != null)
+            return (pushed.CookieHeader, pushed.UserAgent);
+
+        return (GetConfiguredCookie(url), null);
     }
 
     private string? GetConfiguredCookie(string url)

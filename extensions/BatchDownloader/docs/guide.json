@@ -18,10 +18,11 @@
           "type": "steps",
           "items": [
             "Paste one or more URLs into the Add URLs to Queue box. Duplicate and trailing punctuation are cleaned automatically.",
-            "Optionally select a Studio, Group / Series, Tags, or Performers under Initial Metadata Tagging to pre-tag every queued item.",
+            "Optionally select a Studio, Group / Series, Tags, or Performers under Initial Metadata Tagging, and choose whether to auto-apply metadata or trigger post-queue metadata generation.",
+            "Use the Site Sessions bar to inspect pushed browser sessions, clear an expired session, or resume after a Cloudflare/429 barrier auto-pause.",
             "Click Inspect Downloaders to check which installed downloader matches each URL, detect existing library duplicates, and preview available quality options.",
             "Click Queue & Start (or Append to Queue while running/paused) to add the staged URLs to the persistent queue.",
-            "Use Pause, Resume, Skip Current (or per-item Skip), and Finish After Current to control the active download queue at any time."
+            "Use Pause, Resume, Skip Current (or per-item Skip), Retry Failed, Clear Done/Skipped, and Finish After Current to control the active download queue at any time."
           ]
         }
       ]
@@ -57,7 +58,14 @@
             ["POST /api/ext/batch-downloader/queue/resume", "Resume processing Pending items in the queue"],
             ["POST /api/ext/batch-downloader/queue/finish-after-current", "Toggle finish-after-current-job drain mode"],
             ["POST /api/ext/batch-downloader/queue/skip-current", "Skip the currently running download and advance to the next item"],
-            ["POST /api/ext/batch-downloader/queue/skip/{itemId}", "Skip a specific pending or running item"]
+            ["POST /api/ext/batch-downloader/queue/skip/{itemId}", "Skip a specific pending or running item"],
+            ["POST /api/ext/batch-downloader/queue/retry/{itemId}", "Retry a specific failed or skipped item"],
+            ["POST /api/ext/batch-downloader/queue/retry-failed", "Re-queue all failed items in the queue"],
+            ["DELETE /api/ext/batch-downloader/queue/{itemId}", "Remove a single non-running item from the queue"],
+            ["POST /api/ext/batch-downloader/queue/clear", "Clear completed, skipped, or failed items from the queue"],
+            ["GET /api/ext/batch-downloader/sessions", "List scoped site session statuses and barrier states"],
+            ["POST /api/ext/batch-downloader/sessions", "Store a scoped site session (cookies + User-Agent) pushed by cove-downloader-helper"],
+            ["DELETE /api/ext/batch-downloader/sessions/{siteKey}", "Clear a stored scoped site session"]
           ]
         }
       ]
