@@ -373,6 +373,52 @@ public sealed class AccessHardeningTests : IDisposable
         Assert.Null(AccessApiPolicy.EnsureAuthorized(bearer, isMutation: true));
     }
 
+    private sealed class StubPrincipalAccessor(Cove.Core.Auth.CovePrincipal current) : Cove.Core.Auth.ICurrentPrincipalAccessor
+    {
+        public Cove.Core.Auth.CovePrincipal Current { get; private set; } = current;
+        public void Set(Cove.Core.Auth.CovePrincipal principal) => Current = principal;
+    }
+
+    [Fact]
+    public void AccessApiPolicy_SupportsCoveCurrentPrincipalAccessor_AndRejectsAnonymousOrShareLink()
+    {
+        DefaultHttpContext BuildContext(Cove.Core.Auth.CovePrincipal principal, bool authenticatedClaimsUser = false)
+        {
+            var services = new ServiceCollection()
+                .AddSingleton<Cove.Core.Auth.ICurrentPrincipalAccessor>(new StubPrincipalAccessor(principal))
+                .BuildServiceProvider();
+            var ctx = new DefaultHttpContext { RequestServices = services };
+            ctx.Request.Host = new HostString("127.0.0.1", 5073);
+            if (authenticatedClaimsUser)
+                ctx.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "kari")], "CoveCookie"));
+            return ctx;
+        }
+
+        // 1. ApiToken principal without ASP.NET ClaimsIdentity -> allowed
+        var emptySet = new HashSet<string>(StringComparer.Ordinal);
+        var apiTokenCtx = BuildContext(new Cove.Core.Auth.CovePrincipal { Kind = Cove.Core.Auth.PrincipalKind.ApiToken, UserId = null, Username = "ops", Roles = emptySet, Permissions = emptySet });
+        Assert.Null(AccessApiPolicy.EnsureAuthorized(apiTokenCtx, isMutation: false));
+
+        // 2. User principal without ASP.NET ClaimsIdentity -> read allowed, cross-origin mutation without Bearer -> 403
+        var userReadCtx = BuildContext(new Cove.Core.Auth.CovePrincipal { Kind = Cove.Core.Auth.PrincipalKind.User, UserId = 1, Username = "kari", Roles = emptySet, Permissions = emptySet });
+        Assert.Null(AccessApiPolicy.EnsureAuthorized(userReadCtx, isMutation: false));
+        var userCsrfCtx = BuildContext(new Cove.Core.Auth.CovePrincipal { Kind = Cove.Core.Auth.PrincipalKind.User, UserId = 1, Username = "kari", Roles = emptySet, Permissions = emptySet });
+        userCsrfCtx.Request.Headers.Origin = "https://evil.example";
+        Assert.Equal(StatusCodes.Status403Forbidden, GetStatusCode(AccessApiPolicy.EnsureAuthorized(userCsrfCtx, isMutation: true)!));
+
+        // 3. System principal -> allowed
+        var systemCtx = BuildContext(Cove.Core.Auth.CovePrincipal.System());
+        Assert.Null(AccessApiPolicy.EnsureAuthorized(systemCtx, isMutation: false));
+
+        // 4. Anonymous principal -> 401
+        var anonCtx = BuildContext(Cove.Core.Auth.CovePrincipal.Anonymous("127.0.0.1", "test"));
+        Assert.Equal(StatusCodes.Status401Unauthorized, GetStatusCode(AccessApiPolicy.EnsureAuthorized(anonCtx, isMutation: false)!));
+
+        // 5. ShareLink principal even with authenticated ClaimsIdentity -> 401
+        var shareCtx = BuildContext(new Cove.Core.Auth.CovePrincipal { Kind = Cove.Core.Auth.PrincipalKind.ShareLink, UserId = null, Username = "share", Roles = emptySet, Permissions = emptySet }, authenticatedClaimsUser: true);
+        Assert.Equal(StatusCodes.Status401Unauthorized, GetStatusCode(AccessApiPolicy.EnsureAuthorized(shareCtx, isMutation: false)!));
+    }
+
     private static int? GetStatusCode(IResult result)
         => result is IStatusCodeHttpResult sc ? sc.StatusCode : null;
 
