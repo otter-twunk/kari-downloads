@@ -138,7 +138,7 @@ public sealed class ThisvidScraperTests
         var extension = new ThisvidScraperExtension();
         await extension.InitializeAsync(harness.Services);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             extension.ScrapeVideoAsync(
                 new ScraperRequest<VideoScrapeInput>(
                     ThisvidScraperExtension.PrimaryScraperId,
@@ -146,7 +146,8 @@ public sealed class ThisvidScraperTests
                     new ScraperPermissions(["thisvid.com"])),
                 CancellationToken.None));
 
-        Assert.Contains("age-verification gate", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("age verification", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("AgeVerificationRequired", ex.Data["KariBarrier"]?.ToString());
     }
 
     [Fact]

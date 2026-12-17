@@ -425,7 +425,7 @@ public sealed class BoyfriendtvScraperTests
         // Without credentials, age-verification wall raises an actionable InvalidOperationException
         var unauthExtension = new BoyfriendtvScraperExtension();
         await unauthExtension.InitializeAsync(harness.Services);
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             unauthExtension.ScrapeVideoAsync(
                 new ScraperRequest<VideoScrapeInput>(
                     BoyfriendtvScraperExtension.VideoScraperId,

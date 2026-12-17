@@ -1,10 +1,12 @@
 using System.Globalization;
 using System.Net;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -75,8 +77,18 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ResolvedMediaPage Page, DateTime Expiry)> _pageCache =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly Func<string, IReadOnlyList<string>, string, CancellationToken, Task<(int ExitCode, string Stdout, string Stderr)>>? _ytDlpRunner;
     private IServiceProvider? _services;
     private IConfiguration? _configuration;
+
+    [ActivatorUtilitiesConstructor]
+    public ThisvidDownloaderExtension() { }
+
+    public ThisvidDownloaderExtension(
+        Func<string, IReadOnlyList<string>, string, CancellationToken, Task<(int ExitCode, string Stdout, string Stderr)>> ytDlpRunner)
+    {
+        _ytDlpRunner = ytDlpRunner;
+    }
 
     private static readonly DownloaderDescriptor PrimaryDescriptor = new(
         PrimaryDownloaderId,
@@ -144,16 +156,16 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
         var localFileName = "downloaded" + extension;
 
-        var headers = new Dictionary<string, string>
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["Referer"] = pageInfo.PageUrl
         };
 
-        var (cookie, userAgent) = await ResolveSessionAsync(targetUrl, ct);
-        if (!string.IsNullOrWhiteSpace(cookie))
-            headers["Cookie"] = cookie;
-        if (!string.IsNullOrWhiteSpace(userAgent))
-            headers["User-Agent"] = userAgent;
+        var legacyCookie = GetLegacyConfiguredCookieOnly(targetUrl);
+        RequestSessionContext? legacySession = !string.IsNullOrWhiteSpace(legacyCookie) &&
+            DownloaderUtilities.IsAnyHost(selectedStream.VideoUrl, SupportedDomains)
+            ? new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin")
+            : null;
 
         host.ReportProgress(15.0, "Downloading video stream...");
         var localPath = await DownloaderUtilities.DownloadToTempFileAsync(
@@ -164,7 +176,8 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             ct,
             headers: headers,
             startProgress: 15.0,
-            endProgress: 95.0);
+            endProgress: 95.0,
+            sessionOverride: legacySession);
 
         return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
@@ -215,6 +228,14 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         {
             return await InspectPageAsync(url, host, ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+        {
+            throw;
+        }
         catch
         {
             return null;
@@ -224,23 +245,41 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
         var targetUrl = NormalizeVideoUrl(url);
-        if (_pageCache.TryGetValue(targetUrl, out var entry) && entry.Expiry > DateTime.UtcNow)
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("thisvid.com", ct);
+        var legacyCookie = GetLegacyConfiguredCookieOnly(targetUrl);
+        var cacheKey = $"{targetUrl}|{revision}|{legacyCookie ?? "vault"}";
+        if (_pageCache.TryGetValue(cacheKey, out var entry) && entry.Expiry > DateTime.UtcNow)
             return entry.Page;
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, targetUrl);
-        var (cookie, userAgent) = await ResolveSessionAsync(targetUrl, ct);
-        request.Headers.UserAgent.TryParseAdd(string.IsNullOrWhiteSpace(userAgent) ? DownloaderUtilities.DefaultUserAgent : userAgent);
-        request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
+        var legacySession = !string.IsNullOrWhiteSpace(legacyCookie)
+            ? new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin")
+            : null;
 
-        if (!string.IsNullOrWhiteSpace(cookie))
-            request.Headers.TryAddWithoutValidation("Cookie", cookie);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(host),
+            new Uri(targetUrl),
+            AccessOperation.Page,
+            ct,
+            headers: null,
+            parserVersion: "thisvid-v2",
+            hasRealContent: html => html.Contains("/get_file/", StringComparison.OrdinalIgnoreCase)
+                || html.Contains("flashvars", StringComparison.OrdinalIgnoreCase),
+            sessionOverride: legacySession);
 
-        using var response = await CreateHttpClient(host).SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
+        ResolvedMediaPage parsed;
+        try
+        {
+            parsed = ParsePage(doc.Body, doc.FinalUri.AbsoluteUri);
+        }
+        catch (SiteAccessException ex) when (ex.Failure.Kind == AccessKind.ExtractorChanged)
+        {
+            if (!EnableYtDlpFallback)
+                throw;
 
-        var html = await response.Content.ReadAsStringAsync(ct);
-        var parsed = ParsePage(html, targetUrl);
-        _pageCache[targetUrl] = (parsed, DateTime.UtcNow.AddMinutes(5));
+            parsed = await ResolveWithYtDlpAsync(doc.FinalUri, doc.Session, ct);
+        }
+
+        _pageCache[cacheKey] = (parsed, DateTime.UtcNow.AddMinutes(5));
         return parsed;
     }
 
@@ -282,16 +321,20 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         var streams = ExtractMediaStreams(html, url);
         if (streams.Count == 0)
         {
+            var host = Uri.TryCreate(url, UriKind.Absolute, out var parsedUri) ? parsedUri.IdnHost : "thisvid.com";
             if (html.Contains("Age verification required", StringComparison.OrdinalIgnoreCase)
                 || html.Contains("/age-verification/", StringComparison.OrdinalIgnoreCase)
                 || html.Contains("agegate", StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException(
+                throw AccessWire.ToCompatibleException(
+                    new AccessFailure("thisvid.com", host, AccessKind.AgeVerificationRequired, "AGE_VERIFICATION_REQUIRED"),
                     $"ThisVid displayed an age-verification gate for {url}. " +
                     "Please configure your ThisVid cookie/session in Cove Settings (or extension settings) to bypass the age gate.");
             }
 
-            throw new InvalidOperationException($"Could not locate a direct media stream on {url}");
+            throw AccessWire.ToCompatibleException(
+                new AccessFailure("thisvid.com", host, AccessKind.ExtractorChanged, "EXTRACTOR_CHANGED"),
+                $"Could not locate a direct media stream on {url} (EXTRACTOR_CHANGED).");
         }
 
         var posterUrl = DownloaderUtilities.ExtractMetaContent(html, "og:image")
@@ -534,20 +577,294 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         return null;
     }
 
-    private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(string url, CancellationToken ct)
+    private bool EnableYtDlpFallback
+    {
+        get
+        {
+            if (_configuration == null)
+                return false;
+
+            foreach (var key in new[]
+                     {
+                         "enableYtDlpFallback",
+                         $"{SafeExtensionId}:enableYtDlpFallback",
+                         $"Extensions:{SafeExtensionId}:enableYtDlpFallback",
+                         "ThisvidDownloader:enableYtDlpFallback"
+                     })
+            {
+                if (bool.TryParse(_configuration[key], out var enabled))
+                    return enabled;
+            }
+
+            return false;
+        }
+    }
+
+    private string SafeExtensionId => TryGetManifestValue(() => Id, "karinauts.downloaders.thisvid");
+
+    private static string TryGetManifestValue(Func<string> getter, string fallback)
+    {
+        try { return getter(); }
+        catch (InvalidOperationException) { return fallback; }
+    }
+
+    private string ResolveYtDlpExecutable()
+    {
+        foreach (var key in new[] { "ytDlpPath", $"{SafeExtensionId}:ytDlpPath", $"Extensions:{SafeExtensionId}:ytDlpPath" })
+        {
+            if (!string.IsNullOrWhiteSpace(_configuration?[key]))
+                return _configuration![key]!.Trim();
+        }
+
+        var executable = OperatingSystem.IsWindows() ? "yt-dlp.exe" : "yt-dlp";
+        var coveHome = Environment.GetEnvironmentVariable("COVE_HOME");
+        if (!string.IsNullOrWhiteSpace(coveHome))
+        {
+            var root = Path.GetFullPath(coveHome);
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(root, "tools", executable),
+                         Path.Combine(root, "yt-dlp", executable)
+                     })
+            {
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+        }
+
+        return executable;
+    }
+
+    private async Task<ResolvedMediaPage> ResolveWithYtDlpAsync(
+        Uri pageUri,
+        RequestSessionContext? session,
+        CancellationToken ct)
+    {
+        var executable = ResolveYtDlpExecutable();
+        var workDir = Path.Combine(Path.GetTempPath(), "thisvid-ytdlp-" + Guid.NewGuid().ToString("N"));
+        PrivateCookieLease? lease = null;
+
+        try
+        {
+            var netscapeCookies = await KariDownloadsBridge.GetSessionNetscapeForSiteAsync("thisvid.com", SupportedDomains, ct);
+            if (!string.IsNullOrWhiteSpace(netscapeCookies))
+                lease = await PrivateCookieLease.CreateAsync(null, netscapeCookies, ct);
+
+            var args = YtDlpCommandBuilder.BuildResolveArgs(
+                "thisvid.*",
+                pageUri,
+                lease?.FilePath,
+                session?.UserAgent);
+
+            int exitCode;
+            string stdout;
+            string stderr;
+            try
+            {
+                if (_ytDlpRunner != null)
+                {
+                    (exitCode, stdout, stderr) = await _ytDlpRunner(executable, args, workDir, ct);
+                }
+                else
+                {
+                    var res = await SafeProcessRunner.RunAsync(executable, args, workDir, TimeSpan.FromMinutes(2), ct);
+                    exitCode = res.ExitCode;
+                    stdout = res.StandardOutput;
+                    stderr = res.StandardError;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                throw AccessWire.ToCompatibleException(
+                    new AccessFailure("thisvid.com", pageUri.IdnHost, AccessKind.ExtractorChanged, "EXTRACTOR_CHANGED"),
+                    $"Could not locate a direct media stream on {pageUri.AbsoluteUri} (EXTRACTOR_CHANGED).");
+            }
+
+            if (exitCode != 0)
+            {
+                var classified = YtDlpCommandBuilder.ClassifyStderr("thisvid.com", pageUri.IdnHost, stderr);
+                if (classified.Kind == AccessKind.RateLimited)
+                {
+                    await KariDownloadsBridge.ReportBarrierAsync(
+                        pageUri.AbsoluteUri,
+                        SiteBarrierKind.RateLimited,
+                        AccessWire.FormatUserMessage(classified),
+                        classified.RetryAt,
+                        CancellationToken.None);
+                }
+
+                if (classified.Kind is AccessKind.RateLimited or AccessKind.LoginRequired or AccessKind.PermissionDenied
+                    or AccessKind.AgeVerificationRequired or AccessKind.ContentUnavailable)
+                {
+                    throw AccessWire.ToCompatibleException(classified);
+                }
+
+                throw AccessWire.ToCompatibleException(
+                    new AccessFailure("thisvid.com", pageUri.IdnHost, AccessKind.ExtractorChanged, "EXTRACTOR_CHANGED"),
+                    $"Could not locate a direct media stream on {pageUri.AbsoluteUri} (EXTRACTOR_CHANGED).");
+            }
+
+            var parsed = ParseYtDlpJson(stdout, pageUri.AbsoluteUri);
+            if (parsed == null || parsed.Streams.Count == 0)
+            {
+                throw AccessWire.ToCompatibleException(
+                    new AccessFailure("thisvid.com", pageUri.IdnHost, AccessKind.ExtractorChanged, "EXTRACTOR_CHANGED"),
+                    $"Could not locate a direct media stream on {pageUri.AbsoluteUri} (EXTRACTOR_CHANGED).");
+            }
+
+            return parsed;
+        }
+        finally
+        {
+            if (lease != null)
+                await lease.DisposeAsync();
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+        }
+    }
+
+    private static ResolvedMediaPage? ParseYtDlpJson(string json, string pageUrl)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("entries", out var entries) && entries.ValueKind == JsonValueKind.Array)
+            {
+                var first = entries.EnumerateArray().FirstOrDefault(e => e.ValueKind == JsonValueKind.Object);
+                if (first.ValueKind != JsonValueKind.Object)
+                    return null;
+                root = first;
+            }
+
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var streams = new List<MediaStream>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void TryAddFormat(string? rawUrl, string? qualityId, int? height)
+            {
+                if (string.IsNullOrWhiteSpace(rawUrl) || !Uri.TryCreate(rawUrl, UriKind.Absolute, out var mediaUri))
+                    return;
+                try
+                {
+                    UrlPolicy.ValidateUri(mediaUri, allowedHosts: null, requireHttps: true);
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (!seen.Add(mediaUri.AbsoluteUri))
+                    return;
+
+                var qid = !string.IsNullOrWhiteSpace(qualityId)
+                    ? qualityId!
+                    : (height is > 0 ? $"{height}p" : "default");
+                streams.Add(new MediaStream(mediaUri.AbsoluteUri, qid, height, streams.Count == 0));
+            }
+
+            if (root.TryGetProperty("formats", out var formats) && formats.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var fmt in formats.EnumerateArray())
+                {
+                    if (fmt.ValueKind != JsonValueKind.Object)
+                        continue;
+                    var ext = fmt.TryGetProperty("ext", out var extProp) && extProp.ValueKind == JsonValueKind.String ? extProp.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(ext) && !string.Equals(ext, "mp4", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var vcodec = fmt.TryGetProperty("vcodec", out var vcProp) && vcProp.ValueKind == JsonValueKind.String ? vcProp.GetString() : null;
+                    var acodec = fmt.TryGetProperty("acodec", out var acProp) && acProp.ValueKind == JsonValueKind.String ? acProp.GetString() : null;
+                    if (string.Equals(vcodec, "none", StringComparison.OrdinalIgnoreCase) || string.Equals(acodec, "none", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var fmtUrl = fmt.TryGetProperty("url", out var urlProp) && urlProp.ValueKind == JsonValueKind.String ? urlProp.GetString() : null;
+                    var fmtId = fmt.TryGetProperty("format_id", out var idProp) && idProp.ValueKind == JsonValueKind.String ? idProp.GetString() : null;
+                    int? height = fmt.TryGetProperty("height", out var hProp) && hProp.TryGetInt32(out var h) ? h : null;
+                    TryAddFormat(fmtUrl, height is > 0 ? $"{height}p" : fmtId, height);
+                }
+            }
+
+            if (streams.Count == 0 && root.TryGetProperty("url", out var topUrl) && topUrl.ValueKind == JsonValueKind.String)
+            {
+                int? height = root.TryGetProperty("height", out var hProp) && hProp.TryGetInt32(out var h) ? h : null;
+                TryAddFormat(topUrl.GetString(), height is > 0 ? $"{height}p" : "default", height);
+            }
+
+            if (streams.Count == 0)
+                return null;
+
+            var title = root.TryGetProperty("title", out var tProp) && tProp.ValueKind == JsonValueKind.String
+                ? tProp.GetString()
+                : null;
+            title = string.IsNullOrWhiteSpace(title) ? DownloaderUtilities.DeriveTitleFromUrl(pageUrl, "ThisVid Video") : title.Trim();
+
+            var description = root.TryGetProperty("description", out var dProp) && dProp.ValueKind == JsonValueKind.String
+                ? dProp.GetString()
+                : null;
+            var videoId = root.TryGetProperty("id", out var vidProp) && vidProp.ValueKind == JsonValueKind.String
+                ? vidProp.GetString()
+                : null;
+            var thumb = root.TryGetProperty("thumbnail", out var thProp) && thProp.ValueKind == JsonValueKind.String
+                ? thProp.GetString()
+                : null;
+
+            string? isoDate = null;
+            if (root.TryGetProperty("upload_date", out var upProp) && upProp.ValueKind == JsonValueKind.String &&
+                DateTime.TryParseExact(upProp.GetString(), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedDate))
+            {
+                isoDate = parsedDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            }
+
+            return new ResolvedMediaPage(
+                pageUrl,
+                title,
+                streams,
+                description,
+                isoDate,
+                thumb,
+                videoId,
+                [],
+                []);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private string? GetLegacyConfiguredCookieOnly(string url)
     {
         var settingCookie = _configuration?["cookie"]
-            ?? _configuration?[$"{Id}:cookie"]
+            ?? _configuration?[$"{SafeExtensionId}:cookie"]
             ?? _configuration?["ThisvidDownloader:cookie"];
-
         if (!string.IsNullOrWhiteSpace(settingCookie))
-            return (settingCookie, null);
+            return settingCookie;
 
-        var pushed = await KariDownloadsBridge.TryGetSiteSessionAsync(url, ct);
-        if (pushed != null)
-            return (pushed.CookieHeader, pushed.UserAgent);
+        return GetConfiguredCookie(url);
+    }
 
-        return (GetConfiguredCookie(url), null);
+    private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(string url, CancellationToken ct)
+    {
+        var legacy = GetLegacyConfiguredCookieOnly(url);
+        if (!string.IsNullOrWhiteSpace(legacy))
+            return (legacy, null);
+
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            var exact = await KariDownloadsBridge.GetSessionHeadersForUriAsync(uri, AccessOperation.Page, ct);
+            if (exact != null)
+                return (exact.CookieHeader, exact.UserAgent);
+        }
+
+        return (null, null);
     }
 
     private string? GetConfiguredCookie(string url)
@@ -562,11 +879,11 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
                 return $"PHPSESSID={login.Password}";
         }
 
-        var settingCookie = _configuration?["cookie"]
-            ?? _configuration?[$"{Id}:cookie"]
+        var settingCookie2 = _configuration?["cookie"]
+            ?? _configuration?[$"{SafeExtensionId}:cookie"]
             ?? _configuration?["ThisvidDownloader:cookie"];
 
-        return !string.IsNullOrWhiteSpace(settingCookie) ? settingCookie : null;
+        return !string.IsNullOrWhiteSpace(settingCookie2) ? settingCookie2 : null;
     }
 
     private HttpClient CreateHttpClient(IDownloaderHost? host = null)

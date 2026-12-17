@@ -297,8 +297,8 @@ public sealed class BoyfriendtvDownloaderTests
 
         Assert.NotNull(result);
         Assert.Equal("1426460", result.InlineVideoMetadata?.Code);
-        Assert.Contains("PHPSESSID=dl_sess_99", observedCdnCookie);
-        Assert.Contains("rta_terms_accepted=1", observedCdnCookie);
+        Assert.True(string.IsNullOrEmpty(observedCdnCookie));
+        Assert.DoesNotContain("rta_terms_accepted=1", observedCdnCookie ?? string.Empty);
     }
 
     [Fact]
@@ -318,7 +318,7 @@ public sealed class BoyfriendtvDownloaderTests
         var extension = new BoyfriendtvDownloaderExtension();
         await extension.InitializeAsync(harness.Services);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
             new DownloaderRequest(
                 BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
                 videoUrl,
@@ -363,7 +363,7 @@ public sealed class BoyfriendtvDownloaderTests
     }
 
     [Fact]
-    public async Task DownloadAsync_RetriesOn429TooManyRequests()
+    public async Task DownloadAsync_429TooManyRequests_TriggersRateLimitedBarrierWithoutPrivateRetry()
     {
         const string videoUrl = "https://www.boyfriend.tv/videos/1426460/selector/";
         var attempts = 0;
@@ -372,34 +372,28 @@ public sealed class BoyfriendtvDownloaderTests
         harness.MapResponse(videoUrl, _ =>
         {
             attempts++;
-            if (attempts == 1)
-            {
-                var rateLimited = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
-                rateLimited.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(10));
-                return rateLimited;
-            }
-
-            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
-            {
-                Content = new StringContent(RealisticPageHtml)
-            };
+            var rateLimited = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+            rateLimited.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(120));
+            return rateLimited;
         });
         harness.MapBytes(Stream1080Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
 
         var extension = new BoyfriendtvDownloaderExtension();
         await extension.InitializeAsync(harness.Services);
 
-        var result = await extension.DownloadAsync(
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
             new DownloaderRequest(
                 BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
                 videoUrl,
                 DownloaderEntity.Video,
                 new DownloaderPermissions(["boyfriend.tv", "cdn.boyfriendtv.com"])),
             harness,
-            CancellationToken.None);
+            CancellationToken.None));
 
-        Assert.NotNull(result);
-        Assert.Equal(2, attempts);
+        Assert.Equal(1, attempts);
+        Assert.Equal("RateLimited", ex.Data["KariBarrier"]?.ToString());
+        Assert.Equal("RATE_LIMITED", ex.Data["KariAccessCode"]?.ToString());
+        Assert.True(ex.Data.Contains("KariRetryAt"));
     }
 
     [Fact]
@@ -510,7 +504,7 @@ public sealed class BoyfriendtvDownloaderTests
         var extension = new BoyfriendtvDownloaderExtension();
         await extension.InitializeAsync(provider);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
             new DownloaderRequest(
                 BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
                 CanonicalVideoPageUrl,

@@ -80,14 +80,14 @@ Also:
 
 | Downloader | Version | Notes |
 |---|---|---|
-| JustTheGays.com | 0.1.8 | The site serves MP4s with the index at the end; this is where the fix matters most |
-| JustTheGays.tv | 0.1.10 | Own HLS remux already writes faststart MP4; the step confirms it and fixes `.ts` fallbacks |
-| BoyfriendTV | 0.1.8 | Own HLS remux already writes faststart MP4; the step confirms it |
-| Gay0day | 0.1.5 | Direct download |
-| GayFappy | 0.1.4 | Video results only; gallery ZIPs are marked not video |
-| Gayporntube | 0.1.5 | Direct download |
-| Thisvid | 0.1.5 | Direct download |
-| X / Twitter | 0.1.4 | Video results only; photo and gallery results are marked not video |
+| JustTheGays.com | 0.1.9 | The site serves MP4s with the index at the end; this is where the fix matters most |
+| JustTheGays.tv | 0.1.11 | Own HLS remux already writes faststart MP4; the step confirms it and fixes `.ts` fallbacks |
+| BoyfriendTV | 0.1.9 | Own HLS remux already writes faststart MP4; the step confirms it |
+| Gay0day | 0.1.6 | Direct download |
+| GayFappy | 0.1.5 | Video results only; gallery ZIPs are marked not video |
+| Gayporntube | 0.1.6 | Direct download |
+| Thisvid | 0.1.6 | Direct download |
+| X / Twitter | 0.1.5 | Video results only; photo and gallery results are marked not video |
 
 ## Tests
 

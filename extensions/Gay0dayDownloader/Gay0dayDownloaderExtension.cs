@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -95,7 +96,8 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
             selectedStream.VideoUrl,
             host,
             localFileName,
-            ct);
+            ct,
+            headers: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Referer"] = pageInfo.PageUrl });
 
         return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
@@ -126,6 +128,14 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
         {
             return await InspectPageAsync(url, host, ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+        {
+            throw;
+        }
         catch
         {
             return null;
@@ -134,18 +144,20 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
 
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
-        if (_pageCache.TryGetValue(url, out var entry) && entry.Expiry > DateTime.UtcNow)
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("gay0day.com", ct);
+        var cacheKey = $"{url}|{revision}";
+        if (_pageCache.TryGetValue(cacheKey, out var entry) && entry.Expiry > DateTime.UtcNow)
             return entry.Page;
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(host),
+            new Uri(url),
+            AccessOperation.Page,
+            ct,
+            parserVersion: "gay0day-v2");
 
-        using var response = await CreateHttpClient(host).SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-
-        var html = await response.Content.ReadAsStringAsync(ct);
-        var parsed = ParsePage(html, url);
-        _pageCache[url] = (parsed, DateTime.UtcNow.AddMinutes(5));
+        var parsed = ParsePage(doc.Body, doc.FinalUri.AbsoluteUri);
+        _pageCache[cacheKey] = (parsed, DateTime.UtcNow.AddMinutes(5));
         return parsed;
     }
 

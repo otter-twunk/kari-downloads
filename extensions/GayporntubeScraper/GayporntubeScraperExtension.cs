@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GayporntubeScraper;
@@ -74,6 +75,7 @@ public sealed class GayporntubeScraperExtension : CoveExtensionBase, IScraperPro
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -121,12 +123,16 @@ public sealed class GayporntubeScraperExtension : CoveExtensionBase, IScraperPro
         string html;
         try
         {
-            html = await ScraperUtilities.FetchHtmlAsync(client, targetUrl, ct);
+            var doc = await RequestExecutor.FetchDocumentAsync(client, new Uri(targetUrl), AccessOperation.Metadata, ct, parserVersion: "gayporntube-scraper-v2");
+            html = doc.Body;
+            targetUrl = doc.FinalUri.AbsoluteUri;
         }
-        catch (HttpRequestException) when (VideoIdRegex.Match(targetUrl) is { Success: true } idMatch && !targetUrl.Contains("/embed/"))
+        catch (Exception ex) when ((ex is HttpRequestException || (AccessWire.TryRead(ex, out var f) && f!.Kind == AccessKind.ContentUnavailable))
+            && VideoIdRegex.Match(targetUrl) is { Success: true } idMatch && !targetUrl.Contains("/embed/"))
         {
             var embedUrl = $"https://www.gayporntube.com/embed/{idMatch.Groups["id"].Value}";
-            html = await ScraperUtilities.FetchHtmlAsync(client, embedUrl, ct);
+            var embedDoc = await RequestExecutor.FetchDocumentAsync(client, new Uri(embedUrl), AccessOperation.Embed, ct, parserVersion: "gayporntube-scraper-v2");
+            html = embedDoc.Body;
             targetUrl = embedUrl;
         }
 
@@ -142,8 +148,8 @@ public sealed class GayporntubeScraperExtension : CoveExtensionBase, IScraperPro
             return [];
 
         var searchUrl = $"https://www.gayporntube.com/search/videos/?q={Uri.EscapeDataString(query)}";
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), searchUrl, ct);
-        return ParseSearchResultsHtml(html, searchUrl);
+        var doc = await RequestExecutor.FetchDocumentAsync(CreateHttpClient(), new Uri(searchUrl), AccessOperation.Search, ct, parserVersion: "gayporntube-scraper-v2");
+        return ParseSearchResultsHtml(doc.Body, doc.FinalUri.AbsoluteUri);
     }
 
     public static bool IsSupportedUrl(string? url)

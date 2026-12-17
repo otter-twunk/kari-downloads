@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text.RegularExpressions;
 using Cove.Plugins;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -61,7 +62,8 @@ internal sealed class BoyfriendtvAuthHelper
         };
 
         var (cookie, userAgent) = await ResolveSessionAsync(client, targetUrl, origin, services, configuration, extensionId, extensionName, ct);
-        headers["Cookie"] = EnsureAgeVerifiedCookie(cookie);
+        if (!string.IsNullOrWhiteSpace(cookie))
+            headers["Cookie"] = cookie;
         if (!string.IsNullOrWhiteSpace(userAgent))
             headers["User-Agent"] = userAgent;
         return headers;
@@ -105,37 +107,61 @@ internal sealed class BoyfriendtvAuthHelper
         return "https://www.boyfriend.tv";
     }
 
-    public static void ThrowIfBlockedOrAgeGated(HttpStatusCode statusCode, string html, string url)
+    public static async Task ThrowIfBlockedOrAgeGatedAsync(HttpResponseMessage response, string html, string url, CancellationToken ct)
     {
-        if (IsCloudflareChallenge(statusCode, html))
+        var statusCode = response.StatusCode;
+        var siteKey = "boyfriend.tv";
+        var host = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.IdnHost : siteKey;
+
+        if (statusCode == HttpStatusCode.TooManyRequests)
+        {
+            var retryAt = AccessClassifier.ResolveRetryAt(response, DateTimeOffset.UtcNow);
+            var failure = new AccessFailure(siteKey, host, AccessKind.RateLimited, "RATE_LIMITED", retryAt, (int)statusCode);
+            var msg = AccessWire.FormatUserMessage(failure);
+            await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.RateLimited, msg, retryAt, ct);
+            throw AccessWire.ToCompatibleException(failure, msg);
+        }
+
+        if (IsCloudflareChallenge(statusCode, html) || IsCloudflareMitigated(response))
         {
             var msg = $"BoyfriendTV returned a Cloudflare challenge for {url} (HTTP {(int)statusCode}). " +
-                "Open boyfriend.tv in your browser, pass the check, and click Push Session in Cove Downloader Helper.";
-            _ = KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.ChallengeRequired, msg, null, CancellationToken.None);
-            var ex = new InvalidOperationException(msg);
-            ex.Data["KariBarrier"] = SiteBarrierKind.ChallengeRequired.ToString();
-            throw ex;
+                "Open boyfriend.tv in your browser, pass the check, and share the site session in Cove Downloader Helper.";
+            await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.ChallengeRequired, msg, null, ct);
+            throw AccessWire.ToCompatibleException(new AccessFailure(siteKey, host, AccessKind.ChallengeRequired, "BROWSER_CHALLENGE", null, (int)statusCode), msg);
         }
 
         if (statusCode == HttpStatusCode.Unauthorized || statusCode == HttpStatusCode.Forbidden)
         {
             var msg = $"BoyfriendTV denied access to {url} (HTTP {(int)statusCode}). " +
                 "Check the BoyfriendTV login on the Cove Downloads page or push a fresh session from your browser.";
-            _ = KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.LoginRequired, msg, null, CancellationToken.None);
-            var ex = new InvalidOperationException(msg);
-            ex.Data["KariBarrier"] = SiteBarrierKind.LoginRequired.ToString();
-            throw ex;
+            await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.LoginRequired, msg, null, ct);
+            throw AccessWire.ToCompatibleException(new AccessFailure(siteKey, host, AccessKind.LoginRequired, "LOGIN_REQUIRED", null, (int)statusCode), msg);
         }
 
-        if (IsAgeVerificationOrLoginWall(html))
+        if (HasVideoContent(html))
+            return;
+
+        if (IsIdentityAgeVerificationWall(html))
+        {
+            var msg = $"BoyfriendTV returned an age-verification wall for {url}. " +
+                "Videos are only served to signed-in, age-verified accounts. Sign in via your browser and share the site session.";
+            await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.AgeConfirmationRequired, msg, null, ct);
+            throw AccessWire.ToCompatibleException(new AccessFailure(siteKey, host, AccessKind.AgeVerificationRequired, "AGE_VERIFICATION_REQUIRED", null, (int)statusCode), msg);
+        }
+
+        if (IsConsentOrLoginWall(html))
         {
             var msg = $"BoyfriendTV returned an age-verification or login wall for {url}. " +
-                "Videos are only served to signed-in, age-verified accounts. Sign in via your browser and click Push Session.";
-            _ = KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.AgeConfirmationRequired, msg, null, CancellationToken.None);
-            var ex = new InvalidOperationException(msg);
-            ex.Data["KariBarrier"] = SiteBarrierKind.AgeConfirmationRequired.ToString();
-            throw ex;
+                "Videos are only served to signed-in, age-verified accounts. Sign in via your browser and share the site session.";
+            await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.AgeConfirmationRequired, msg, null, ct);
+            throw AccessWire.ToCompatibleException(new AccessFailure(siteKey, host, AccessKind.AgeConfirmationRequired, "AGE_CONFIRMATION_REQUIRED", null, (int)statusCode), msg);
         }
+    }
+
+    public static void ThrowIfBlockedOrAgeGated(HttpStatusCode statusCode, string html, string url)
+    {
+        using var dummy = new HttpResponseMessage(statusCode);
+        ThrowIfBlockedOrAgeGatedAsync(dummy, html, url, CancellationToken.None).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -218,46 +244,30 @@ internal sealed class BoyfriendtvAuthHelper
                 && html.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase));
     }
 
-    public static bool IsAgeVerificationOrLoginWall(string html)
+    public static bool IsIdentityAgeVerificationWall(string html)
     {
-        if (string.IsNullOrWhiteSpace(html))
-            return false;
-
-        // If the page already has a video player or structured VideoObject/ProfilePage, it's not a wall.
-        if (HasVideoContent(html))
+        if (string.IsNullOrWhiteSpace(html) || HasVideoContent(html))
             return false;
 
         return html.Contains("Age verification required", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("verify your age", StringComparison.OrdinalIgnoreCase)
             || html.Contains("/age-verification", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsConsentOrLoginWall(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html) || HasVideoContent(html))
+            return false;
+
+        return html.Contains("verify your age", StringComparison.OrdinalIgnoreCase)
             || html.Contains("agegate", StringComparison.OrdinalIgnoreCase)
             || html.Contains("must be logged in to watch", StringComparison.OrdinalIgnoreCase)
             || html.Contains("rta-section", StringComparison.OrdinalIgnoreCase)
             || html.Contains("rta_terms_accepted", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static async Task<HttpResponseMessage> SendWithRateLimitRetryAsync(
-        HttpClient client,
-        Func<HttpRequestMessage> requestFactory,
-        CancellationToken ct,
-        int maxRetries = 3)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            using var request = requestFactory();
-            var response = await client.SendAsync(request, ct);
-            if (response.StatusCode != HttpStatusCode.TooManyRequests || attempt >= maxRetries)
-                return response;
-
-            var delay = response.Headers.RetryAfter?.Delta is { } retryAfter && retryAfter > TimeSpan.Zero
-                ? retryAfter
-                : TimeSpan.FromSeconds(Math.Min(8, 2 * (attempt + 1)));
-
-            response.Dispose();
-            await Task.Delay(delay, ct);
-        }
-    }
+    public static bool IsAgeVerificationOrLoginWall(string html)
+        => IsIdentityAgeVerificationWall(html) || IsConsentOrLoginWall(html);
 
     private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(
         HttpClient client,
@@ -274,10 +284,13 @@ internal sealed class BoyfriendtvAuthHelper
         if (!string.IsNullOrWhiteSpace(configuredCookie))
             return (configuredCookie, null);
 
-        // 2. Pushed browser session via Cove Downloader Helper / Session Vault
-        var pushed = await KariDownloadsBridge.TryGetSiteSessionAsync(targetUrl, ct);
-        if (pushed != null)
-            return (pushed.CookieHeader, pushed.UserAgent);
+        // 2. Pushed browser session via Cove Downloader Helper / Session Vault (exact-URI scoped)
+        if (Uri.TryCreate(targetUrl, UriKind.Absolute, out var targetUri))
+        {
+            var exactSession = await KariDownloadsBridge.GetSessionHeadersForUriAsync(targetUri, AccessOperation.Page, ct);
+            if (exactSession != null)
+                return (exactSession.CookieHeader, exactSession.UserAgent);
+        }
 
         // 3. Live Cove Downloader Credentials (Downloads page > site login entry)
         var login = FindSiteLogin(services?.GetService<IDownloaderSiteLoginProvider>(), targetUrl);
@@ -331,17 +344,12 @@ internal sealed class BoyfriendtvAuthHelper
         CancellationToken ct)
     {
         var loginPageUrl = $"{origin}/login/";
-        var cookies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["age_verified"] = "1",
-            ["rta_terms_accepted"] = "1"
-        };
+        var cookies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         using var getRequest = new HttpRequestMessage(HttpMethod.Get, loginPageUrl);
         getRequest.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
         getRequest.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
         getRequest.Headers.Referrer = new Uri(origin + "/");
-        getRequest.Headers.TryAddWithoutValidation("Cookie", FormatCookieHeader(cookies));
 
         using var getResponse = await client.SendAsync(getRequest, ct);
         var loginHtml = await getResponse.Content.ReadAsStringAsync(ct);
@@ -357,8 +365,9 @@ internal sealed class BoyfriendtvAuthHelper
         getResponse.EnsureSuccessStatusCode();
 
         var (actionUrl, formFields) = ExtractLoginForm(loginHtml, loginPageUrl, login.Username, login.Password);
+        var validatedAction = ValidateLoginAction(new Uri(loginPageUrl), actionUrl);
 
-        using var postRequest = new HttpRequestMessage(HttpMethod.Post, actionUrl)
+        using var postRequest = new HttpRequestMessage(HttpMethod.Post, validatedAction)
         {
             Content = new FormUrlEncodedContent(formFields)
         };
@@ -366,7 +375,8 @@ internal sealed class BoyfriendtvAuthHelper
         postRequest.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
         postRequest.Headers.Referrer = new Uri(loginPageUrl);
         postRequest.Headers.TryAddWithoutValidation("Origin", origin);
-        postRequest.Headers.TryAddWithoutValidation("Cookie", FormatCookieHeader(cookies));
+        if (cookies.Count > 0)
+            postRequest.Headers.TryAddWithoutValidation("Cookie", FormatCookieHeader(cookies));
 
         using var postResponse = await client.SendAsync(postRequest, ct);
         var postHtml = await postResponse.Content.ReadAsStringAsync(ct);
@@ -472,6 +482,19 @@ internal sealed class BoyfriendtvAuthHelper
         return string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim();
     }
 
+    internal static Uri ValidateLoginAction(Uri page, string? action)
+    {
+        var resolved = string.IsNullOrWhiteSpace(action) ? page : new Uri(page, action);
+        if (resolved.Scheme != Uri.UriSchemeHttps ||
+            resolved.UserInfo.Length != 0 ||
+            !resolved.IsDefaultPort ||
+            !resolved.IdnHost.Equals(page.IdnHost, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("LOGIN_ACTION_NOT_ALLOWED");
+        }
+        return resolved;
+    }
+
     private static string? GetConfiguredCookie(IConfiguration? configuration, string extensionId, string extensionName)
     {
         if (configuration == null)
@@ -482,21 +505,6 @@ internal sealed class BoyfriendtvAuthHelper
             ?? configuration[$"{extensionName}:cookie"];
 
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
-    }
-
-    private static string EnsureAgeVerifiedCookie(string? cookie)
-    {
-        if (string.IsNullOrWhiteSpace(cookie))
-            return "age_verified=1; rta_terms_accepted=1";
-
-        var result = cookie.Trim().TrimEnd(';');
-        if (!result.Contains("age_verified=", StringComparison.OrdinalIgnoreCase))
-            result += "; age_verified=1";
-
-        if (!result.Contains("rta_terms_accepted=", StringComparison.OrdinalIgnoreCase))
-            result += "; rta_terms_accepted=1";
-
-        return result;
     }
 
     private static void CollectResponseCookies(HttpResponseMessage response, Dictionary<string, string> cookies)

@@ -6,6 +6,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GayFappyScraper;
@@ -94,6 +95,7 @@ public sealed class GayFappyScraperExtension : CoveExtensionBase, IScraperProvid
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -140,25 +142,30 @@ public sealed class GayFappyScraperExtension : CoveExtensionBase, IScraperProvid
 
         if (Uri.TryCreate(normalizedUrl, UriKind.Absolute, out var uri) && WpJsonPostRegex.IsMatch(uri.AbsolutePath))
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, normalizedUrl, ct);
-            return ParseVideoWpJson(json, normalizedUrl, request.Input);
+            var jsonDoc = await RequestExecutor.FetchDocumentAsync(
+                client, uri, AccessOperation.Metadata, ct, parserVersion: "gayfappy-scraper-v2");
+            return ParseVideoWpJson(jsonDoc.Body, jsonDoc.FinalUri.AbsoluteUri, request.Input);
         }
 
-        var html = await ScraperUtilities.FetchHtmlAsync(client, normalizedUrl, ct);
-        var parsedFromHtml = ParseVideoHtml(html, normalizedUrl, request.Input);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            client, new Uri(normalizedUrl), AccessOperation.Metadata, ct, parserVersion: "gayfappy-scraper-v2");
+        var html = doc.Body;
+        var resolvedPageUrl = doc.FinalUri.AbsoluteUri;
+        var parsedFromHtml = ParseVideoHtml(html, resolvedPageUrl, request.Input);
 
         if (parsedFromHtml.PerformerNames.Count == 0 || parsedFromHtml.TagNames.Count == 0)
         {
-            var wpJsonUrl = ExtractWpJsonUrl(html, normalizedUrl);
+            var wpJsonUrl = ExtractWpJsonUrl(html, resolvedPageUrl);
             if (!string.IsNullOrWhiteSpace(wpJsonUrl))
             {
                 try
                 {
-                    var apiJson = await ScraperUtilities.FetchHtmlAsync(client, wpJsonUrl, ct);
-                    var parsedFromApi = ParseVideoWpJson(apiJson, normalizedUrl, request.Input);
+                    var apiDoc = await RequestExecutor.FetchDocumentAsync(
+                        client, new Uri(wpJsonUrl), AccessOperation.Metadata, ct, parserVersion: "gayfappy-scraper-v2");
+                    var parsedFromApi = ParseVideoWpJson(apiDoc.Body, resolvedPageUrl, request.Input);
                     return MergeVideoResults(parsedFromHtml, parsedFromApi);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException && !IsBlockingAccessException(ex))
                 {
                     // Fall back to html result
                 }
@@ -181,14 +188,16 @@ public sealed class GayFappyScraperExtension : CoveExtensionBase, IScraperProvid
 
         try
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, searchApiUrl, ct);
-            return ParseSearchApiJson(json);
+            var apiDoc = await RequestExecutor.FetchDocumentAsync(
+                client, new Uri(searchApiUrl), AccessOperation.Search, ct, parserVersion: "gayfappy-scraper-v2");
+            return ParseSearchApiJson(apiDoc.Body);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException && !IsBlockingAccessException(ex))
         {
             var searchHtmlUrl = $"https://gayfappy.com/?s={Uri.EscapeDataString(query)}";
-            var html = await ScraperUtilities.FetchHtmlAsync(client, searchHtmlUrl, ct);
-            return ParseSearchHtml(html, searchHtmlUrl);
+            var htmlDoc = await RequestExecutor.FetchDocumentAsync(
+                client, new Uri(searchHtmlUrl), AccessOperation.Search, ct, parserVersion: "gayfappy-scraper-v2");
+            return ParseSearchHtml(htmlDoc.Body, htmlDoc.FinalUri.AbsoluteUri);
         }
     }
 
@@ -242,8 +251,9 @@ public sealed class GayFappyScraperExtension : CoveExtensionBase, IScraperProvid
 
         if (Uri.TryCreate(normalizedUrl, UriKind.Absolute, out var uri) && WpJsonPostRegex.IsMatch(uri.AbsolutePath))
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, normalizedUrl, ct);
-            var videoDto = ParseVideoWpJson(json, normalizedUrl, videoInput);
+            var jsonDoc = await RequestExecutor.FetchDocumentAsync(
+                client, uri, AccessOperation.Metadata, ct, parserVersion: "gayfappy-scraper-v2");
+            var videoDto = ParseVideoWpJson(jsonDoc.Body, jsonDoc.FinalUri.AbsoluteUri, videoInput);
             return new ScrapedGalleryDto
             {
                 Title = videoDto.Title,
@@ -258,21 +268,25 @@ public sealed class GayFappyScraperExtension : CoveExtensionBase, IScraperProvid
             };
         }
 
-        var html = await ScraperUtilities.FetchHtmlAsync(client, normalizedUrl, ct);
-        var parsedVideo = ParseVideoHtml(html, normalizedUrl, videoInput);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            client, new Uri(normalizedUrl), AccessOperation.Metadata, ct, parserVersion: "gayfappy-scraper-v2");
+        var html = doc.Body;
+        var resolvedPageUrl = doc.FinalUri.AbsoluteUri;
+        var parsedVideo = ParseVideoHtml(html, resolvedPageUrl, videoInput);
 
         if (parsedVideo.PerformerNames.Count == 0 || parsedVideo.TagNames.Count == 0)
         {
-            var wpJsonUrl = ExtractWpJsonUrl(html, normalizedUrl);
+            var wpJsonUrl = ExtractWpJsonUrl(html, resolvedPageUrl);
             if (!string.IsNullOrWhiteSpace(wpJsonUrl))
             {
                 try
                 {
-                    var apiJson = await ScraperUtilities.FetchHtmlAsync(client, wpJsonUrl, ct);
-                    var parsedFromApi = ParseVideoWpJson(apiJson, normalizedUrl, videoInput);
+                    var apiDoc = await RequestExecutor.FetchDocumentAsync(
+                        client, new Uri(wpJsonUrl), AccessOperation.Metadata, ct, parserVersion: "gayfappy-scraper-v2");
+                    var parsedFromApi = ParseVideoWpJson(apiDoc.Body, resolvedPageUrl, videoInput);
                     parsedVideo = MergeVideoResults(parsedVideo, parsedFromApi);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException && !IsBlockingAccessException(ex))
                 {
                     // Fall back to html result
                 }
@@ -941,6 +955,15 @@ public sealed class GayFappyScraperExtension : CoveExtensionBase, IScraperProvid
 
         return null;
     }
+
+    private static bool IsBlockingAccessException(Exception ex)
+        => AccessWire.TryRead(ex, out var failure)
+        && failure!.Kind is AccessKind.RateLimited
+            or AccessKind.ChallengeRequired
+            or AccessKind.LoginRequired
+            or AccessKind.AgeConfirmationRequired
+            or AccessKind.AgeVerificationRequired
+            or AccessKind.PermissionDenied;
 
     private HttpClient CreateHttpClient()
     {

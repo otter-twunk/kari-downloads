@@ -173,16 +173,16 @@ public sealed class XcomDownloaderTests
     }
 
     [Theory]
-    [InlineData(1, "ERROR login required cookie=secret", "publicly accessible")]
-    [InlineData(1, "ERROR HTTP 429 token=secret", "rate limit")]
+    [InlineData(1, "ERROR login required cookie=secret", "authenticated session")]
+    [InlineData(1, "ERROR HTTP 429 token=secret", "rate-limiting")]
     [InlineData(1, "ERROR No video could be found", "No downloadable video")]
-    [InlineData(1, "ERROR random token=secret", "could not resolve")]
+    [InlineData(1, "ERROR random token=secret", "EXTERNAL_RESOLVER_FAILED")]
     [InlineData(0, "", "incompatible")]
     public async Task ResolverFailuresAreActionableAndDoNotLeakStderr(int code, string error, string expected)
     {
         var extension = new XcomDownloaderExtension(new Runner { Output = new(code, "not json", error) });
         using var host = new FakeDownloaderHost();
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(Request(), host, default));
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(Request(), host, default));
         Assert.Contains(expected, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("secret", exception.Message);
         Assert.Empty(Directory.GetFileSystemEntries(host.TempDirectory));

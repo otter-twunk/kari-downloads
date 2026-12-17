@@ -63,6 +63,12 @@
             ["POST /api/ext/batch-downloader/queue/retry-failed", "Re-queue all failed items in the queue"],
             ["DELETE /api/ext/batch-downloader/queue/{itemId}", "Remove a single non-running item from the queue"],
             ["POST /api/ext/batch-downloader/queue/clear", "Clear completed, skipped, or failed items from the queue"],
+            ["GET /api/ext/batch-downloader/access/capabilities", "Return access/capabilities status"],
+            ["GET /api/ext/batch-downloader/sessions/v2", "List site sessions v2"],
+            ["POST /api/ext/batch-downloader/sessions/v2", "Push site session v2 (64 KiB cap -> 413)"],
+            ["POST /api/ext/batch-downloader/sessions/v2/{siteKey}/test", "Test site session v2"],
+            ["DELETE /api/ext/batch-downloader/sessions/v2/{siteKey}", "Delete site session v2 (204 No Content)"],
+            ["GET /api/ext/batch-downloader/metadata-repairs", "Get metadata repair queue / status (metadata-repairs.v2)"],
             ["GET /api/ext/batch-downloader/sessions", "List scoped site session statuses and barrier states"],
             ["POST /api/ext/batch-downloader/sessions", "Store a scoped site session (cookies + User-Agent) pushed by cove-downloader-helper"],
             ["DELETE /api/ext/batch-downloader/sessions/{siteKey}", "Clear a stored scoped site session"]

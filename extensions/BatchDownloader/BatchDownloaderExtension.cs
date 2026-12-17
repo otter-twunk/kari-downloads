@@ -1,9 +1,12 @@
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -11,6 +14,36 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BatchDownloader;
+
+internal static class AccessApiPolicy
+{
+    public static IResult? EnsureAuthorized(HttpContext http, bool isMutation)
+    {
+        if (http.User?.Identity?.IsAuthenticated != true)
+            return Results.Json(new { code = "AUTHENTICATION_REQUIRED" }, statusCode: StatusCodes.Status401Unauthorized);
+
+        if (isMutation)
+        {
+            var authHeader = http.Request.Headers.Authorization.ToString();
+            var hasBearer = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase);
+            if (!hasBearer && http.Request.Headers.TryGetValue("Origin", out var originValues))
+            {
+                var originRaw = originValues.ToString().Trim();
+                if (!string.IsNullOrEmpty(originRaw) &&
+                    !originRaw.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!Uri.TryCreate(originRaw, UriKind.Absolute, out var originUri) ||
+                        !string.Equals(originUri.Authority, http.Request.Host.Value, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Results.Json(new { code = "CSRF_ORIGIN_REJECTED" }, statusCode: StatusCodes.Status403Forbidden);
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+}
 
 public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExtension, IApiExtension, IStatefulExtension
 {
@@ -25,13 +58,17 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     private readonly KariDownloadsBridgeHub _bridgeHub;
     private IExtensionServiceExchange? _exchange;
     private IExtensionServiceScopeFactory? _scopeFactory;
+    private IExtensionStore? _store;
 
     public BatchDownloaderExtension()
     {
         _queueService = new BatchDownloadQueueService(_loopbackClient);
         _bridgeHub = new KariDownloadsBridgeHub(
-            (siteKey, ct) => _sessionVault.GetForBridgeAsync(siteKey, ct),
-            (report, ct) => _sessionVault.ReportBarrierAsync(report, ct));
+            sessionLookup: (siteKey, ct) => _sessionVault.GetForBridgeAsync(siteKey, ct),
+            barrierReporter: (report, ct) => _sessionVault.ReportBarrierAsync(report, ct),
+            sessionHeadersLookup: (uri, op, ct) => _sessionVault.GetHeadersForUriAsync(uri, op, ct),
+            netscapeLookup: (siteKey, domains, ct) => _sessionVault.GetNetscapeForSiteAsync(siteKey, domains, ct),
+            revisionLookup: siteKey => _sessionVault.GetRevision(siteKey));
     }
 
     public BatchDownloadQueueService QueueService => _queueService;
@@ -39,6 +76,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
     public void SetStore(IExtensionStore store)
     {
+        _store = store;
         _queueService.AttachStore(store);
         _sessionVault.AttachStore(store);
     }
@@ -54,6 +92,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     {
         _scopeFactory = services.GetService<IExtensionServiceScopeFactory>();
         _exchange = services.GetService<IExtensionServiceExchange>();
+        if (_store != null)
+            _sessionVault.AttachProtection(_store, ProtectedSessionStore.CreateDefaultProtector(services));
         _exchange?.Publish(Id, _bridgeHub.AsDelegate());
         KariDownloads.Shared.KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
@@ -300,6 +340,157 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         .AllowWithoutCovePermission()
         .WithSummary("Delete a pushed site session")
         .WithDescription("Removes a stored site session from the extension session vault.");
+
+        group.MapGet("/access/capabilities", (HttpContext http) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false) is { } denied)
+                return denied;
+
+            return Results.Ok(new
+            {
+                protocolVersion = AccessWire.ProtocolVersion,
+                sessionPush = true,
+                encryptedPersistence = true,
+                structuredCookies = true,
+                partitionedCookies = "browser-only",
+                sessionHeadersByExactUri = true,
+                supportedSiteKeys = SitePolicyRegistry.SupportedSiteKeys,
+                resolverBackends = new[] { "native", "yt-dlp" },
+                browserWorker = false,
+                storeState = _sessionVault.StoreState
+            });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Get access/session v2 capabilities");
+
+        group.MapGet("/sessions/v2", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false) is { } denied)
+                return denied;
+
+            var sessions = await _sessionVault.ListStatusV2Async(ct);
+            return Results.Ok(new { storeState = _sessionVault.StoreState, sessions });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("List v2 redacted site session statuses");
+
+        group.MapPost("/sessions/v2", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+                return denied;
+
+            const int MaxBodyBytes = 64 * 1024;
+            if (http.Request.ContentLength is > MaxBodyBytes)
+                return Results.Json(new { code = "PAYLOAD_TOO_LARGE" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+
+            using var ms = new MemoryStream();
+            var buf = new byte[8192];
+            int read;
+            while ((read = await http.Request.Body.ReadAsync(buf, ct)) > 0)
+            {
+                if (ms.Length + read > MaxBodyBytes)
+                    return Results.Json(new { code = "PAYLOAD_TOO_LARGE" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+                ms.Write(buf, 0, read);
+            }
+
+            PushSiteSessionV2Request? dto;
+            try
+            {
+                dto = JsonSerializer.Deserialize<PushSiteSessionV2Request>(
+                    Encoding.UTF8.GetString(ms.ToArray()),
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            }
+            catch
+            {
+                return Results.BadRequest(new { code = "INVALID_JSON" });
+            }
+
+            if (dto == null)
+                return Results.BadRequest(new { code = "INVALID_PAYLOAD" });
+
+            var (ok, code, error, status) = await _sessionVault.PushV2Async(AccessOwner.DefaultDesktopScope, dto, ct);
+            if (!ok)
+                return Results.BadRequest(new { code = code ?? "INVALID_SESSION", error });
+
+            return Results.Ok(status);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Push scoped v2 site session");
+
+        group.MapPost("/sessions/v2/{siteKey}/test", async (HttpContext http, string siteKey, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+                return denied;
+
+            var policy = SitePolicyRegistry.TryGetBySiteKey(siteKey);
+            if (policy == null)
+                return Results.BadRequest(new { code = "UNSUPPORTED_SITE" });
+
+            var probeHost = policy.PageHosts.FirstOrDefault() ?? policy.SiteKey;
+            var probeUri = new Uri($"https://{probeHost}/");
+            try
+            {
+                using var probeClient = UrlPolicy.CreateSafeHttpClientCore();
+                await RequestExecutor.FetchDocumentAsync(probeClient, probeUri, AccessOperation.SessionProbe, ct);
+                await _sessionVault.MarkValidationResultAsync(policy.SiteKey, validated: true, ct: ct);
+                await _queueService.RepairQueue.WakeSiteAsync(policy.SiteKey, DateTimeOffset.UtcNow, ct);
+            }
+            catch (Exception ex) when (AccessWire.TryRead(ex, out var failure))
+            {
+                var state = failure!.Kind switch
+                {
+                    AccessKind.RateLimited => "RATE_LIMITED",
+                    AccessKind.ChallengeRequired => "CHALLENGE_REQUIRED",
+                    AccessKind.LoginRequired => "LOGIN_REQUIRED",
+                    AccessKind.AgeConfirmationRequired => "AGE_CONFIRMATION_REQUIRED",
+                    _ => "READY"
+                };
+                await _sessionVault.MarkValidationResultAsync(
+                    policy.SiteKey,
+                    validated: false,
+                    barrierState: state,
+                    barrierMessage: failure.Code,
+                    retryAt: failure.RetryAt,
+                    ct: ct);
+            }
+            catch
+            {
+                await _sessionVault.MarkValidationResultAsync(
+                    policy.SiteKey,
+                    validated: false,
+                    barrierState: "READY",
+                    barrierMessage: "SESSION_PROBE_FAILED",
+                    ct: ct);
+            }
+
+            var updated = (await _sessionVault.ListStatusV2Async(ct))
+                .FirstOrDefault(s => string.Equals(s.SiteKey, policy.SiteKey, StringComparison.OrdinalIgnoreCase));
+            return updated != null ? Results.Ok(updated) : Results.NotFound(new { code = "SESSION_NOT_FOUND" });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Run one controlled probe to validate a pushed site session");
+
+        group.MapDelete("/sessions/v2/{siteKey}", async (HttpContext http, string siteKey, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+                return denied;
+
+            _ = await _sessionVault.DeleteAsync(siteKey, ct);
+            return Results.NoContent();
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Delete a v2 pushed site session");
+
+        group.MapGet("/metadata-repairs", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false) is { } denied)
+                return denied;
+
+            var jobs = await _queueService.RepairQueue.ListAsync(ct);
+            return Results.Ok(new { jobs });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("List pending/completed post-import metadata repair jobs");
     }
 
     public static List<string> ExtractUrls(string? rawText, IEnumerable<string>? urls)

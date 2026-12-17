@@ -1,4 +1,5 @@
 using System.Net;
+using KariDownloads.Shared.Access;
 
 namespace KariDownloads.Shared;
 
@@ -30,10 +31,15 @@ internal static class SiteRequestGate
         var host = HostKey(uri);
         var minIntervalMs = (long)Math.Max(0, minInterval.TotalMilliseconds);
 
-        // Merge pushed site session (if any) without overriding explicit caller headers.
-        var session = await KariDownloadsBridge.TryGetSiteSessionAsync(url, ct);
-        var effectiveHeaders = MergeSessionHeaders(headers, session);
-        var cacheKey = BuildCacheKey(url, effectiveHeaders);
+        // Resolve exact-URI scoped session (if any) without overriding explicit caller headers.
+        var session = await KariDownloadsBridge.GetSessionHeadersForUriAsync(uri, AccessOperation.Page, ct);
+        var effectiveUa = !string.IsNullOrWhiteSpace(session?.UserAgent)
+            ? session.UserAgent!
+            : (headers != null && headers.TryGetValue("User-Agent", out var suppliedUa) ? suppliedUa : DownloaderUtilities.DefaultUserAgent);
+        var acceptLang = headers != null && headers.TryGetValue("Accept-Language", out var suppliedLang)
+            ? suppliedLang
+            : "en-US,en;q=0.9";
+        var cacheKey = CacheIdentity.DocumentKey(uri, AccessOwner.DefaultDesktopScope, session, effectiveUa, acceptLang, "v2");
 
         // Check short-lived HTML cache first so post-import scrapers reuse downloader HTML with 0 extra hits.
         var cachedHtml = await KariDownloadsBridge.TryGetCachedHtmlAsync(cacheKey, Clock(), ct);
@@ -58,16 +64,7 @@ internal static class SiteRequestGate
                 return cachedHtml;
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            var ua = session?.UserAgent;
-            if (!HasHeader(effectiveHeaders, "User-Agent"))
-                request.Headers.UserAgent.TryParseAdd(string.IsNullOrWhiteSpace(ua) ? ScraperUtilities.DefaultUserAgent : ua);
-            if (!HasHeader(effectiveHeaders, "Accept-Language"))
-                request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-            if (effectiveHeaders != null)
-            {
-                foreach (var (key, value) in effectiveHeaders)
-                    request.Headers.TryAddWithoutValidation(key, value);
-            }
+            EffectiveHeaders.Apply(request, headers, session, DownloaderUtilities.DefaultUserAgent);
 
             using var response = await client.SendAsync(request, ct);
             var body = await response.Content.ReadAsStringAsync(ct);
@@ -218,7 +215,7 @@ internal static class SiteRequestGate
         TimeSpan? value = retryAfter?.Delta
             ?? (retryAfter?.Date is { } date ? date - Clock() : null);
         if (value is { } v && v > TimeSpan.Zero)
-            return v > TimeSpan.FromHours(2) ? TimeSpan.FromHours(2) : v;
+            return v;
         return DefaultBlock;
     }
 

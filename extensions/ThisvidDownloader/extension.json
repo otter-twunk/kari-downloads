@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.thisvid",
   "name": "ThisVid Downloader",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Downloads video media and inline metadata from thisvid.com.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
@@ -36,6 +36,12 @@
       "displayName": "FFmpeg executable path",
       "type": "STRING",
       "description": "Path to ffmpeg executable. Defaults to Cove's bundled FFmpeg, then ffmpeg on PATH. FFprobe is expected next to it."
+    },
+    {
+      "name": "enableYtDlpFallback",
+      "displayName": "Enable yt-dlp parser fallback (opt-in)",
+      "type": "BOOLEAN",
+      "description": "Opt-in fallback to yt-dlp metadata/format resolution only when native parsing reports an extractor change (never used on login/age/permission denials)."
     }
   ],
   "externalDependencies": [

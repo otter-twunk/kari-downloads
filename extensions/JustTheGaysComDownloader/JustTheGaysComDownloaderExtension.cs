@@ -224,7 +224,9 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
 
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, HttpClient client, CancellationToken ct)
     {
-        if (_pageCache.TryGetValue(url, out var cached) && cached.Expiry > DateTime.UtcNow)
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("justthegays.com", ct);
+        var cacheKey = $"{url}|{revision}";
+        if (_pageCache.TryGetValue(cacheKey, out var cached) && cached.Expiry > DateTime.UtcNow)
             return cached.Page;
 
         var uri = new Uri(url);
@@ -243,7 +245,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
                 ImageUrl: null,
                 PerformerNames: [],
                 TagNames: []);
-            _pageCache[url] = (directPage, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[cacheKey] = (directPage, DateTime.UtcNow.AddMinutes(10));
             return directPage;
         }
 
@@ -251,7 +253,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
         {
             var json = await SiteRequestGate.FetchHtmlAsync(client, url, SiteRequestInterval, ct);
             var jsonPage = ParseJustTheGaysComWpJson(json, url);
-            _pageCache[url] = (jsonPage, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[cacheKey] = (jsonPage, DateTime.UtcNow.AddMinutes(10));
             return jsonPage;
         }
 
@@ -272,7 +274,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
                         if (!string.IsNullOrWhiteSpace(resolvedUrl) && !string.Equals(resolvedUrl, url, StringComparison.OrdinalIgnoreCase))
                         {
                             var resolvedPage = await InspectPageAsync(resolvedUrl, client, ct);
-                            _pageCache[url] = (resolvedPage, DateTime.UtcNow.AddMinutes(10));
+                            _pageCache[cacheKey] = (resolvedPage, DateTime.UtcNow.AddMinutes(10));
                             return resolvedPage;
                         }
                     }
@@ -289,9 +291,9 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
         var parsedCom = ParseJustTheGaysComHtml(comHtml, url, allowMissingMedia: true);
         if (!string.IsNullOrWhiteSpace(parsedCom.MediaUrl))
         {
-            _pageCache[url] = (parsedCom, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[cacheKey] = (parsedCom, DateTime.UtcNow.AddMinutes(10));
             if (!string.Equals(parsedCom.PageUrl, url, StringComparison.OrdinalIgnoreCase))
-                _pageCache[parsedCom.PageUrl] = (parsedCom, DateTime.UtcNow.AddMinutes(10));
+                _pageCache[$"{parsedCom.PageUrl}|{revision}"] = (parsedCom, DateTime.UtcNow.AddMinutes(10));
             return parsedCom;
         }
 
@@ -300,9 +302,9 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
         {
             var apiJson = await SiteRequestGate.FetchHtmlAsync(client, wpApiUrl, SiteRequestInterval, ct);
             var merged = MergeComHtmlAndWpJson(parsedCom, ParseJustTheGaysComWpJson(apiJson, url));
-            _pageCache[url] = (merged, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[cacheKey] = (merged, DateTime.UtcNow.AddMinutes(10));
             if (!string.Equals(merged.PageUrl, url, StringComparison.OrdinalIgnoreCase))
-                _pageCache[merged.PageUrl] = (merged, DateTime.UtcNow.AddMinutes(10));
+                _pageCache[$"{merged.PageUrl}|{revision}"] = (merged, DateTime.UtcNow.AddMinutes(10));
             return merged;
         }
 

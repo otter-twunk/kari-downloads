@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -45,9 +46,14 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
     {
         if (!XcomUrlParser.TryParse(url, out var status)) return [];
         string? failure = null;
-        var pushedSession = string.IsNullOrWhiteSpace(CookiesFile)
-            ? await KariDownloadsBridge.TryGetSiteSessionAsync(status.CanonicalUrl, ct)
-            : null;
+        string? netscapeCookies = null;
+        string? sessionUa = null;
+        if (string.IsNullOrWhiteSpace(CookiesFile))
+        {
+            netscapeCookies = await KariDownloadsBridge.GetSessionNetscapeForSiteAsync("x.com", ["x.com", "twitter.com"], ct);
+            var ctx = await KariDownloadsBridge.GetSessionHeadersForUriAsync(new Uri(status.CanonicalUrl), AccessOperation.Page, ct);
+            sessionUa = ctx?.UserAgent;
+        }
         try
         {
             var media = await _resolver.ResolveAsync(
@@ -55,8 +61,8 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
                 Executable,
                 ct,
                 CookiesFile,
-                pushedSession?.NetscapeCookiesText,
-                pushedSession?.UserAgent);
+                netscapeCookies,
+                sessionUa);
             if (status.MediaId != null) media = media.Where(m => m.Id == status.MediaId).ToArray();
             if (media.Count > 0)
                 return media.Select(m => new DownloaderUrlMatch(PrimaryDownloaderId,
@@ -124,16 +130,21 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
                     InlineImageMetadata: photos.Urls.Count == 1 ? new ScrapedImageDto { Title = photos.Title, Urls = [status.CanonicalUrl] } : null,
                     InlineGalleryMetadata: photos.Urls.Count > 1 ? new ScrapedGalleryDto { Title = photos.Title, Urls = [status.CanonicalUrl], StudioName = "X / Twitter" } : null);
             }
-            var pushedSession = string.IsNullOrWhiteSpace(CookiesFile)
-                ? await KariDownloadsBridge.TryGetSiteSessionAsync(status.CanonicalUrl, ct)
-                : null;
+            string? netscapeCookies = null;
+            string? sessionUa = null;
+            if (string.IsNullOrWhiteSpace(CookiesFile))
+            {
+                netscapeCookies = await KariDownloadsBridge.GetSessionNetscapeForSiteAsync("x.com", ["x.com", "twitter.com"], ct);
+                var ctx = await KariDownloadsBridge.GetSessionHeadersForUriAsync(new Uri(status.CanonicalUrl), AccessOperation.Page, ct);
+                sessionUa = ctx?.UserAgent;
+            }
             var media = await _resolver.ResolveAsync(
                 status,
                 Executable,
                 ct,
                 CookiesFile,
-                pushedSession?.NetscapeCookiesText,
-                pushedSession?.UserAgent);
+                netscapeCookies,
+                sessionUa);
             var selected = status.MediaId == null ? media.FirstOrDefault() : media.FirstOrDefault(m => m.Id == status.MediaId);
             if (selected == null) throw new InvalidOperationException("No downloadable progressive MP4 found for this status. Photo posts require the public photo fallback.");
             IEnumerable<XcomFormat> formats = selected.Formats;
@@ -142,13 +153,13 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
             var format = formats.OrderByDescending(f => f.Height ?? 0).ThenByDescending(f => f.Bitrate).FirstOrDefault()
                 ?? throw new InvalidOperationException("The selected quality or height limit is unavailable; choose another quality.");
             var localPath = Path.Combine(work, "video.mp4");
-            await SaveAsync(client, format.Url, localPath, host, 5, 90, ct, pushedSession?.UserAgent);
+            await SaveAsync(client, format.Url, localPath, host, 5, 90, ct, sessionUa);
             ct.ThrowIfCancellationRequested();
             return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(localPath, SafeName(selected.Title, status.StatusId) + ".mp4", InlineVideoMetadata: new ScrapedVideoDto
             {
                 Title = selected.Title, Details = selected.Details, Date = selected.Date,
                 StudioName = selected.Uploader, Urls = [status.CanonicalUrl]
-            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.xcom"), ct);
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.xcom"), ct, requestUrl: request.Url);
         }
         catch
         {

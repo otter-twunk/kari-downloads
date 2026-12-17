@@ -135,10 +135,12 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
         var localFileName = "downloaded" + extension;
 
-        var downloadHeaders = new Dictionary<string, string>(sessionHeaders, StringComparer.OrdinalIgnoreCase)
+        var downloadHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["Referer"] = pageInfo.PageUrl
         };
+        if (sessionHeaders.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
+            downloadHeaders["User-Agent"] = ua;
 
         string localPath;
         if (isHls)
@@ -234,8 +236,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         CancellationToken ct)
     {
         url = BoyfriendtvAuthHelper.CanonicalizePageUrl(url);
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("boyfriend.tv", ct);
         var cookieKey = headers.TryGetValue("Cookie", out var c) ? c : string.Empty;
-        var cacheKey = $"{url}|{cookieKey}";
+        var cacheKey = $"{url}|{revision}|{cookieKey}";
         if (_pageCache.TryGetValue(cacheKey, out var entry) && entry.Expiry > DateTime.UtcNow)
             return entry.Page;
 
@@ -247,24 +250,19 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                 ? pushedUa
                 : DownloaderUtilities.DefaultUserAgent);
 
-        using var response = await BoyfriendtvAuthHelper.SendWithRateLimitRetryAsync(
-            client,
-            () =>
-            {
-                var request = new HttpRequestMessage(HttpMethod.Get, url);
-                request.Headers.UserAgent.TryParseAdd(userAgent);
-                request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-                foreach (var (key, value) in headers)
-                {
-                    if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
-                        request.Headers.TryAddWithoutValidation(key, value);
-                }
-                return request;
-            },
-            ct);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.UserAgent.TryParseAdd(userAgent);
+        request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
+        foreach (var (key, value) in headers)
+        {
+            if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
+                request.Headers.TryAddWithoutValidation(key, value);
+        }
+
+        using var response = await client.SendAsync(request, ct);
         var html = await response.Content.ReadAsStringAsync(ct);
 
-        BoyfriendtvAuthHelper.ThrowIfBlockedOrAgeGated(response.StatusCode, html, url);
+        await BoyfriendtvAuthHelper.ThrowIfBlockedOrAgeGatedAsync(response, html, url, ct);
         response.EnsureSuccessStatusCode();
 
         var parsed = ParsePage(html, url);

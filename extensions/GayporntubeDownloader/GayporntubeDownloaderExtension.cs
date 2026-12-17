@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -200,6 +201,14 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
         {
             return await InspectPageAsync(url, host, ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+        {
+            throw;
+        }
         catch
         {
             return null;
@@ -208,54 +217,53 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
 
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
-        if (_pageCache.TryGetValue(url, out var cached) && cached.Expiry > DateTime.UtcNow)
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("gayporntube.com", ct);
+        var targetUrl = NormalizeVideoUrl(url);
+        var urlKey = $"{url}|{revision}";
+        var targetKey = $"{targetUrl}|{revision}";
+
+        if (_pageCache.TryGetValue(urlKey, out var cached) && cached.Expiry > DateTime.UtcNow)
             return cached.Page;
 
-        var targetUrl = NormalizeVideoUrl(url);
-        if (_pageCache.TryGetValue(targetUrl, out var targetCached) && targetCached.Expiry > DateTime.UtcNow)
+        if (_pageCache.TryGetValue(targetKey, out var targetCached) && targetCached.Expiry > DateTime.UtcNow)
             return targetCached.Page;
 
         var client = CreateHttpClient(host);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, targetUrl);
-        request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
-
-        using var response = await client.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode)
+        try
         {
-            // If the server responded with a redirect location (e.g. 404 with Location header)
-            if (response.Headers.Location is { } loc)
-            {
-                var redirectUrl = loc.IsAbsoluteUri ? loc.ToString() : new Uri(new Uri(targetUrl), loc).ToString();
-                return await InspectPageAsync(redirectUrl, host, ct);
-            }
-
-            // Fallback to embed endpoint if video page returned non-success
+            var doc = await RequestExecutor.FetchDocumentAsync(
+                client,
+                new Uri(targetUrl),
+                AccessOperation.Page,
+                ct,
+                parserVersion: "gayporntube-v2");
+            var parsed = ParsePage(doc.Body, doc.FinalUri.AbsoluteUri);
+            _pageCache[urlKey] = (parsed, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[targetKey] = (parsed, DateTime.UtcNow.AddMinutes(10));
+            return parsed;
+        }
+        catch (Exception ex) when (ex is HttpRequestException ||
+            (AccessWire.TryRead(ex, out var f) && f!.Kind == AccessKind.ContentUnavailable))
+        {
+            // Fallback to embed endpoint if video page returned 404/unavailable
             var idMatch = VideoIdRegex.Match(url);
             if (idMatch.Success && !targetUrl.Contains("/embed/"))
             {
                 var embedUrl = $"https://www.gayporntube.com/embed/{idMatch.Groups["id"].Value}";
-                using var embedReq = new HttpRequestMessage(HttpMethod.Get, embedUrl);
-                embedReq.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
-                using var embedRes = await client.SendAsync(embedReq, ct);
-                if (embedRes.IsSuccessStatusCode)
-                {
-                    var embedHtml = await embedRes.Content.ReadAsStringAsync(ct);
-                    var embedPage = ParsePage(embedHtml, embedUrl);
-                    _pageCache[url] = (embedPage, DateTime.UtcNow.AddMinutes(10));
-                    _pageCache[embedUrl] = (embedPage, DateTime.UtcNow.AddMinutes(10));
-                    return embedPage;
-                }
+                var embedDoc = await RequestExecutor.FetchDocumentAsync(
+                    client,
+                    new Uri(embedUrl),
+                    AccessOperation.Embed,
+                    ct,
+                    parserVersion: "gayporntube-v2");
+                var embedPage = ParsePage(embedDoc.Body, embedUrl);
+                _pageCache[urlKey] = (embedPage, DateTime.UtcNow.AddMinutes(10));
+                _pageCache[$"{embedUrl}|{revision}"] = (embedPage, DateTime.UtcNow.AddMinutes(10));
+                return embedPage;
             }
-
-            response.EnsureSuccessStatusCode();
+            throw;
         }
-
-        var html = await response.Content.ReadAsStringAsync(ct);
-        var parsed = ParsePage(html, targetUrl);
-        _pageCache[url] = (parsed, DateTime.UtcNow.AddMinutes(10));
-        _pageCache[targetUrl] = (parsed, DateTime.UtcNow.AddMinutes(10));
-        return parsed;
     }
 
     public static ResolvedMediaPage ParsePage(string html, string url)

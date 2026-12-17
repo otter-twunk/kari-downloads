@@ -61,6 +61,9 @@ export interface PersistentQueueItem {
   entityId?: number | null;
   qualityId?: string | null;
   status: "Pending" | "Running" | "Completed" | "Skipped" | "Failed";
+  stage?: "Pending" | "WaitingForAccess" | "Downloading" | "Completed" | "Failed" | "Skipped";
+  accessCode?: string | null;
+  retryAt?: string | null;
   progress: number;
   statusMessage?: string;
   importedEntityId?: number | null;
@@ -69,7 +72,7 @@ export interface PersistentQueueItem {
 }
 
 export interface PersistentQueueState {
-  runnerStatus: "Idle" | "Running" | "Paused";
+  runnerStatus: "Idle" | "Running" | "Paused" | "WaitingForAccess";
   finishAfterCurrent: boolean;
   activeJobId?: string | null;
   totalCount: number;
@@ -82,17 +85,24 @@ export interface PersistentQueueState {
   updatedAt?: string;
 }
 
-export interface RedactedSiteSession {
+export interface SiteSessionStatusV2 {
   siteKey: string;
-  cookieNames: string[];
-  cookieCount: number;
-  userAgent?: string | null;
+  sessionId: string;
+  revision: number;
   capturedAt: string;
-  expiresAt?: string | null;
-  isExpired: boolean;
+  retainUntil: string;
+  usableUnpartitionedCookieCount: number;
+  browserOnlyCookieCount: number;
+  cookieNames: string[];
+  verificationState: "UNVERIFIED" | "VALIDATED" | "REQUIRES_USER";
+  lastValidatedAt?: string | null;
+  nextCookieExpiry?: string | null;
   barrierState: string;
   barrierMessage?: string | null;
   barrierRetryAt?: string | null;
+  canProbe: boolean;
+  requiresUserAction: boolean;
+  storeState: string;
 }
 
 const LOCAL_CACHE_KEY = "cove.batchDownloader.queue.v1";
@@ -151,7 +161,8 @@ export function BatchDownloadPage() {
 
   // Persistent Download Queue State
   const [queueState, setQueueState] = useState<PersistentQueueState>(loadCachedQueue);
-  const [sessions, setSessions] = useState<RedactedSiteSession[]>([]);
+  const [sessions, setSessions] = useState<SiteSessionStatusV2[]>([]);
+  const [testingSiteKey, setTestingSiteKey] = useState<string | null>(null);
   const [submitSummary, setSubmitSummary] = useState<{
     queued: number;
     skipped: Array<{ url: string; reason: string }>;
@@ -168,7 +179,7 @@ export function BatchDownloadPage() {
 
   const fetchSessions = useCallback(async () => {
     try {
-      const res = await extensionFetch("/api/ext/batch-downloader/sessions");
+      const res = await extensionFetch("/api/ext/batch-downloader/sessions/v2");
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data?.sessions)) {
@@ -538,11 +549,25 @@ export function BatchDownloadPage() {
   };
 
   const handleDeleteSession = async (siteKey: string) => {
-    const res = await extensionFetch(`/api/ext/batch-downloader/sessions/${encodeURIComponent(siteKey)}`, {
+    const res = await extensionFetch(`/api/ext/batch-downloader/sessions/v2/${encodeURIComponent(siteKey)}`, {
       method: "DELETE",
     });
     if (res.ok) {
       void fetchSessions();
+    }
+  };
+
+  const handleTestSession = async (siteKey: string) => {
+    setTestingSiteKey(siteKey);
+    try {
+      const res = await extensionFetch(`/api/ext/batch-downloader/sessions/v2/${encodeURIComponent(siteKey)}/test`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        void fetchSessions();
+      }
+    } finally {
+      setTestingSiteKey(null);
     }
   };
 
@@ -618,23 +643,39 @@ export function BatchDownloadPage() {
           <span className="font-medium text-muted mr-1">Site Sessions:</span>
           {sessions.map((s) => {
             const hasBarrier = s.barrierState && s.barrierState !== "READY";
-            const tone = s.isExpired || hasBarrier
+            const tone = s.requiresUserAction || hasBarrier
               ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+              : s.verificationState === "VALIDATED"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-border bg-surface text-foreground";
+            const statusLabel = hasBarrier
+              ? s.barrierState
+              : s.verificationState === "VALIDATED"
+                ? `${s.usableUnpartitionedCookieCount} usable · Validated`
+                : `${s.usableUnpartitionedCookieCount} usable · Unverified`;
             return (
               <span
                 key={s.siteKey}
-                title={s.barrierMessage || `${s.cookieCount} wanted cookie(s): ${s.cookieNames.join(", ")}`}
+                title={`Retain until ${new Date(s.retainUntil).toLocaleString()}${s.browserOnlyCookieCount > 0 ? ` (${s.browserOnlyCookieCount} browser-only)` : ""}`}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${tone}`}
               >
                 <span className="font-medium">{s.siteKey}</span>
-                <span className="opacity-80">
-                  {hasBarrier ? s.barrierState : s.isExpired ? "Expired" : `${s.cookieCount} cookies`}
-                </span>
+                <span className="opacity-80">{statusLabel}</span>
+                {s.canProbe && (
+                  <button
+                    type="button"
+                    disabled={testingSiteKey === s.siteKey}
+                    onClick={() => handleTestSession(s.siteKey)}
+                    title={`Test ${s.siteKey} session`}
+                    className="ml-0.5 px-1.5 py-0.2 rounded bg-card/80 hover:bg-card text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {testingSiteKey === s.siteKey ? "..." : "Test"}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleDeleteSession(s.siteKey)}
-                  title={`Revoke ${s.siteKey} session`}
+                  title={`Clear ${s.siteKey} session`}
                   className="ml-0.5 hover:text-foreground cursor-pointer"
                 >
                   ×

@@ -6,6 +6,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -363,6 +364,14 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
         {
             return await InspectPageAsync(url, CreateHttpClient(host), ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+        {
+            throw;
+        }
         catch
         {
             return null;
@@ -371,7 +380,9 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
 
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, HttpClient client, CancellationToken ct)
     {
-        if (_pageCache.TryGetValue(url, out var cached) && cached.Expiry > DateTime.UtcNow)
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("gayfappy.com", ct);
+        var cacheKey = $"{url}|{revision}";
+        if (_pageCache.TryGetValue(cacheKey, out var cached) && cached.Expiry > DateTime.UtcNow)
             return cached.Page;
 
         var uri = new Uri(url);
@@ -390,34 +401,34 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
                 ImageUrl: null,
                 PerformerNames: [],
                 TagNames: []);
-            _pageCache[url] = (directResult, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[cacheKey] = (directResult, DateTime.UtcNow.AddMinutes(10));
             return directResult;
         }
 
         if (WpJsonPostRegex.IsMatch(uri.AbsolutePath))
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, url, ct);
-            var jsonResult = ParseGayFappyWpJson(json, url);
-            _pageCache[url] = (jsonResult, DateTime.UtcNow.AddMinutes(10));
+            var jsonDoc = await RequestExecutor.FetchDocumentAsync(client, uri, AccessOperation.Page, ct, parserVersion: "gayfappy-v2");
+            var jsonResult = ParseGayFappyWpJson(jsonDoc.Body, url);
+            _pageCache[cacheKey] = (jsonResult, DateTime.UtcNow.AddMinutes(10));
             return jsonResult;
         }
 
-        var html = await ScraperUtilities.FetchHtmlAsync(client, url, ct);
-        var parsedFromHtml = ParseGayFappyHtml(html, url);
+        var htmlDoc = await RequestExecutor.FetchDocumentAsync(client, uri, AccessOperation.Page, ct, parserVersion: "gayfappy-v2");
+        var parsedFromHtml = ParseGayFappyHtml(htmlDoc.Body, url);
 
         if (string.IsNullOrWhiteSpace(parsedFromHtml.VideoMediaUrl) && parsedFromHtml.GalleryImageUrls.Count == 0)
         {
             // Check if there is an alternate WP REST API JSON link to enrich
-            var wpJsonUrl = ExtractWpJsonUrl(html, url);
+            var wpJsonUrl = ExtractWpJsonUrl(htmlDoc.Body, url);
             if (!string.IsNullOrWhiteSpace(wpJsonUrl))
             {
                 try
                 {
-                    var apiJson = await ScraperUtilities.FetchHtmlAsync(client, wpJsonUrl, ct);
-                    var merged = MergeHtmlAndWpJson(parsedFromHtml, ParseGayFappyWpJson(apiJson, url));
-                    _pageCache[url] = (merged, DateTime.UtcNow.AddMinutes(10));
+                    var apiDoc = await RequestExecutor.FetchDocumentAsync(client, new Uri(wpJsonUrl), AccessOperation.Metadata, ct, parserVersion: "gayfappy-v2");
+                    var merged = MergeHtmlAndWpJson(parsedFromHtml, ParseGayFappyWpJson(apiDoc.Body, url));
+                    _pageCache[cacheKey] = (merged, DateTime.UtcNow.AddMinutes(10));
                     if (!string.Equals(merged.PageUrl, url, StringComparison.OrdinalIgnoreCase))
-                        _pageCache[merged.PageUrl] = (merged, DateTime.UtcNow.AddMinutes(10));
+                        _pageCache[$"{merged.PageUrl}|{revision}"] = (merged, DateTime.UtcNow.AddMinutes(10));
                     return merged;
                 }
                 catch
@@ -427,9 +438,9 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
             }
         }
 
-        _pageCache[url] = (parsedFromHtml, DateTime.UtcNow.AddMinutes(10));
+        _pageCache[cacheKey] = (parsedFromHtml, DateTime.UtcNow.AddMinutes(10));
         if (!string.Equals(parsedFromHtml.PageUrl, url, StringComparison.OrdinalIgnoreCase))
-            _pageCache[parsedFromHtml.PageUrl] = (parsedFromHtml, DateTime.UtcNow.AddMinutes(10));
+            _pageCache[$"{parsedFromHtml.PageUrl}|{revision}"] = (parsedFromHtml, DateTime.UtcNow.AddMinutes(10));
         return parsedFromHtml;
     }
 
