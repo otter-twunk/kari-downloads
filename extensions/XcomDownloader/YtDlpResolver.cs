@@ -68,7 +68,13 @@ public sealed record XcomMedia(string Id, string Title, string? Details, string?
 
 public sealed class YtDlpResolver(IXcomProcessRunner runner)
 {
-    public async Task<IReadOnlyList<XcomMedia>> ResolveAsync(XStatusRef status, string executable, CancellationToken ct, string? cookiesFile = null)
+    public async Task<IReadOnlyList<XcomMedia>> ResolveAsync(
+        XStatusRef status,
+        string executable,
+        CancellationToken ct,
+        string? cookiesFile = null,
+        string? netscapeCookiesContent = null,
+        string? userAgent = null)
     {
         string? temporaryCookies = null;
         ResolverOutput output;
@@ -84,13 +90,21 @@ public sealed class YtDlpResolver(IXcomProcessRunner runner)
                 File.Copy(cookiesFile, temporaryCookies);
                 arguments.AddRange(["--cookies", temporaryCookies]);
             }
+            else if (!string.IsNullOrWhiteSpace(netscapeCookiesContent))
+            {
+                temporaryCookies = Path.Combine(Path.GetTempPath(), "xcom-lease-" + Guid.NewGuid().ToString("N") + ".txt");
+                await File.WriteAllTextAsync(temporaryCookies, netscapeCookiesContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
+                arguments.AddRange(["--cookies", temporaryCookies]);
+            }
             else arguments.Add("--no-cookies");
+            if (!string.IsNullOrWhiteSpace(userAgent))
+                arguments.AddRange(["--user-agent", userAgent]);
             arguments.AddRange(["--", status.CanonicalUrl]);
             output = await runner.RunAsync(executable, arguments, ct);
         }
         finally
         {
-            if (temporaryCookies != null) File.Delete(temporaryCookies);
+            if (temporaryCookies != null && File.Exists(temporaryCookies)) File.Delete(temporaryCookies);
         }
         if (output.ExitCode != 0)
         {

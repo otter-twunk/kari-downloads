@@ -2,6 +2,7 @@ using BatchDownloader;
 
 namespace KariDownloads.Tests;
 
+[Collection("HostPacer")]
 public sealed class HostPacerTests : IDisposable
 {
     private DateTimeOffset _now = new(2026, 12, 11, 3, 30, 0, TimeSpan.Zero);

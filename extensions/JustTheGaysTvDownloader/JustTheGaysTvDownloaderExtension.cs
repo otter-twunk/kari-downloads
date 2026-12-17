@@ -117,6 +117,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 

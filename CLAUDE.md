@@ -6,13 +6,17 @@ Full autonomous agent contract lives in **[`AGENTS.md`](./AGENTS.md)**. Read it 
 
 ## What to read first (in order)
 
-1. **[`AGENTS.md`](./AGENTS.md)** — operational contract for autonomous downloader and scraper creation
-2. **[`.agents/plugins/cove-extension-builder/skills/cove-downloader-authoring/SKILL.md`](./.agents/plugins/cove-extension-builder/skills/cove-downloader-authoring/SKILL.md)** — when creating or modifying a Cove downloader (`IDownloaderProvider`)
-3. **[`.agents/plugins/cove-extension-builder/skills/cove-scraper-authoring/SKILL.md`](./.agents/plugins/cove-extension-builder/skills/cove-scraper-authoring/SKILL.md)** — when creating or modifying a Cove scraper (`IScraperProvider` or native YAML `scraper-pack`)
+1. **[`AGENTS.md`](./AGENTS.md)** — operational contract for autonomous plugin, downloader, and scraper creation
+2. **[`.agents/plugins/cove-extension-builder/skills/cove-plugin-authoring/SKILL.md`](./.agents/plugins/cove-extension-builder/skills/cove-plugin-authoring/SKILL.md)** — when creating or modifying a specialist plugin, UI extension, or API tool
+3. **[`.agents/plugins/cove-extension-builder/skills/cove-downloader-authoring/SKILL.md`](./.agents/plugins/cove-extension-builder/skills/cove-downloader-authoring/SKILL.md)** — when creating or modifying a Cove downloader (`IDownloaderProvider`)
+4. **[`.agents/plugins/cove-extension-builder/skills/cove-scraper-authoring/SKILL.md`](./.agents/plugins/cove-extension-builder/skills/cove-scraper-authoring/SKILL.md)** — when creating or modifying a Cove scraper (`IScraperProvider` or native YAML `scraper-pack`)
 
 ## Quick-reference commands
 
 ```bash
+# Scaffold a new compiled C# specialist plugin / UI extension:
+node scripts/new-extension.mjs --kind plugin --name <PluginName> --title "<Plugin Title>"
+
 # Scaffold a new compiled C# downloader (+ xUnit test):
 node scripts/new-extension.mjs --kind downloader --name <SiteName>Downloader --domain <example.com> --entity Video
 
@@ -28,7 +32,7 @@ npm run validate
 # Build & run offline xUnit fixture tests:
 npm run test
 
-# Full verification gate (validate + test + package & verify .zip):
+# Full verification gate (validate + build UI + test + package & verify .zip):
 npm run verify
 ```
 

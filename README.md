@@ -1,8 +1,8 @@
-# Kari Downloads — Cove Downloaders & Scrapers Repository
+# Kari Downloads — Cove Extensions, Downloaders & Scrapers Repository
 
-This repository houses custom **downloaders** (`IDownloaderProvider`) and **metadata scrapers** (`IScraperProvider` and native YAML `scraper-pack` extensions) for Kari's [Cove](https://github.com/yourcove/cove) server.
+This repository houses custom **specialist plugins/UI extensions** (`BatchDownloader`, `BatchScraper`, `ExtensionUpdater`), **downloaders** (`IDownloaderProvider`), and **metadata scrapers** (`IScraperProvider` and native YAML `scraper-pack` extensions) for Kari's [Cove](https://github.com/yourcove/cove) server.
 
-It is equipped with an autonomous agent (**`cove-extension-builder`**), domain skills (`cove-downloader-authoring`, `cove-scraper-authoring`), shared C# utilities, an offline xUnit fixture test harness, and one-command scaffolding and packaging scripts.
+It is equipped with an autonomous agent (**`cove-extension-builder`**), domain skills (`cove-plugin-authoring`, `cove-downloader-authoring`, `cove-scraper-authoring`), shared C# utilities (`KariDownloadsBridge`, `SiteRequestGate`, `MediaFinalizer`, `DownloaderUtilities`, `ScraperUtilities`), an offline xUnit fixture test harness, and one-command scaffolding, UI bundling, and packaging scripts.
 
 ---
 
@@ -16,16 +16,25 @@ Open this repository in **Antigravity** or **Claude Code** and ask for any downl
 
 The agent follows [`AGENTS.md`](./AGENTS.md) and the bundled skills in [`.agents/plugins/cove-extension-builder/`](./.agents/plugins/cove-extension-builder/) to:
 1. Inspect the target site's raw HTML/JSON, media streams, and structured metadata (`application/ld+json`, OpenGraph, embedded state, XPath, or REST APIs).
-2. Scaffold the extension, `extension.json`, `catalog.json` entry, and xUnit test file via [`scripts/new-extension.mjs`](./scripts/new-extension.mjs).
-3. Implement the downloader (`IDownloaderProvider`) or scraper (`IScraperProvider` / `scraper-pack`) using [`DownloaderUtilities.cs`](./extensions/Shared/DownloaderUtilities.cs) and [`ScraperUtilities.cs`](./extensions/Shared/ScraperUtilities.cs).
+2. Scaffold the extension, `extension.json`, `catalog.json` entry, and xUnit test file via [`scripts/new-extension.mjs`](./scripts/new-extension.mjs) (supports `--kind plugin|downloader|scraper|scraper-pack`).
+3. Implement the plugin, downloader (`IDownloaderProvider`), or scraper (`IScraperProvider` / `scraper-pack`) using [`KariDownloadsBridge.cs`](./extensions/Shared/KariDownloadsBridge.cs), [`SiteRequestGate.cs`](./extensions/Shared/SiteRequestGate.cs), [`MediaFinalizer.cs`](./extensions/Shared/MediaFinalizer.cs), [`DownloaderUtilities.cs`](./extensions/Shared/DownloaderUtilities.cs), and [`ScraperUtilities.cs`](./extensions/Shared/ScraperUtilities.cs).
 4. Write deterministic offline fixture unit tests in [`tests/KariDownloads.Tests/`](./tests/KariDownloads.Tests/) using [`FakeDownloaderHost`](./tests/KariDownloads.Tests/Infrastructure/FakeDownloaderHost.cs).
-5. Run `npm run verify` to validate the repo catalog/manifests, execute all xUnit tests, and package `artifacts/packages/<id>-<version>.zip`.
+5. Run `npm run verify` to validate the repo catalog/manifests, bundle extension UIs (`build-extension-ui.mjs`), execute all xUnit tests, and package `artifacts/packages/<id>-<version>.zip`.
+
+See [`MEDIA-OUTPUT-SPEC.md`](./MEDIA-OUTPUT-SPEC.md) for the faststart MP4/AAC output contract and [`DOWNLOAD-SCRAPE-WORKFLOW.md`](./DOWNLOAD-SCRAPE-WORKFLOW.md) for the end-to-end download, metadata, and session architecture.
 
 ---
 
 ## CLI Commands
 
 ```bash
+# Scaffold a new compiled C# specialist plugin / UI extension:
+node scripts/new-extension.mjs \
+  --kind plugin \
+  --name MyPlugin \
+  --title "My Plugin" \
+  --categories "ui,tools"
+
 # Scaffold a new compiled C# downloader (+ xUnit test):
 node scripts/new-extension.mjs \
   --kind downloader \
@@ -49,7 +58,7 @@ node scripts/new-extension.mjs \
   --domain mysite.com \
   --title "MySite Scraper Pack"
 
-# Run the full verification pipeline (validate + dotnet test + package .zip):
+# Run the full verification pipeline (validate + build UI + dotnet test + package .zip):
 npm run verify
 ```
 
@@ -58,8 +67,8 @@ npm run verify
 ## Extension Architecture & Build Wiring
 
 - **Single Source of Truth (`extension.json`)**: Each extension's `extension.json` owns its identity and metadata (`id`, `name`, `version`, `description`, `author`, `url`, `categories`, `minCoveVersion`, `entryDll`, `dependencies`, `permissions`, `settings`, `externalDependencies`). Compiled extensions extend `CoveExtensionBase`, which reads these fields from `extension.json` at load time.
-- **Central Host Contract Wiring**: [`Directory.Build.props`](./Directory.Build.props) and [`Directory.Build.targets`](./Directory.Build.targets) reference `Cove.Sdk` and `Cove.Core` (`v1.7.0`) **compile-only** and strip all host-provided assemblies (`Cove.Sdk`, `Cove.Core`, `Cove.Plugins`, `Microsoft.EntityFrameworkCore*`, `Npgsql*`, `Pgvector*`) from publish output.
-- **Release Tags & Rolling Distribution**: Each extension in [`extensions/catalog.json`](./extensions/catalog.json) has its own `tagPrefix` (e.g., `mysite-downloader/v0.1.0`). Pushing a matching tag triggers [`.github/workflows/build.yml`](./.github/workflows/build.yml) to build and publish that extension's versioned `.zip` archive to GitHub Releases, while also maintaining:
-  - **Static Rolling-Release URLs**: `https://github.com/otter-twunk/kari-downloads/releases/download/latest/<extensionId>-latest.zip`
-  - **Repo-Wide Feed**: `https://github.com/otter-twunk/kari-downloads/releases/download/latest/latest-manifest.json`
-  These rolling endpoints enable one-click installs and automated updates via tools like `ExtensionUpdater` without overriding Cove's official registry base URL.
+- **Central Host Contract Wiring**: [`Directory.Build.props`](./Directory.Build.props) and [`Directory.Build.targets`](./Directory.Build.targets) reference `Cove.Sdk` and `Cove.Core` (`v1.8.0`) **compile-only** and strip all host-provided assemblies (`Cove.Sdk`, `Cove.Core`, `Cove.Plugins`, `Microsoft.EntityFrameworkCore*`, `Npgsql*`, `Pgvector*`) from publish output.
+- **Release Tags & Rolling Distribution**: Each extension in [`extensions/catalog.json`](./extensions/catalog.json) has its own `tagPrefix` (e.g., `mysite-downloader/v0.1.0`). Pushing a matching tag triggers [`.gitea/workflows/build.yml`](./.gitea/workflows/build.yml) to build and publish that extension's versioned `.zip` archive to Gitea Releases, while also maintaining:
+  - **Static Rolling-Release URLs**: `<repo-url>/releases/download/latest/<extensionId>-latest.zip`
+  - **Repo-Wide Feed**: `<repo-url>/releases/download/latest/latest-manifest.json`
+  These rolling endpoints enable one-click installs and automated updates via `ExtensionUpdater` without overriding Cove's official registry base URL.

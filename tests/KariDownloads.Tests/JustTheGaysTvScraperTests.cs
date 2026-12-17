@@ -5,6 +5,7 @@ using KariDownloads.Tests.Infrastructure;
 
 namespace KariDownloads.Tests;
 
+[Collection("SiteRequestGate")]
 public sealed class JustTheGaysTvScraperTests
 {
     [Theory]

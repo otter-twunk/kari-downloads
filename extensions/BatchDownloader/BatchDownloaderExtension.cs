@@ -3,6 +3,7 @@ using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 using Cove.Plugins;
 using Cove.Sdk;
+using KariDownloads.Shared;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -18,15 +19,55 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         => matches.FirstOrDefault(m => !string.Equals(m.SupportedEntity, "Text", StringComparison.OrdinalIgnoreCase))
             ?? matches.FirstOrDefault();
     private static readonly Regex UrlExtractRegex = new(@"https?://[^\s<>'""{}|\\^`\]\)]+", RegexOptions.Compiled);
-    private readonly BatchDownloadQueueService _queueService = new();
+    private readonly BatchSessionVaultService _sessionVault = new();
+    private readonly LoopbackCoveApiClient _loopbackClient = new();
+    private readonly BatchDownloadQueueService _queueService;
+    private readonly KariDownloadsBridgeHub _bridgeHub;
+    private IExtensionServiceExchange? _exchange;
+    private IExtensionServiceScopeFactory? _scopeFactory;
+
+    public BatchDownloaderExtension()
+    {
+        _queueService = new BatchDownloadQueueService(_loopbackClient);
+        _bridgeHub = new KariDownloadsBridgeHub(
+            (siteKey, ct) => _sessionVault.GetForBridgeAsync(siteKey, ct),
+            (report, ct) => _sessionVault.ReportBarrierAsync(report, ct));
+    }
 
     public BatchDownloadQueueService QueueService => _queueService;
+    public BatchSessionVaultService SessionVault => _sessionVault;
 
-    public void SetStore(IExtensionStore store) => _queueService.AttachStore(store);
+    public void SetStore(IExtensionStore store)
+    {
+        _queueService.AttachStore(store);
+        _sessionVault.AttachStore(store);
+    }
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
         services.AddSingleton(_queueService);
+        services.AddSingleton(_sessionVault);
+        services.AddSingleton(_loopbackClient);
+    }
+
+    public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
+    {
+        _scopeFactory = services.GetService<IExtensionServiceScopeFactory>();
+        _exchange = services.GetService<IExtensionServiceExchange>();
+        _exchange?.Publish(Id, _bridgeHub.AsDelegate());
+        KariDownloads.Shared.KariDownloadsBridge.AttachServices(services);
+        return Task.CompletedTask;
+    }
+
+    public override async Task ShutdownAsync(CancellationToken ct = default)
+    {
+        _exchange?.WithdrawAll(Id);
+        if (_scopeFactory != null)
+        {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            await _loopbackClient.RevokeActiveTokenAsync(scope.ServiceProvider);
+        }
+        _loopbackClient.Dispose();
     }
 
     public override UIManifest GetUIManifest()
@@ -230,6 +271,35 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         .AllowWithoutCovePermission()
         .WithSummary("Clear finished or all items from the download queue")
         .WithDescription("Removes completed, skipped, and failed items (or all items when onlyFinished=false) from the persistent download queue.");
+
+        group.MapGet("/sessions", async (CancellationToken ct) =>
+        {
+            var sessions = await _sessionVault.ListRedactedAsync(ct);
+            return Results.Ok(new { sessions });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("List pushed site sessions (redacted)")
+        .WithDescription("Returns redacted metadata for pushed site sessions (cookie names, count, User-Agent, expiry, and barrier status; never raw cookie values).");
+
+        group.MapPost("/sessions", async ([FromBody] PushSiteSessionRequest request, CancellationToken ct) =>
+        {
+            var (ok, error, session) = await _sessionVault.PushAsync(request, ct);
+            if (!ok)
+                return Results.BadRequest(new { error });
+            return Results.Ok(session);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Push scoped site session cookies and User-Agent")
+        .WithDescription("Validates and stores allowlisted functional session/consent cookies and matching browser User-Agent for a supported downloader site.");
+
+        group.MapDelete("/sessions/{siteKey}", async (string siteKey, CancellationToken ct) =>
+        {
+            var removed = await _sessionVault.DeleteAsync(siteKey, ct);
+            return removed ? Results.Ok(new { removed = true, siteKey }) : Results.NotFound(new { error = "Session not found." });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Delete a pushed site session")
+        .WithDescription("Removes a stored site session from the extension session vault.");
     }
 
     public static List<string> ExtractUrls(string? rawText, IEnumerable<string>? urls)
@@ -394,6 +464,12 @@ public sealed class BatchQueueApiRequest
     public bool? AutoApplyMetadata { get; set; }
     public bool? AllowDuplicates { get; set; }
     public bool? AutoStart { get; set; }
+    public bool? CreateMissingTags { get; set; }
+    public bool? CreateMissingPerformers { get; set; }
+    public bool? CreateMissingStudio { get; set; }
+    public bool? MarkOrganized { get; set; }
+    public bool? HydratePerformers { get; set; }
+    public BatchGenerateOptionsDto? Generate { get; set; }
 }
 
 public sealed class BatchMatchApiRequest

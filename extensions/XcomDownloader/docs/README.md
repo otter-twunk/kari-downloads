@@ -1,7 +1,7 @@
 # X / Twitter Downloader
 
-`karinauts.downloaders.xcom` requires Cove 1.8.0 or later. Install the local
-`artifacts/packages/karinauts.downloaders.xcom-0.1.2.zip` through Cove's Settings →
+`karinauts.downloaders.xcom` (`v0.1.4`) requires Cove 1.8.0 or later. Install the local
+`artifacts/packages/karinauts.downloaders.xcom-0.1.4.zip` through Cove's Settings →
 Extensions → Install from File. This package contains the extension, not yt-dlp.
 
 Install [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) separately on the
@@ -20,7 +20,9 @@ and nonstandard ports are rejected.
 
 Videos are resolved by a child yt-dlp process. Cove's host HTTP client streams the
 selected progressive MP4 from `video.twimg.com` into an isolated temporary
-directory. No FFmpeg is required: adaptive HLS/DASH and separate audio/video
+directory, then passes it through `MediaFinalizer.CompleteVideoAsync` (optional
+`ffmpeg` for `+faststart`/AAC conformance; never fails the job if `ffmpeg` is
+absent). Adaptive HLS/DASH and separate audio/video
 formats are excluded. Best chooses the highest available height, then bitrate.
 Only real source formats appear in the quality picker. The host's maximum height
 applies when no specific quality is selected; unavailable selections fail rather
@@ -61,9 +63,14 @@ exposed image where present.
 
 User yt-dlp configuration and automatic browser cookie extraction are disabled.
 Cookie files are disabled unless `cookiesFile` explicitly names a user-supplied
-Netscape-format X cookies export. Use an authorized session that can access the
-post. The export is copied temporarily for yt-dlp, preserving the original, and
-the temporary copy is deleted after resolution, including failures/cancellation.
+Netscape-format X cookies export, or an ephemeral `x.com` session (cookies +
+browser User-Agent) was pushed to `BatchDownloader`'s `Site Sessions` vault via
+`cove-downloader-helper`. When a pushed session is present, it is written to a
+short-lived Netscape cookie file for `yt-dlp` along with `--user-agent` and
+deleted immediately after resolution, including failures/cancellation. Use an
+authorized session that can access the post. When `cookiesFile` is used, the
+export is copied temporarily for yt-dlp, preserving the original, and the
+temporary copy is deleted after resolution, including failures/cancellation.
 Cookies and raw tool output are never logged. Without a configured export,
 login-gated posts cannot resolve. Restricted/blurred previews are never treated
 as photo downloads. Only yt-dlp's Twitter extractors are

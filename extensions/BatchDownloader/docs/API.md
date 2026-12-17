@@ -2,38 +2,23 @@
 
 > **Audience**: Autonomous coding agents, LLM tool callers, and third-party client developers (e.g. iOS apps, macOS Shortcuts, Raycast extensions, CLI tools).  
 > **Extension ID**: `karinauts.tools.batch-downloader`  
-> **API Version**: `v1` (Extension `v0.1.1`+)  
+> **API Version**: `v1` (Extension `v0.1.7`+)  
 > **Base Protocol**: HTTP/1.1 or HTTP/2 over HTTPS (or HTTP on local dev networks)
 
 ---
 
 ## 1. System Overview & Architecture
 
-The **Batch URL Downloader** extension extends the upstream [Cove](https://github.com/yourcove/cove) media server with high-level endpoints for batch URL ingestion, automated downloader matching, initial metadata tagging (tags, performers, studio), and asynchronous background job execution.
+The **Batch URL Downloader** extension extends the upstream [Cove](https://github.com/yourcove/cove) media server with high-level endpoints for batch URL ingestion, automated downloader matching, initial metadata tagging (tags, performers, studio, group), persistent queue control, post-import metadata/generation, and scoped site session management.
 
-```
-┌────────────────────────────────────────────────────────┐
-│               Third-Party Client (e.g. iOS)            │
-│  - Shares URLs / raw clipboard text                    │
-│  - Passes optional Tag IDs, Studio ID, Performer IDs   │
-└──────────────────────────┬─────────────────────────────┘
-                           │ POST /api/ext/batch-downloader/queue
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│         Cove Server (BatchDownloader Extension)        │
-│  1. Ingests & sanitizes URLs (regex + URL parser)      │
-│  2. Resolves IDownloaderProvider per URL               │
-│  3. Pre-creates entities with initial metadata tags    │
-│  4. Enqueues job to Cove IJobService                   │
-│  5. Returns 202 Accepted with jobId                    │
-└──────────────────────────┬─────────────────────────────┘
-                           │ GET /api/jobs/{jobId}
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│                 Cove Native Job Engine                 │
-│  - Executes downloads asynchronously                   │
-│  - Reports progress (0.0 to 1.0) and status messages   │
-└────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+  Client["Client (Web UI / Shortcuts / Helper)"] -->|POST /api/ext/batch-downloader/queue| BD["BatchDownloader Extension"]
+  Helper["cove-downloader-helper"] -->|POST /api/ext/batch-downloader/sessions| Vault["BatchSessionVaultService"]
+  BD --> P1["Extract and match URLs concurrently"]
+  P1 --> P2["Optional placeholder entity (studio, tags, performers, group)"]
+  P2 --> P3["Persistent queue in Cove IJobService (GET /api/jobs/{jobId})"]
+  P3 --> P4["Post-import metadata: /api/scrape-attempts -> /apply or KariDownloadsBridge fallback"]
 ```
 
 ---
@@ -132,9 +117,11 @@ POST /api/ext/batch-downloader/queue
 {
   "rawText": "string (optional)",
   "urls": ["string (optional)"],
+  "items": [{ "url": "https://site.com/video1", "quality": "1080p" }],
   "entity": "string (optional, default: \"auto\")",
   "tagIds": [1, 2],
   "studioId": 10,
+  "groupId": 4,
   "performerIds": [3, 4],
   "autoApplyMetadata": true,
   "allowDuplicates": false
@@ -144,16 +131,18 @@ POST /api/ext/batch-downloader/queue
 #### Field Specifications
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :---: | :---: | :--- |
-| `rawText` | `string` | No* | `null` | Raw text pasted from clipboard/notes. URLs matching `https?://[^\s<>'\"{}|\\^`\]\)]+` are extracted and sanitized. |
+| `rawText` | `string` | No* | `null` | Raw text pasted from clipboard/notes. URLs are extracted and sanitized. |
 | `urls` | `string[]` | No* | `null` | Array of discrete URLs. Merged and de-duplicated with any URLs found in `rawText`. |
-| `entity` | `string` | No | `"auto"` | Target entity type. Enum: `"auto"`, `"Video"`, `"Gallery"`, `"Image"`, `"Audio"`. When `"auto"`, the matched downloader determines entity type. |
+| `items` | `object[]` | No* | `null` | Optional pre-inspected items with per-item quality selection. |
+| `entity` | `string` | No | `"auto"` | Target entity type. Enum: `"auto"`, `"Video"`, `"Gallery"`, `"Image"`, `"Audio"`. |
 | `tagIds` | `int[]` | No | `null` | Array of existing Cove Tag IDs to attach to all items in the batch. |
 | `studioId` | `int` | No | `null` | Existing Cove Studio ID to attach to all items in the batch. |
+| `groupId` | `int` | No | `null` | Existing Cove Group / Series ID to attach to all items in the batch. |
 | `performerIds` | `int[]` | No | `null` | Array of existing Cove Performer IDs to attach to all items in the batch. |
-| `autoApplyMetadata`| `bool` | No | `true` | When `true`, Cove runs configured metadata scrapers after each item finishes downloading. |
+| `autoApplyMetadata`| `bool` | No | `true` | When `true`, `BatchDownloader` runs matching URL scrapers (`/api/scrape-attempts` → `/apply`) or falls back to cached `InlineVideoMetadata` via `KariDownloadsBridge`. |
 | `allowDuplicates` | `bool` | No | `false` | When `false`, URLs or files already existing in the Cove library are skipped. |
 
-*\*At least one of `rawText` or `urls` must contain at least one valid HTTP/HTTPS URL.*
+*\*At least one of `rawText`, `urls`, or `items` must contain at least one valid HTTP/HTTPS URL.*
 
 #### Response Schema (`202 Accepted`)
 ```json
@@ -230,6 +219,26 @@ Pending ──► Running ──► Completed
 - `status`: `"Pending"` | `"Running"` | `"Completed"` | `"Failed"` | `"Cancelled"`
 - `progress`: Floating point number from `0.0` to `1.0` (multiply by 100 for percentage).
 - `statusMessage`: Real-time status string showing currently downloading item.
+
+### 3.4 Queue Control & Scoped Site Sessions
+
+All endpoints below are under `/api/ext/batch-downloader` and require an authenticated Cove principal (`.AllowWithoutCovePermission()`).
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /queue` | Return the persistent queue state, counters, and items |
+| `POST /queue/pause` | Pause queue processing and return the active item to `Pending` |
+| `POST /queue/resume` | Resume processing `Pending` items in the queue |
+| `POST /queue/finish-after-current` | Toggle finish-after-current-job drain mode (`{ "enabled": true \| false }`) |
+| `POST /queue/skip-current` | Skip the currently running item and advance |
+| `POST /queue/skip/{itemId}` | Skip a specific pending or running item |
+| `POST /queue/retry/{itemId}` | Reset a failed or skipped item to `Pending` and start processing |
+| `POST /queue/retry-failed` | Reset all `Failed` and `Skipped` items to `Pending` and start processing |
+| `DELETE /queue/{itemId}` | Remove a specific item from the queue (cancelling if running) |
+| `POST /queue/clear` | Clear completed, skipped, and failed items (`?onlyFinished=true\|false`) |
+| `GET /sessions` | List redacted metadata for pushed site sessions (cookie names, count, User-Agent, expiry, barrier status) |
+| `POST /sessions` | Store allowlisted functional/consent cookies and browser `User-Agent` pushed by `cove-downloader-helper` |
+| `DELETE /sessions/{siteKey}` | Remove a stored site session from the vault |
 
 ---
 

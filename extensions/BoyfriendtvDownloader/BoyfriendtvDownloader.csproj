@@ -16,6 +16,7 @@
     <Compile Include="..\Shared\FfmpegLocator.cs" Link="Shared\FfmpegLocator.cs" />
     <Compile Include="..\Shared\MediaOutputSpec.cs" Link="Shared\MediaOutputSpec.cs" />
     <Compile Include="..\Shared\MediaFinalizer.cs" Link="Shared\MediaFinalizer.cs" />
+    <Compile Include="..\Shared\KariDownloadsBridge.cs" Link="Shared\KariDownloadsBridge.cs" />
   </ItemGroup>
 
 </Project>

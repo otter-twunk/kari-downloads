@@ -3,6 +3,7 @@ using KariDownloads.Shared;
 
 namespace KariDownloads.Tests;
 
+[Collection("SiteRequestGate")]
 public sealed class SiteRequestGateTests : IDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2.5);

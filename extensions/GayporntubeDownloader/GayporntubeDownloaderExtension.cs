@@ -73,6 +73,7 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 

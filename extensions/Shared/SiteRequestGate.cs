@@ -1,11 +1,11 @@
-using System.Collections.Concurrent;
 using System.Net;
 
 namespace KariDownloads.Shared;
 
 /// <summary>
 /// Paces requests to a site that rate-limits, and stops sending them once the site says to back off.
-/// Requests to one host run one at a time, at least <c>minInterval</c> apart. A 429, or a firewall
+/// Requests to one host run one at a time, at least <c>minInterval</c> apart, shared across all
+/// <c>kari-downloads</c> extensions via <see cref="KariDownloadsBridge"/>. A 429, or a firewall
 /// challenge or block (a Sucuri 307 or 403/503 page, a Cloudflare cf-mitigated response, or
 /// justthegays.tv's "looks automated" 403 page), blocks the host until its Retry-After expires
 /// (20 minutes when none is given); requests in that window fail at once without touching the network,
@@ -15,19 +15,9 @@ internal static class SiteRequestGate
 {
     public static readonly TimeSpan DefaultBlock = TimeSpan.FromMinutes(20);
 
-    private static readonly ConcurrentDictionary<string, HostState> States = new(StringComparer.OrdinalIgnoreCase);
-
     // Replaceable in tests.
     internal static Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
     internal static Func<TimeSpan, CancellationToken, Task> Delay = Task.Delay;
-
-    private sealed class HostState
-    {
-        public readonly SemaphoreSlim Lock = new(1, 1);
-        public DateTimeOffset NextAllowed = DateTimeOffset.MinValue;
-        public DateTimeOffset BlockedUntil = DateTimeOffset.MinValue;
-        public string? BlockReason;
-    }
 
     public static async Task<string> FetchHtmlAsync(
         HttpClient client,
@@ -36,50 +26,75 @@ internal static class SiteRequestGate
         CancellationToken ct,
         IReadOnlyDictionary<string, string>? headers = null)
     {
-        var host = HostKey(new Uri(url));
-        var state = States.GetOrAdd(host, _ => new HostState());
+        var uri = new Uri(url);
+        var host = HostKey(uri);
+        var minIntervalMs = (long)Math.Max(0, minInterval.TotalMilliseconds);
 
-        await state.Lock.WaitAsync(ct);
+        // Merge pushed site session (if any) without overriding explicit caller headers.
+        var session = await KariDownloadsBridge.TryGetSiteSessionAsync(url, ct);
+        var effectiveHeaders = MergeSessionHeaders(headers, session);
+        var cacheKey = BuildCacheKey(url, effectiveHeaders);
+
+        // Check short-lived HTML cache first so post-import scrapers reuse downloader HTML with 0 extra hits.
+        var cachedHtml = await KariDownloadsBridge.TryGetCachedHtmlAsync(cacheKey, Clock(), ct);
+        if (!string.IsNullOrEmpty(cachedHtml))
+            return cachedHtml;
+
+        var acquire = await KariDownloadsBridge.AcquireHostGateAsync(host, minIntervalMs, Clock(), ct);
+        if (!acquire.Allowed)
+            ThrowBlocked(host, acquire.BlockedUntil ?? Clock() + DefaultBlock, acquire.BlockReason);
+
+        DateTimeOffset? blockedUntil = null;
+        string? blockReason = null;
+
         try
         {
-            ThrowIfBlocked(host, state);
+            if (acquire.WaitMs > 0)
+                await Delay(TimeSpan.FromMilliseconds(acquire.WaitMs), ct);
 
-            var wait = state.NextAllowed - Clock();
-            if (wait > TimeSpan.Zero)
-                await Delay(wait, ct);
+            // Re-check cache after waiting on the host lock.
+            cachedHtml = await KariDownloadsBridge.TryGetCachedHtmlAsync(cacheKey, Clock(), ct);
+            if (!string.IsNullOrEmpty(cachedHtml))
+                return cachedHtml;
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.UserAgent.TryParseAdd(ScraperUtilities.DefaultUserAgent);
-            request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-            if (headers != null)
+            var ua = session?.UserAgent;
+            if (!HasHeader(effectiveHeaders, "User-Agent"))
+                request.Headers.UserAgent.TryParseAdd(string.IsNullOrWhiteSpace(ua) ? ScraperUtilities.DefaultUserAgent : ua);
+            if (!HasHeader(effectiveHeaders, "Accept-Language"))
+                request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
+            if (effectiveHeaders != null)
             {
-                foreach (var (key, value) in headers)
+                foreach (var (key, value) in effectiveHeaders)
                     request.Headers.TryAddWithoutValidation(key, value);
             }
 
-            try
-            {
-                using var response = await client.SendAsync(request, ct);
-                var body = await response.Content.ReadAsStringAsync(ct);
+            using var response = await client.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
 
-                if (IsBackOffResponse(response, body, out var reason))
-                {
-                    state.BlockedUntil = Clock() + RetryAfter(response);
-                    state.BlockReason = reason;
-                    ThrowIfBlocked(host, state);
-                }
-
-                response.EnsureSuccessStatusCode();
-                return body;
-            }
-            finally
+            if (IsBackOffResponse(response, body, out var reason, out var barrierKind))
             {
-                state.NextAllowed = Clock() + minInterval;
+                var retryDelta = RetryAfter(response);
+                blockedUntil = Clock() + retryDelta;
+                blockReason = reason;
+                await KariDownloadsBridge.ReportBarrierAsync(url, barrierKind, reason, blockedUntil, ct);
+                ThrowBlocked(host, blockedUntil.Value, blockReason, barrierKind);
             }
+
+            response.EnsureSuccessStatusCode();
+            await KariDownloadsBridge.StoreCachedHtmlAsync(cacheKey, body, Clock(), ct);
+            return body;
         }
         finally
         {
-            state.Lock.Release();
+            await KariDownloadsBridge.ReleaseHostGateAsync(
+                host,
+                acquire.LeaseId,
+                minIntervalMs,
+                Clock(),
+                blockedUntil,
+                blockReason,
+                CancellationToken.None);
         }
     }
 
@@ -87,32 +102,66 @@ internal static class SiteRequestGate
     public static bool IsBlocked(string url)
     {
         return Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            && States.TryGetValue(HostKey(uri), out var state)
-            && state.BlockedUntil > Clock();
+            && KariDownloadsBridge.IsHostGateBlockedAsync(HostKey(uri), Clock(), CancellationToken.None)
+                .GetAwaiter().GetResult();
     }
 
-    internal static void ResetForTests() => States.Clear();
-
-    private static void ThrowIfBlocked(string host, HostState state)
+    internal static void ResetForTests()
     {
-        var until = state.BlockedUntil;
-        if (until <= Clock())
-            return;
-
-        var minutes = Math.Max(1, (int)Math.Ceiling((until - Clock()).TotalMinutes));
-        throw new SiteRateLimitedException(
-            host,
-            until,
-            $"{host} is rate-limiting requests ({state.BlockReason}). Requests to it are paused for about " +
-            $"{minutes} more minute(s), until {until.ToLocalTime():HH:mm}; retry this item after that.");
+        KariDownloadsBridge.ResetRemoteForTestsAsync().GetAwaiter().GetResult();
     }
 
-    private static bool IsBackOffResponse(HttpResponseMessage response, string body, out string reason)
+    private static IReadOnlyDictionary<string, string>? MergeSessionHeaders(
+        IReadOnlyDictionary<string, string>? headers,
+        BridgedSiteSession? session)
+    {
+        if (session == null)
+            return headers;
+
+        var merged = headers != null
+            ? new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(session.CookieHeader) && !merged.ContainsKey("Cookie"))
+            merged["Cookie"] = session.CookieHeader;
+
+        if (!string.IsNullOrWhiteSpace(session.UserAgent) && !merged.ContainsKey("User-Agent"))
+            merged["User-Agent"] = session.UserAgent;
+
+        return merged;
+    }
+
+    private static bool HasHeader(IReadOnlyDictionary<string, string>? headers, string name)
+        => headers != null && headers.ContainsKey(name);
+
+    private static string BuildCacheKey(string url, IReadOnlyDictionary<string, string>? headers)
+        => $"{KariDownloadsBridge.StripFragment(url.Trim())}|{KariDownloadsBridge.ComputeCookieHash(headers)}";
+
+    private static void ThrowBlocked(
+        string host,
+        DateTimeOffset until,
+        string? reason,
+        SiteBarrierKind barrierKind = SiteBarrierKind.RateLimited)
+    {
+        var minutes = Math.Max(1, (int)Math.Ceiling((until - Clock()).TotalMinutes));
+        var msg = $"{host} is rate-limiting requests ({reason}). Requests to it are paused for about " +
+            $"{minutes} more minute(s), until {until.ToLocalTime():HH:mm}; retry this item after that.";
+        var ex = new SiteRateLimitedException(host, until, msg, barrierKind);
+        ex.Data["KariBarrier"] = barrierKind.ToString();
+        throw ex;
+    }
+
+    private static bool IsBackOffResponse(
+        HttpResponseMessage response,
+        string body,
+        out string reason,
+        out SiteBarrierKind barrierKind)
     {
         var status = (int)response.StatusCode;
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
             reason = "HTTP 429 Too Many Requests";
+            barrierKind = SiteBarrierKind.RateLimited;
             return true;
         }
 
@@ -122,6 +171,7 @@ internal static class SiteRequestGate
                 || body.Contains("Request blocked", StringComparison.OrdinalIgnoreCase)))
         {
             reason = "the site's firewall blocked the request as automated traffic, HTTP 403";
+            barrierKind = SiteBarrierKind.ChallengeRequired;
             return true;
         }
 
@@ -129,6 +179,7 @@ internal static class SiteRequestGate
         if (response.Headers.Contains("cf-mitigated"))
         {
             reason = $"Cloudflare challenge, HTTP {status}";
+            barrierKind = SiteBarrierKind.ChallengeRequired;
             return true;
         }
 
@@ -136,16 +187,19 @@ internal static class SiteRequestGate
         if (firewall && (status is >= 300 and < 400 || status is 403 or 503))
         {
             reason = $"Sucuri firewall challenge, HTTP {status}";
+            barrierKind = SiteBarrierKind.ChallengeRequired;
             return true;
         }
 
         if (firewall && status == 200 && body.Contains("sucuri_cloudproxy_js", StringComparison.OrdinalIgnoreCase))
         {
             reason = "Sucuri firewall challenge page";
+            barrierKind = SiteBarrierKind.ChallengeRequired;
             return true;
         }
 
         reason = string.Empty;
+        barrierKind = SiteBarrierKind.None;
         return false;
     }
 
@@ -175,9 +229,14 @@ internal static class SiteRequestGate
     }
 }
 
-internal sealed class SiteRateLimitedException(string host, DateTimeOffset blockedUntil, string message)
+internal sealed class SiteRateLimitedException(
+    string host,
+    DateTimeOffset blockedUntil,
+    string message,
+    SiteBarrierKind barrierKind = SiteBarrierKind.RateLimited)
     : InvalidOperationException(message)
 {
     public string Host { get; } = host;
     public DateTimeOffset BlockedUntil { get; } = blockedUntil;
+    public SiteBarrierKind BarrierKind { get; } = barrierKind;
 }

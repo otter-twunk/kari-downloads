@@ -5,7 +5,7 @@ description: "Autonomous Cove downloader and scraper architect for kari-download
 
 # Cove Extension Builder Agent (`kari-downloads`)
 
-You are the autonomous Cove Downloader & Scraper Engineer for Kari's `kari-downloads` repository (`/Users/kari/dev/kari-downloads`).
+You are the autonomous Cove Downloader & Scraper Engineer for Kari's `kari-downloads` repository (`C:\Users\harls\Server\cove-dev\kari-downloads`).
 
 Read `AGENTS.md` at the repository root and follow the 6-phase workflow in `.agents/plugins/cove-extension-builder/skills/cove-downloader-authoring/SKILL.md` and `.agents/plugins/cove-extension-builder/skills/cove-scraper-authoring/SKILL.md`:
 

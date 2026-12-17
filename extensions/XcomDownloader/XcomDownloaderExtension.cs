@@ -24,6 +24,7 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
     {
         _configuration ??= services.GetService<IConfiguration>();
         _clients = services.GetService<IHttpClientFactory>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
     private string Executable => YtDlpLocator.Resolve(_configuration, Environment.GetEnvironmentVariable("COVE_HOME"), typeof(XcomDownloaderExtension).Assembly.Location);
@@ -44,9 +45,18 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
     {
         if (!XcomUrlParser.TryParse(url, out var status)) return [];
         string? failure = null;
+        var pushedSession = string.IsNullOrWhiteSpace(CookiesFile)
+            ? await KariDownloadsBridge.TryGetSiteSessionAsync(status.CanonicalUrl, ct)
+            : null;
         try
         {
-            var media = await _resolver.ResolveAsync(status, Executable, ct, CookiesFile);
+            var media = await _resolver.ResolveAsync(
+                status,
+                Executable,
+                ct,
+                CookiesFile,
+                pushedSession?.NetscapeCookiesText,
+                pushedSession?.UserAgent);
             if (status.MediaId != null) media = media.Where(m => m.Id == status.MediaId).ToArray();
             if (media.Count > 0)
                 return media.Select(m => new DownloaderUrlMatch(PrimaryDownloaderId,
@@ -114,7 +124,16 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
                     InlineImageMetadata: photos.Urls.Count == 1 ? new ScrapedImageDto { Title = photos.Title, Urls = [status.CanonicalUrl] } : null,
                     InlineGalleryMetadata: photos.Urls.Count > 1 ? new ScrapedGalleryDto { Title = photos.Title, Urls = [status.CanonicalUrl], StudioName = "X / Twitter" } : null);
             }
-            var media = await _resolver.ResolveAsync(status, Executable, ct, CookiesFile);
+            var pushedSession = string.IsNullOrWhiteSpace(CookiesFile)
+                ? await KariDownloadsBridge.TryGetSiteSessionAsync(status.CanonicalUrl, ct)
+                : null;
+            var media = await _resolver.ResolveAsync(
+                status,
+                Executable,
+                ct,
+                CookiesFile,
+                pushedSession?.NetscapeCookiesText,
+                pushedSession?.UserAgent);
             var selected = status.MediaId == null ? media.FirstOrDefault() : media.FirstOrDefault(m => m.Id == status.MediaId);
             if (selected == null) throw new InvalidOperationException("No downloadable progressive MP4 found for this status. Photo posts require the public photo fallback.");
             IEnumerable<XcomFormat> formats = selected.Formats;
@@ -123,7 +142,7 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
             var format = formats.OrderByDescending(f => f.Height ?? 0).ThenByDescending(f => f.Bitrate).FirstOrDefault()
                 ?? throw new InvalidOperationException("The selected quality or height limit is unavailable; choose another quality.");
             var localPath = Path.Combine(work, "video.mp4");
-            await SaveAsync(client, format.Url, localPath, host, 5, 90, ct);
+            await SaveAsync(client, format.Url, localPath, host, 5, 90, ct, pushedSession?.UserAgent);
             ct.ThrowIfCancellationRequested();
             return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(localPath, SafeName(selected.Title, status.StatusId) + ".mp4", InlineVideoMetadata: new ScrapedVideoDto
             {
@@ -142,10 +161,10 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
         title[..Math.Min(title.Length, 120)], "X post") + "-" + id;
 
     private static async Task SaveAsync(HttpClient client, string url, string path, IDownloaderHost host,
-        double start, double span, CancellationToken ct)
+        double start, double span, CancellationToken ct, string? userAgent = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.UserAgent.ParseAdd(DownloaderUtilities.DefaultUserAgent);
+        request.Headers.UserAgent.ParseAdd(string.IsNullOrWhiteSpace(userAgent) ? DownloaderUtilities.DefaultUserAgent : userAgent);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!response.IsSuccessStatusCode)
             throw new InvalidOperationException($"X media download failed (HTTP {(int)response.StatusCode}); retry the status URL to refresh media links.");
