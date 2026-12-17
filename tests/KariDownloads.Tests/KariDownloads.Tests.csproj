@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <AssemblyName>KariDownloads.Tests</AssemblyName>
     <RootNamespace>KariDownloads.Tests</RootNamespace>
@@ -24,6 +24,7 @@
     <Compile Include="..\..\extensions\Shared\ScraperUtilities.cs" Link="Shared\ScraperUtilities.cs" />
     <Compile Include="..\..\extensions\Shared\SiteRequestGate.cs" Link="Shared\SiteRequestGate.cs" />
     <Compile Include="..\..\extensions\Shared\KariDownloadsBridge.cs" Link="Shared\KariDownloadsBridge.cs" />
+    <Compile Include="..\..\extensions\Shared\Access\*.cs" Link="Shared\Access\%(Filename)%(Extension)" />
     <Compile Include="..\..\extensions\Shared\MediaOutputSpec.cs" Link="Shared\MediaOutputSpec.cs" />
     <Compile Include="..\..\extensions\Shared\MediaFinalizer.cs" Link="Shared\MediaFinalizer.cs" />
   </ItemGroup>

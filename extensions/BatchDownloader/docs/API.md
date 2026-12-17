@@ -2,7 +2,7 @@
 
 > **Audience**: Autonomous coding agents, LLM tool callers, and third-party client developers (e.g. iOS apps, macOS Shortcuts, Raycast extensions, CLI tools).  
 > **Extension ID**: `karinauts.tools.batch-downloader`  
-> **API Version**: `v1` (Extension `v0.1.7`+)  
+> **API Version**: `v2` (Extension `v0.1.8`+)  
 > **Base Protocol**: HTTP/1.1 or HTTP/2 over HTTPS (or HTTP on local dev networks)
 
 ---

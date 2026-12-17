@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <AssemblyName>JustTheGaysComScraper</AssemblyName>
@@ -10,6 +10,7 @@
     <Compile Include="..\Shared\ScraperUtilities.cs" Link="Shared\ScraperUtilities.cs" />
     <Compile Include="..\Shared\SiteRequestGate.cs" Link="Shared\SiteRequestGate.cs" />
     <Compile Include="..\Shared\KariDownloadsBridge.cs" Link="Shared\KariDownloadsBridge.cs" />
+    <Compile Include="..\Shared\Access\*.cs" Link="Shared\Access\%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

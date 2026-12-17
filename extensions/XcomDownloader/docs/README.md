@@ -1,7 +1,7 @@
 # X / Twitter Downloader
 
-`karinauts.downloaders.xcom` (`v0.1.4`) requires Cove 1.8.0 or later. Install the local
-`artifacts/packages/karinauts.downloaders.xcom-0.1.4.zip` through Cove's Settings →
+`karinauts.downloaders.xcom` (`v0.1.5`) requires Cove 1.8.0 or later. Install the local
+`artifacts/packages/karinauts.downloaders.xcom-0.1.5.zip` through Cove's Settings →
 Extensions → Install from File. This package contains the extension, not yt-dlp.
 
 Install [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) separately on the
@@ -63,9 +63,9 @@ exposed image where present.
 
 User yt-dlp configuration and automatic browser cookie extraction are disabled.
 Cookie files are disabled unless `cookiesFile` explicitly names a user-supplied
-Netscape-format X cookies export, or an ephemeral `x.com` session (cookies +
-browser User-Agent) was pushed to `BatchDownloader`'s `Site Sessions` vault via
-`cove-downloader-helper`. When a pushed session is present, it is written to a
+Netscape-format X cookies export, or an ephemeral Protocol v2 `x.com` session (cookies +
+browser User-Agent) was pushed via `cove-downloader-helper` and acquired through
+`PrivateCookieLease` (90s finite lease with strict ACLs). When a pushed session is present, it is written to a
 short-lived Netscape cookie file for `yt-dlp` along with `--user-agent` and
 deleted immediately after resolution, including failures/cancellation. Use an
 authorized session that can access the post. When `cookiesFile` is used, the

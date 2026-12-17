@@ -1,9 +1,11 @@
 using System.IO.Compression;
 using System.Net;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Cove.Plugins;
+using KariDownloads.Shared.Access;
 
 namespace KariDownloads.Shared;
 
@@ -247,55 +249,106 @@ internal static class DownloaderUtilities
         CancellationToken ct,
         IReadOnlyDictionary<string, string>? headers = null,
         double startProgress = 10.0,
-        double endProgress = 95.0)
+        double endProgress = 95.0,
+        RequestSessionContext? sessionOverride = null)
     {
         Directory.CreateDirectory(host.TempDirectory);
         var sanitizedLocalName = SanitizeFileName(localFileName, "downloaded.bin");
         var destinationPath = Path.Combine(host.TempDirectory, sanitizedLocalName);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, mediaUrl);
-        request.Headers.UserAgent.TryParseAdd(DefaultUserAgent);
-        if (headers != null)
-        {
-            foreach (var (key, value) in headers)
-                request.Headers.TryAddWithoutValidation(key, value);
-        }
+        var mediaUri = new Uri(mediaUrl);
+        var session = sessionOverride != null &&
+            string.Equals(KariDownloadsBridge.NormalizeSiteKey(mediaUri.IdnHost), sessionOverride.SiteKey, StringComparison.OrdinalIgnoreCase)
+            ? sessionOverride
+            : await KariDownloadsBridge.GetSessionHeadersForUriAsync(mediaUri, AccessOperation.Media, ct);
+        using var request = new HttpRequestMessage(HttpMethod.Get, mediaUri);
+        EffectiveHeaders.Apply(request, headers, session, EffectiveHeaders.DefaultUserAgent);
 
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+            response.StatusCode == HttpStatusCode.Unauthorized ||
+            response.StatusCode == HttpStatusCode.Forbidden ||
+            response.Headers.Contains("cf-mitigated"))
+        {
+            var siteKey = KariDownloadsBridge.NormalizeSiteKey(mediaUri.IdnHost) ?? mediaUri.IdnHost;
+            var failure = AccessClassifier.Classify(response, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
+            if (failure != null)
+            {
+                if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired or AccessKind.LoginRequired)
+                {
+                    var legacyKind = failure.Kind switch
+                    {
+                        AccessKind.RateLimited => SiteBarrierKind.RateLimited,
+                        AccessKind.ChallengeRequired => SiteBarrierKind.ChallengeRequired,
+                        _ => SiteBarrierKind.LoginRequired
+                    };
+                    await KariDownloadsBridge.ReportBarrierAsync(mediaUrl, legacyKind, AccessWire.FormatUserMessage(failure), failure.RetryAt, ct);
+                }
+                throw AccessWire.ToCompatibleException(failure);
+            }
+        }
         response.EnsureSuccessStatusCode();
+
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.IsNullOrWhiteSpace(mediaType) &&
+            (mediaType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
+             mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+             mediaType.Equals("text/plain", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidDataException($"NON_MEDIA_RESPONSE ({mediaType})");
+        }
 
         var totalBytes = response.Content.Headers.ContentLength;
         await using var input = await response.Content.ReadAsStreamAsync(ct);
-        await using var output = new FileStream(
-            destinationPath,
-            FileMode.Create,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 64 * 1024,
-            useAsync: true);
-
-        var buffer = new byte[64 * 1024];
-        long totalRead = 0;
-        var lastReportedProgress = startProgress;
-        var lastReportTick = Environment.TickCount64;
-        int bytesRead;
-        while ((bytesRead = await input.ReadAsync(buffer, ct)) > 0)
+        try
         {
-            await output.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
-            totalRead += bytesRead;
+            await using var output = new FileStream(
+                destinationPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 64 * 1024,
+                useAsync: true);
 
-            if (totalBytes is > 0)
+            var buffer = new byte[64 * 1024];
+            long totalRead = 0;
+            var lastReportedProgress = startProgress;
+            var lastReportTick = Environment.TickCount64;
+            int bytesRead;
+            var sniffed = false;
+            while ((bytesRead = await input.ReadAsync(buffer, ct)) > 0)
             {
-                var fraction = Math.Clamp((double)totalRead / totalBytes.Value, 0.0, 1.0);
-                var progress = startProgress + (endProgress - startProgress) * fraction;
-                var now = Environment.TickCount64;
-                if (progress - lastReportedProgress >= 0.5 || now - lastReportTick >= 250)
+                if (!sniffed)
                 {
-                    lastReportedProgress = progress;
-                    lastReportTick = now;
-                    host.ReportProgress(progress, $"Downloaded {totalRead / 1024:N0} KB of {totalBytes.Value / 1024:N0} KB");
+                    sniffed = true;
+                    if (LooksLikeHtmlOrJsonError(buffer.AsSpan(0, bytesRead)))
+                        throw new InvalidDataException("NON_MEDIA_RESPONSE (HTML/JSON payload)");
+                }
+
+                await output.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
+                totalRead += bytesRead;
+
+                if (totalBytes is > 0)
+                {
+                    var fraction = Math.Clamp((double)totalRead / totalBytes.Value, 0.0, 1.0);
+                    var progress = startProgress + (endProgress - startProgress) * fraction;
+                    var now = Environment.TickCount64;
+                    if (progress - lastReportedProgress >= 0.5 || now - lastReportTick >= 250)
+                    {
+                        lastReportedProgress = progress;
+                        lastReportTick = now;
+                        host.ReportProgress(progress, $"Downloaded {totalRead / 1024:N0} KB of {totalBytes.Value / 1024:N0} KB");
+                    }
                 }
             }
+
+            if (totalRead == 0 || (totalBytes is > 0 && totalRead != totalBytes.Value))
+                throw new InvalidDataException("INCOMPLETE_MEDIA");
+        }
+        catch
+        {
+            try { if (File.Exists(destinationPath)) File.Delete(destinationPath); } catch { }
+            throw;
         }
 
         host.ReportProgress(endProgress, "Download complete.");
@@ -324,6 +377,8 @@ internal static class DownloaderUtilities
         try
         {
             using var semaphore = new SemaphoreSlim(4, 4);
+            using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var batchToken = batchCts.Token;
             var completed = 0;
             var tasks = new Task[imageUrls.Count];
 
@@ -333,39 +388,56 @@ internal static class DownloaderUtilities
                 var imageUrl = imageUrls[i];
                 tasks[i] = Task.Run(async () =>
                 {
-                    await semaphore.WaitAsync(ct);
+                    await semaphore.WaitAsync(batchToken);
                     try
                     {
-                        ct.ThrowIfCancellationRequested();
+                        batchToken.ThrowIfCancellationRequested();
                         var ext = EnsureExtensionFromUrl(imageUrl, ".jpg");
                         var itemFileName = $"{index + 1:D3}{ext}";
                         var itemPath = Path.Combine(stagingDir, itemFileName);
+                        var imageUri = new Uri(imageUrl);
 
-                        // Retry up to 3 times per image
+                        // Retry up to 3 times per image on transient failures only (never on barriers).
                         Exception? lastEx = null;
                         var succeeded = false;
                         for (var attempt = 1; attempt <= 3; attempt++)
                         {
-                            ct.ThrowIfCancellationRequested();
+                            batchToken.ThrowIfCancellationRequested();
                             if (attempt > 1)
                             {
-                                await Task.Delay(300 * (1 << (attempt - 1)), ct);
+                                await Task.Delay(300 * (1 << (attempt - 1)), batchToken);
                             }
 
                             try
                             {
-                                using var request = new HttpRequestMessage(HttpMethod.Get, imageUrl);
-                                request.Headers.UserAgent.TryParseAdd(DefaultUserAgent);
-                                if (headers != null)
+                                var session = await KariDownloadsBridge.GetSessionHeadersForUriAsync(imageUri, AccessOperation.Media, batchToken);
+                                using var request = new HttpRequestMessage(HttpMethod.Get, imageUri);
+                                EffectiveHeaders.Apply(request, headers, session, EffectiveHeaders.DefaultUserAgent);
+
+                                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, batchToken);
+                                if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+                                    response.StatusCode == HttpStatusCode.Unauthorized ||
+                                    response.StatusCode == HttpStatusCode.Forbidden ||
+                                    response.Headers.Contains("cf-mitigated"))
                                 {
-                                    foreach (var (key, value) in headers)
-                                        request.Headers.TryAddWithoutValidation(key, value);
+                                    var siteKey = KariDownloadsBridge.NormalizeSiteKey(imageUri.IdnHost) ?? imageUri.IdnHost;
+                                    var failure = AccessClassifier.Classify(response, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
+                                    if (failure != null)
+                                    {
+                                        batchCts.Cancel();
+                                        throw AccessWire.ToCompatibleException(failure);
+                                    }
                                 }
 
-                                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
                                 response.EnsureSuccessStatusCode();
+                                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                                if (!string.IsNullOrWhiteSpace(mediaType) &&
+                                    mediaType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    throw new InvalidDataException("NON_IMAGE_RESPONSE (HTML payload)");
+                                }
 
-                                await using var input = await response.Content.ReadAsStreamAsync(ct);
+                                await using var input = await response.Content.ReadAsStreamAsync(batchToken);
                                 await using var output = new FileStream(
                                     itemPath,
                                     FileMode.Create,
@@ -373,9 +445,31 @@ internal static class DownloaderUtilities
                                     FileShare.None,
                                     bufferSize: 64 * 1024,
                                     useAsync: true);
-                                await input.CopyToAsync(output, ct);
+                                var buf = new byte[64 * 1024];
+                                long bytesWritten = 0;
+                                int read;
+                                var sniffed = false;
+                                while ((read = await input.ReadAsync(buf, batchToken)) > 0)
+                                {
+                                    if (!sniffed)
+                                    {
+                                        sniffed = true;
+                                        if (LooksLikeHtmlOrJsonError(buf.AsSpan(0, read)))
+                                            throw new InvalidDataException("NON_IMAGE_RESPONSE (HTML/JSON payload)");
+                                    }
+                                    await output.WriteAsync(buf.AsMemory(0, read), batchToken);
+                                    bytesWritten += read;
+                                }
+                                if (bytesWritten == 0)
+                                    throw new InvalidDataException("EMPTY_IMAGE_RESPONSE");
+
                                 succeeded = true;
                                 break;
+                            }
+                            catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+                            {
+                                batchCts.Cancel();
+                                throw;
                             }
                             catch (Exception ex) when (ex is HttpRequestException or IOException)
                             {
@@ -394,7 +488,7 @@ internal static class DownloaderUtilities
                     {
                         semaphore.Release();
                     }
-                }, ct);
+                }, batchToken);
             }
 
             await Task.WhenAll(tasks);
@@ -414,6 +508,20 @@ internal static class DownloaderUtilities
                 try { Directory.Delete(stagingDir, recursive: true); } catch { /* best-effort cleanup */ }
             }
         }
+    }
+
+    private static bool LooksLikeHtmlOrJsonError(ReadOnlySpan<byte> prefix)
+    {
+        var trimmed = prefix;
+        while (!trimmed.IsEmpty && trimmed[0] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            trimmed = trimmed[1..];
+        if (trimmed.IsEmpty)
+            return false;
+
+        var sample = Encoding.UTF8.GetString(trimmed[..Math.Min(trimmed.Length, 32)]);
+        return sample.StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase)
+            || sample.StartsWith("<html", StringComparison.OrdinalIgnoreCase)
+            || sample.StartsWith("{", StringComparison.Ordinal);
     }
 
     private static Dictionary<string, string> ParseAttributes(string tag)

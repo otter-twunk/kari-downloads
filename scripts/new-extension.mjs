@@ -201,7 +201,11 @@ const csprojContent = `<Project Sdk="Microsoft.NET.Sdk">
   </PropertyGroup>
 
   ${isPluginKind ? "" : `<ItemGroup>
-    <Compile Include="..\\Shared\\${kind === "downloader" ? "DownloaderUtilities.cs" : "ScraperUtilities.cs"}" Link="Shared\\${kind === "downloader" ? "DownloaderUtilities.cs" : "ScraperUtilities.cs"}" />${isVideoDownloader ? `
+    <Compile Include="..\\Shared\\DownloaderUtilities.cs" Link="Shared\\DownloaderUtilities.cs" />${kind === "scraper" ? `
+    <Compile Include="..\\Shared\\ScraperUtilities.cs" Link="Shared\\ScraperUtilities.cs" />` : ""}
+    <Compile Include="..\\Shared\\KariDownloadsBridge.cs" Link="Shared\\KariDownloadsBridge.cs" />
+    <Compile Include="..\\Shared\\SiteRequestGate.cs" Link="Shared\\SiteRequestGate.cs" />
+    <Compile Include="..\\Shared\\Access\\*.cs" Link="Shared\\Access\\%(Filename)%(Extension)" />${isVideoDownloader ? `
     <Compile Include="..\\Shared\\FfmpegLocator.cs" Link="Shared\\FfmpegLocator.cs" />
     <Compile Include="..\\Shared\\MediaOutputSpec.cs" Link="Shared\\MediaOutputSpec.cs" />
     <Compile Include="..\\Shared\\MediaFinalizer.cs" Link="Shared\\MediaFinalizer.cs" />` : ""}
@@ -371,6 +375,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -401,6 +406,7 @@ public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
     {
         _services = services;
         _configuration ??= services.GetService<IConfiguration>();
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -411,7 +417,7 @@ public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
         if (!IsSupportedUrl(url))
             return null;
 
-        var pageInfo = await TryInspectPageAsync(url, ct);
+        var pageInfo = await TryInspectPageAsync(url, host: null, ct);
         return new DownloaderUrlMatch(
             PrimaryDescriptor.Id,
             url,
@@ -431,7 +437,7 @@ public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
             throw new InvalidOperationException($"Unsupported URL for ${displayName}: {request.Url}");
 
         host.ReportProgress(5.0, "Inspecting media page...");
-        var pageInfo = await InspectPageAsync(request.Url, ct);
+        var pageInfo = await InspectPageAsync(request.Url, host, ct);
 
         var extension = DownloaderUtilities.EnsureExtensionFromUrl(pageInfo.MediaUrl, ".mp4");
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
@@ -469,11 +475,19 @@ ${isVideoDownloader
             && DownloaderUtilities.IsAnyHost(url, SupportedDomains);
     }
 
-    internal async Task<ResolvedMediaPage?> TryInspectPageAsync(string url, CancellationToken ct)
+    internal async Task<ResolvedMediaPage?> TryInspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
         try
         {
-            return await InspectPageAsync(url, ct);
+            return await InspectPageAsync(url, host, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+        {
+            throw;
         }
         catch
         {
@@ -481,25 +495,29 @@ ${isVideoDownloader
         }
     }
 
-    internal async Task<ResolvedMediaPage> InspectPageAsync(string url, CancellationToken ct)
+    internal async Task<ResolvedMediaPage> InspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(host),
+            new Uri(url),
+            AccessOperation.Page,
+            ct,
+            parserVersion: "${baseSlug}-v2");
 
-        using var response = await CreateHttpClient().SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-
-        var html = await response.Content.ReadAsStringAsync(ct);
-        var fallbackTitle = DownloaderUtilities.DeriveTitleFromUrl(url, "${displayName}");
+        var html = doc.Body;
+        var resolvedUrl = doc.FinalUri.AbsoluteUri;
+        var fallbackTitle = DownloaderUtilities.DeriveTitleFromUrl(resolvedUrl, "${displayName}");
         var rawTitle = DownloaderUtilities.ExtractHtmlTitle(html);
         var rawDescription = DownloaderUtilities.ExtractMetaContent(html, "og:description")
             ?? DownloaderUtilities.ExtractMetaContent(html, "description");
         var metadata = DownloaderUtilities.ExtractBracketedMetadata(rawTitle, rawDescription, fallbackTitle);
 
-        var mediaUrl = ExtractMediaUrl(html, url)
-            ?? throw new InvalidOperationException($"Could not locate a direct media stream on {url}");
+        var mediaUrl = ExtractMediaUrl(html, resolvedUrl)
+            ?? throw AccessWire.ToCompatibleException(
+                new AccessFailure("${domain}", doc.FinalUri.IdnHost, AccessKind.ExtractorChanged, "EXTRACTOR_CHANGED"),
+                $"Could not locate a direct media stream on {resolvedUrl} (EXTRACTOR_CHANGED).");
 
-        return new ResolvedMediaPage(url, metadata.Title, mediaUrl, metadata.Details, metadata.TagNames);
+        return new ResolvedMediaPage(resolvedUrl, metadata.Title, mediaUrl, metadata.Details, metadata.TagNames);
     }
 
     internal static string? ExtractMediaUrl(string html, string pageUrl)
@@ -529,7 +547,7 @@ ${isVideoDownloader
             return host.HttpClients.CreateClient(PrimaryDownloaderId);
 
         var factory = _services?.GetService<IHttpClientFactory>();
-        return factory != null ? factory.CreateClient(PrimaryDownloaderId) : new HttpClient();
+        return factory != null ? factory.CreateClient(PrimaryDownloaderId) : DownloaderUtilities.CreateFallbackHttpClient();
     }
 
     internal sealed record ResolvedMediaPage(
@@ -548,6 +566,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace ${name};
@@ -574,6 +593,7 @@ public sealed class ${name}Extension : CoveExtensionBase, IScraperProvider
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -587,8 +607,13 @@ public sealed class ${name}Extension : CoveExtensionBase, IScraperProvider
         if (!IsSupportedUrl(sourceUrl))
             return null;
 
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), sourceUrl!, ct);
-        return ParseVideoHtml(html, sourceUrl!, request.Input);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(),
+            new Uri(sourceUrl!),
+            AccessOperation.Metadata,
+            ct,
+            parserVersion: "${baseSlug}-scraper-v2");
+        return ParseVideoHtml(doc.Body, doc.FinalUri.AbsoluteUri, request.Input);
     }
 
     public async Task<IReadOnlyList<ScrapedVideoDto>> SearchVideosAsync(
@@ -600,8 +625,13 @@ public sealed class ${name}Extension : CoveExtensionBase, IScraperProvider
             return [];
 
         var searchUrl = $"https://${domain}/search?q={Uri.EscapeDataString(query)}";
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), searchUrl, ct);
-        return ParseSearchResultsHtml(html, searchUrl);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(),
+            new Uri(searchUrl),
+            AccessOperation.Search,
+            ct,
+            parserVersion: "${baseSlug}-scraper-v2");
+        return ParseSearchResultsHtml(doc.Body, doc.FinalUri.AbsoluteUri);
     }
 
     public static bool IsSupportedUrl(string? url)
@@ -676,7 +706,7 @@ public sealed class ${name}Extension : CoveExtensionBase, IScraperProvider
     private HttpClient CreateHttpClient()
     {
         var factory = _services?.GetService<IHttpClientFactory>();
-        return factory != null ? factory.CreateClient(PrimaryScraperId) : new HttpClient();
+        return factory != null ? factory.CreateClient(PrimaryScraperId) : ScraperUtilities.CreateFallbackHttpClient();
     }
 }
 `;

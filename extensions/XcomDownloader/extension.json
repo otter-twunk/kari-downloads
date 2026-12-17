@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.xcom",
   "name": "X / Twitter Downloader",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Resolves public X/Twitter videos with yt-dlp and downloads progressive MP4s, with an opt-in public photo/gallery fallback.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",

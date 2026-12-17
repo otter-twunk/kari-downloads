@@ -9,6 +9,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -157,11 +158,12 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
         if (pageInfo.PlaybackLocked)
         {
-            throw new InvalidOperationException(
-                "JustTheGays.tv only offers this video through its protected player " +
+            var failure = new AccessFailure("justthegays.tv", "justthegays.tv", AccessKind.PlaybackRestricted, "PLAYBACK_RESTRICTED");
+            var msg = "JustTheGays.tv only offers this video through its protected player " +
                 $"({pageInfo.MediaUrl}), which refuses downloaders" +
                 (pageInfo.PlaybackLockdown ? " because the site's playback lockdown is switched on" : string.Empty) +
-                ". Nothing was downloaded; retry once the site serves the video publicly again.");
+                ". Nothing was downloaded; retry once the site serves the video publicly again.";
+            throw AccessWire.ToCompatibleException(failure, msg);
         }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -282,7 +284,9 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, HttpClient client, CancellationToken ct)
     {
-        if (_inspectedPageCache.TryGetValue(url, out var entry) && entry.Expiry > DateTime.UtcNow)
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("justthegays.tv", ct);
+        var cacheKey = $"{url}|{revision}";
+        if (_inspectedPageCache.TryGetValue(cacheKey, out var entry) && entry.Expiry > DateTime.UtcNow)
             return entry.Page;
 
         var uri = new Uri(url);
@@ -307,13 +311,13 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
                 TagNames: [],
                 QualityOptions: null);
 
-            _inspectedPageCache[url] = (page, DateTime.UtcNow.AddMinutes(5));
+            _inspectedPageCache[cacheKey] = (page, DateTime.UtcNow.AddMinutes(5));
             return page;
         }
 
         var html = await FetchHtmlWithRetryAsync(client, url, ct);
         var parsed = ParseJustTheGaysTvHtml(html, url);
-        _inspectedPageCache[url] = (parsed, DateTime.UtcNow.AddMinutes(5));
+        _inspectedPageCache[cacheKey] = (parsed, DateTime.UtcNow.AddMinutes(5));
         return parsed;
     }
 

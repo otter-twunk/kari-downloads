@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <AssemblyName>XcomDownloader</AssemblyName>
@@ -11,6 +11,8 @@
     <Compile Include="..\Shared\MediaOutputSpec.cs" Link="Shared\MediaOutputSpec.cs" />
     <Compile Include="..\Shared\MediaFinalizer.cs" Link="Shared\MediaFinalizer.cs" />
     <Compile Include="..\Shared\KariDownloadsBridge.cs" Link="Shared\KariDownloadsBridge.cs" />
+    <Compile Include="..\Shared\SiteRequestGate.cs" Link="Shared\SiteRequestGate.cs" />
+    <Compile Include="..\Shared\Access\*.cs" Link="Shared\Access\%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

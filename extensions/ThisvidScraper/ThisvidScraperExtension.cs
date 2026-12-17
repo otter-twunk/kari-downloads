@@ -5,6 +5,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -119,14 +120,20 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
 
         var sourceUrl = NormalizeVideoUrl(rawUrl!);
         var headers = GetDefaultHeaders();
-        var (cookie, userAgent) = await ResolveSessionAsync(sourceUrl, ct);
-        if (!string.IsNullOrWhiteSpace(cookie))
-            headers["Cookie"] = cookie;
-        if (!string.IsNullOrWhiteSpace(userAgent))
-            headers["User-Agent"] = userAgent;
+        var (cookie, ua) = await ResolveSessionAsync(sourceUrl, ct);
+        var sessionOverride = !string.IsNullOrWhiteSpace(cookie)
+            ? new RequestSessionContext("thisvid.com", "legacy", 0, cookie, ua, "legacy-exact-origin")
+            : null;
 
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), sourceUrl, ct, headers);
-        return ParseVideoHtml(html, sourceUrl, request.Input);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(),
+            new Uri(sourceUrl),
+            AccessOperation.Metadata,
+            ct,
+            headers,
+            parserVersion: "thisvid-scraper-v2",
+            sessionOverride: sessionOverride);
+        return ParseVideoHtml(doc.Body, doc.FinalUri.AbsoluteUri, request.Input);
     }
 
     public async Task<IReadOnlyList<ScrapedVideoDto>> SearchVideosAsync(
@@ -139,14 +146,20 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
 
         var searchUrl = $"https://thisvid.com/search/?q={Uri.EscapeDataString(query)}";
         var headers = GetDefaultHeaders();
-        var (cookie, userAgent) = await ResolveSessionAsync(searchUrl, ct);
-        if (!string.IsNullOrWhiteSpace(cookie))
-            headers["Cookie"] = cookie;
-        if (!string.IsNullOrWhiteSpace(userAgent))
-            headers["User-Agent"] = userAgent;
+        var (cookie, ua) = await ResolveSessionAsync(searchUrl, ct);
+        var sessionOverride = !string.IsNullOrWhiteSpace(cookie)
+            ? new RequestSessionContext("thisvid.com", "legacy", 0, cookie, ua, "legacy-exact-origin")
+            : null;
 
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), searchUrl, ct, headers);
-        return ParseSearchResultsHtml(html, searchUrl);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(),
+            new Uri(searchUrl),
+            AccessOperation.Search,
+            ct,
+            headers,
+            parserVersion: "thisvid-scraper-v2",
+            sessionOverride: sessionOverride);
+        return ParseSearchResultsHtml(doc.Body, doc.FinalUri.AbsoluteUri);
     }
 
     public static bool IsSupportedUrl(string? url)
@@ -361,18 +374,30 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
         };
     }
 
+    private string SafeExtensionId
+    {
+        get
+        {
+            try { return Id; }
+            catch (InvalidOperationException) { return "karinauts.scrapers.thisvid"; }
+        }
+    }
+
     private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(string url, CancellationToken ct)
     {
         var settingCookie = _configuration?["cookie"]
-            ?? _configuration?[$"{Id}:cookie"]
+            ?? _configuration?[$"{SafeExtensionId}:cookie"]
             ?? _configuration?["ThisvidScraper:cookie"];
 
         if (!string.IsNullOrWhiteSpace(settingCookie))
             return (settingCookie, null);
 
-        var pushed = await KariDownloadsBridge.TryGetSiteSessionAsync(url, ct);
-        if (pushed != null)
-            return (pushed.CookieHeader, pushed.UserAgent);
+        if (Uri.TryCreate(url, UriKind.Absolute, out var targetUri))
+        {
+            var session = await KariDownloadsBridge.GetSessionHeadersForUriAsync(targetUri, AccessOperation.Page, ct);
+            if (session != null)
+                return (session.CookieHeader, session.UserAgent);
+        }
 
         return (GetConfiguredCookie(url), null);
     }
@@ -390,7 +415,7 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
         }
 
         var settingCookie = _configuration?["cookie"]
-            ?? _configuration?[$"{Id}:cookie"]
+            ?? _configuration?[$"{SafeExtensionId}:cookie"]
             ?? _configuration?["ThisvidScraper:cookie"];
 
         return !string.IsNullOrWhiteSpace(settingCookie) ? settingCookie : null;

@@ -1,9 +1,10 @@
-using System.Net;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cove.Plugins;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 
 namespace BatchDownloader;
 
@@ -25,6 +26,30 @@ public sealed record PushSiteSessionRequest
     public List<IncomingSiteCookieDto> Cookies { get; init; } = [];
 }
 
+public sealed record CookiePartitionDto(string TopLevelSite, bool? HasCrossSiteAncestor = null);
+
+public sealed record IncomingSiteCookieV2Dto
+{
+    public string Name { get; init; } = string.Empty;
+    public string Value { get; init; } = string.Empty;
+    public string Domain { get; init; } = string.Empty;
+    public string Path { get; init; } = "/";
+    public bool HostOnly { get; init; }
+    public bool Secure { get; init; } = true;
+    public bool HttpOnly { get; init; }
+    public long? ExpiresAt { get; init; }
+    public CookiePartitionDto? Partition { get; init; }
+}
+
+public sealed record PushSiteSessionV2Request
+{
+    public int ProtocolVersion { get; init; } = 2;
+    public string SiteKey { get; init; } = string.Empty;
+    public string? CapturedOrigin { get; init; }
+    public string? UserAgent { get; init; }
+    public List<IncomingSiteCookieV2Dto> Cookies { get; init; } = [];
+}
+
 public sealed record RedactedSiteSessionDto
 {
     public string SiteKey { get; init; } = string.Empty;
@@ -39,7 +64,45 @@ public sealed record RedactedSiteSessionDto
     public DateTimeOffset? BarrierRetryAt { get; init; }
 }
 
-internal sealed record StoredSiteSession
+public sealed record SiteSessionStatusV2Dto
+{
+    public string SiteKey { get; init; } = string.Empty;
+    public string SessionId { get; init; } = string.Empty;
+    public long Revision { get; init; }
+    public DateTimeOffset CapturedAt { get; init; }
+    public DateTimeOffset RetainUntil { get; init; }
+    public int UsableUnpartitionedCookieCount { get; init; }
+    public int BrowserOnlyCookieCount { get; init; }
+    public IReadOnlyList<string> CookieNames { get; init; } = [];
+    public string VerificationState { get; init; } = "UNVERIFIED";
+    public DateTimeOffset? LastValidatedAt { get; init; }
+    public DateTimeOffset? NextCookieExpiry { get; init; }
+    public string BarrierState { get; init; } = "READY";
+    public string? BarrierMessage { get; init; }
+    public DateTimeOffset? BarrierRetryAt { get; init; }
+    public bool CanProbe { get; init; }
+    public bool RequiresUserAction { get; init; }
+    public string StoreState { get; init; } = "READY";
+}
+
+internal sealed record StoredSiteSessionV2
+{
+    public string OwnerScope { get; init; } = AccessOwner.DefaultDesktopScope;
+    public string SiteKey { get; init; } = string.Empty;
+    public string SessionId { get; init; } = string.Empty;
+    public long Revision { get; init; }
+    public DateTimeOffset CapturedAt { get; init; }
+    public DateTimeOffset RetainUntil { get; init; }
+    public string? UserAgent { get; init; }
+    public string VerificationState { get; init; } = "UNVERIFIED";
+    public DateTimeOffset? LastValidatedAt { get; init; }
+    public List<SiteCookie> Cookies { get; init; } = [];
+    public string BarrierState { get; init; } = "READY";
+    public string? BarrierMessage { get; init; }
+    public DateTimeOffset? BarrierRetryAt { get; init; }
+}
+
+internal sealed record LegacyStoredSiteSessionV1
 {
     public string SiteKey { get; init; } = string.Empty;
     public string CookieHeader { get; init; } = string.Empty;
@@ -54,16 +117,19 @@ internal sealed record StoredSiteSession
 }
 
 /// <summary>
-/// Privacy-hardened session vault for pushed site sessions.
-/// Enforces a closed 8-site allowlist, per-site wanted-cookie allowlists, a global analytics/tracker denylist,
-/// strict payload caps, Netscape cookies.txt synthesis, and full cookie-value redaction in status responses.
+/// Privacy-hardened v2 session vault:
+/// - Encrypts persisted sessions at rest via <see cref="ProtectedSessionStore"/> (<c>sessions.v2</c>),
+/// - Preserves structured cookies (domain, path, hostOnly, Secure, HttpOnly, expiry, partition),
+/// - Enforces individual cookie expiry + 24h local retention bound + exact-URI header selection,
+/// - Tracks UNVERIFIED/VALIDATED/REQUIRES_USER independently of active RateLimited deadlines,
+/// - Persists non-secret host barrier deadlines across restarts in <c>barriers.v2</c>.
 /// </summary>
 public sealed class BatchSessionVaultService
 {
-    private const string StoreKey = "sessions.v1";
     private const int MaxCookiesPerPush = 25;
     private const int MaxSerializedCookieBytes = 16 * 1024;
     private const int MaxUserAgentLength = 512;
+    private static readonly TimeSpan DefaultRetention = TimeSpan.FromHours(24);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -72,26 +138,32 @@ public sealed class BatchSessionVaultService
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    private static readonly Dictionary<string, string[]> AllowedDomainsBySite = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["boyfriend.tv"] = ["boyfriend.tv", "boyfriendtv.com"],
-        ["thisvid.com"] = ["thisvid.com"],
-        ["x.com"] = ["x.com", "twitter.com"],
-        ["justthegays.tv"] = ["justthegays.tv"],
-        ["justthegays.com"] = ["justthegays.com"],
-        ["gay0day.com"] = ["gay0day.com"],
-        ["gayfappy.com"] = ["gayfappy.com"],
-        ["gayporntube.com"] = ["gayporntube.com"]
-    };
-
     private readonly SemaphoreSlim _lock = new(1, 1);
-    private readonly Dictionary<string, StoredSiteSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
-    private IExtensionStore? _store;
+    private readonly Dictionary<string, StoredSiteSessionV2> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _siteRevisions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<DateTimeOffset> _clock;
+    private ProtectedSessionStore _protectedStore;
     private bool _hydrated;
 
-    public void AttachStore(IExtensionStore store)
+    public BatchSessionVaultService() : this(null, null) { }
+
+    internal BatchSessionVaultService(ISessionPayloadProtector? protector, Func<DateTimeOffset>? clock = null)
     {
-        _store = store;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _protectedStore = new ProtectedSessionStore(null, protector);
+    }
+
+    public string StoreState => _protectedStore.StoreState;
+
+    public void AttachStore(IExtensionStore store, ISessionPayloadProtector? protector = null)
+    {
+        _protectedStore = new ProtectedSessionStore(store, protector ?? ProtectedSessionStore.CreateDefaultProtector(null));
+        _hydrated = false;
+    }
+
+    internal void AttachProtection(IExtensionStore? store, ISessionPayloadProtector protector)
+    {
+        _protectedStore = new ProtectedSessionStore(store, protector);
         _hydrated = false;
     }
 
@@ -101,10 +173,10 @@ public sealed class BatchSessionVaultService
         try
         {
             await EnsureHydratedUnlockedAsync(ct);
-            var now = DateTimeOffset.UtcNow;
+            var now = _clock();
             return _sessions.Values
                 .OrderBy(s => s.SiteKey, StringComparer.OrdinalIgnoreCase)
-                .Select(s => ToRedacted(s, now))
+                .Select(s => ToRedactedV1(s, now))
                 .ToList();
         }
         finally
@@ -113,104 +185,212 @@ public sealed class BatchSessionVaultService
         }
     }
 
-    public async Task<(bool Ok, string? Error, RedactedSiteSessionDto? Session)> PushAsync(
+    public async Task<IReadOnlyList<SiteSessionStatusV2Dto>> ListStatusV2Async(CancellationToken ct = default)
+    {
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            var now = _clock();
+            return _sessions.Values
+                .OrderBy(s => s.SiteKey, StringComparer.OrdinalIgnoreCase)
+                .Select(s => ToStatusV2(s, now))
+                .ToList();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public Task<(bool Ok, string? Error, RedactedSiteSessionDto? Session)> PushAsync(
         PushSiteSessionRequest request,
         CancellationToken ct = default)
     {
-        var siteKey = KariDownloadsBridge.NormalizeSiteKey(request.SiteKey);
-        if (string.IsNullOrWhiteSpace(siteKey) || !AllowedDomainsBySite.TryGetValue(siteKey, out var allowedDomains))
-            return (false, "Unsupported siteKey. Only the 8 configured downloader sites are allowed.", null);
+        var v2 = new PushSiteSessionV2Request
+        {
+            ProtocolVersion = 1,
+            SiteKey = request.SiteKey,
+            UserAgent = request.UserAgent,
+            Cookies = request.Cookies?.Select(c => new IncomingSiteCookieV2Dto
+            {
+                Name = c.Name,
+                Value = c.Value,
+                Domain = c.Domain,
+                Path = c.Path,
+                HostOnly = !string.IsNullOrWhiteSpace(c.Domain) && !c.Domain.Trim().StartsWith('.'),
+                Secure = c.Secure,
+                HttpOnly = c.HttpOnly,
+                ExpiresAt = c.ExpiresAt,
+                Partition = null
+            }).ToList() ?? []
+        };
+
+        return PushCompatAsync(v2, ct);
+    }
+
+    private async Task<(bool Ok, string? Error, RedactedSiteSessionDto? Session)> PushCompatAsync(
+        PushSiteSessionV2Request request,
+        CancellationToken ct)
+    {
+        var (ok, error, _, statusV2) = await PushV2CoreAsync(AccessOwner.DefaultDesktopScope, request, ct);
+        if (!ok || statusV2 == null)
+            return (false, error, null);
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            if (_sessions.TryGetValue(statusV2.SiteKey, out var stored))
+                return (true, null, ToRedactedV1(stored, _clock()));
+            return (false, "Session state unavailable.", null);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task<(bool Ok, string? Code, string? Error, SiteSessionStatusV2Dto? Status)> PushV2Async(
+        string ownerScope,
+        PushSiteSessionV2Request request,
+        CancellationToken ct = default)
+    {
+        if (request.ProtocolVersion != 2)
+            return (false, "UNSUPPORTED_PROTOCOL_VERSION", "Protocol version 2 is required.", null);
+
+        return await PushV2CoreAsync(ownerScope, request, ct);
+    }
+
+    private async Task<(bool Ok, string? Code, string? Error, SiteSessionStatusV2Dto? Status)> PushV2CoreAsync(
+        string ownerScope,
+        PushSiteSessionV2Request request,
+        CancellationToken ct)
+    {
+        var policy = SitePolicyRegistry.TryGetBySiteKey(request.SiteKey);
+        if (policy == null)
+            return (false, "UNSUPPORTED_SITE", "Unsupported siteKey. Only the 8 configured downloader sites are allowed.", null);
 
         if (request.Cookies == null || request.Cookies.Count == 0)
-            return (false, "No cookies provided.", null);
+            return (false, "NO_COOKIES_PROVIDED", "No cookies provided.", null);
 
         if (request.Cookies.Count > MaxCookiesPerPush)
-            return (false, $"Too many cookies (max {MaxCookiesPerPush}).", null);
+            return (false, "TOO_MANY_COOKIES", $"Too many cookies (max {MaxCookiesPerPush}).", null);
 
         string? userAgent = null;
         if (!string.IsNullOrWhiteSpace(request.UserAgent))
         {
             var trimmedUa = request.UserAgent.Trim();
-            if (trimmedUa.Length > MaxUserAgentLength || ContainsControlChars(trimmedUa))
-                return (false, "Invalid User-Agent header.", null);
+            if (trimmedUa.Length > MaxUserAgentLength || trimmedUa.Any(char.IsControl))
+                return (false, "INVALID_USER_AGENT", "Invalid User-Agent header.", null);
             userAgent = trimmedUa;
         }
 
-        var accepted = new List<IncomingSiteCookieDto>();
+        var now = _clock();
+        var accepted = new List<SiteCookie>();
         var totalBytes = 0;
 
         foreach (var raw in request.Cookies)
         {
             var name = raw.Name?.Trim() ?? string.Empty;
             var value = raw.Value ?? string.Empty;
-            var domain = raw.Domain?.Trim().ToLowerInvariant() ?? string.Empty;
-            var path = string.IsNullOrWhiteSpace(raw.Path) ? "/" : raw.Path.Trim();
-
-            if (string.IsNullOrEmpty(name) || ContainsControlChars(name) || name.Contains(';') || name.Contains('='))
-                continue;
-            if (ContainsControlChars(value) || value.Contains(';'))
-                continue;
-            if (ContainsControlChars(domain) || ContainsControlChars(path))
-                continue;
-            if (!DomainMatchesAllowed(domain, allowedDomains))
-                return (false, $"Cookie domain '{domain}' does not belong to site '{siteKey}'.", null);
-            if (!IsWantedCookie(siteKey, name))
+            if (string.IsNullOrEmpty(name))
                 continue;
 
-            totalBytes += Encoding.UTF8.GetByteCount(name) + Encoding.UTF8.GetByteCount(value) + Encoding.UTF8.GetByteCount(domain);
-            if (totalBytes > MaxSerializedCookieBytes)
-                return (false, "Cookie payload exceeds maximum allowed size.", null);
-
-            accepted.Add(new IncomingSiteCookieDto
+            try
             {
-                Name = name,
-                Value = value,
-                Domain = domain,
-                Path = path,
-                Secure = raw.Secure,
-                HttpOnly = raw.HttpOnly,
-                ExpiresAt = raw.ExpiresAt
-            });
+                CookieValidation.ValidateAtom(name, value);
+            }
+            catch (ArgumentException ex)
+            {
+                return (false, ex.Message, $"Invalid cookie '{name}'.", null);
+            }
+
+            string normalizedDomain;
+            string validatedPath;
+            DateTimeOffset? expiresAt;
+            try
+            {
+                normalizedDomain = CookieValidation.ValidateAndNormalizeDomain(raw.Domain, raw.HostOnly, policy.AllowedCookieDomains);
+                validatedPath = CookieValidation.ValidatePath(raw.Path);
+                expiresAt = CookieValidation.ParseExpiry(raw.ExpiresAt);
+            }
+            catch (ArgumentException ex)
+            {
+                return (false, ex.Message, $"Invalid cookie metadata for '{name}': {ex.Message}.", null);
+            }
+
+            if (expiresAt.HasValue && expiresAt.Value <= now)
+                continue;
+
+            if (!PolicyMatch.Wanted(policy, name))
+                continue;
+
+            CookiePartition? partition = null;
+            if (raw.Partition != null && !string.IsNullOrWhiteSpace(raw.Partition.TopLevelSite))
+            {
+                partition = new CookiePartition(raw.Partition.TopLevelSite.Trim(), raw.Partition.HasCrossSiteAncestor);
+            }
+
+            totalBytes += Encoding.UTF8.GetByteCount(name)
+                + Encoding.UTF8.GetByteCount(value)
+                + Encoding.UTF8.GetByteCount(normalizedDomain)
+                + Encoding.UTF8.GetByteCount(validatedPath);
+            if (totalBytes > MaxSerializedCookieBytes)
+                return (false, "COOKIE_PAYLOAD_TOO_LARGE", "Cookie payload exceeds maximum allowed size.", null);
+
+            accepted.Add(new SiteCookie(
+                Name: name,
+                Value: value,
+                Domain: normalizedDomain,
+                Path: validatedPath,
+                HostOnly: raw.HostOnly,
+                Secure: raw.Secure,
+                HttpOnly: raw.HttpOnly,
+                ExpiresAt: expiresAt,
+                Partition: partition));
         }
 
         if (accepted.Count == 0)
-            return (false, $"No wanted session or consent cookies remained after filtering for '{siteKey}'.", null);
-
-        var now = DateTimeOffset.UtcNow;
-        var headerPairs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var c in accepted)
-            headerPairs[c.Name] = c.Value;
-
-        var cookieHeader = string.Join("; ", headerPairs.Select(kv => $"{kv.Key}={kv.Value}"));
-        var netscape = BuildNetscapeCookiesTxt(accepted);
-
-        var expiries = accepted
-            .Where(c => c.ExpiresAt.HasValue && c.ExpiresAt.Value > 0)
-            .Select(c => DateTimeOffset.FromUnixTimeSeconds(c.ExpiresAt!.Value))
-            .ToList();
-        DateTimeOffset? earliestExpiry = expiries.Count > 0 ? expiries.Min() : null;
-
-        var stored = new StoredSiteSession
-        {
-            SiteKey = siteKey,
-            CookieHeader = cookieHeader,
-            NetscapeCookiesText = netscape,
-            CookieNames = accepted.Select(c => c.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-            UserAgent = userAgent,
-            CapturedAt = now,
-            ExpiresAt = earliestExpiry,
-            BarrierState = "READY",
-            BarrierMessage = null,
-            BarrierRetryAt = null
-        };
+            return (false, "NO_WANTED_COOKIES", $"No wanted session or consent cookies remained after filtering for '{policy.SiteKey}'.", null);
 
         await _lock.WaitAsync(ct);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
-            _sessions[siteKey] = stored;
+            await EnsureHydratedUnlockedAsync(ct, tolerateUnreadableOnOverwrite: true);
+            _sessions.TryGetValue(policy.SiteKey, out var existing);
+
+            var nextRev = Math.Max(
+                existing?.Revision ?? 0,
+                _siteRevisions.GetValueOrDefault(policy.SiteKey, 0L)) + 1;
+            _siteRevisions[policy.SiteKey] = nextRev;
+
+            // Preserve any active RateLimited deadline; push never erases server Retry-After.
+            var activeRateLimit = existing != null &&
+                existing.BarrierState == "RATE_LIMITED" &&
+                existing.BarrierRetryAt.HasValue &&
+                existing.BarrierRetryAt.Value > now;
+
+            var stored = new StoredSiteSessionV2
+            {
+                OwnerScope = ownerScope,
+                SiteKey = policy.SiteKey,
+                SessionId = Guid.NewGuid().ToString("N")[..12],
+                Revision = nextRev,
+                CapturedAt = now,
+                RetainUntil = now + DefaultRetention,
+                UserAgent = userAgent,
+                VerificationState = "UNVERIFIED",
+                LastValidatedAt = null,
+                Cookies = accepted,
+                BarrierState = activeRateLimit ? existing!.BarrierState : "READY",
+                BarrierMessage = activeRateLimit ? existing!.BarrierMessage : null,
+                BarrierRetryAt = activeRateLimit ? existing!.BarrierRetryAt : null
+            };
+
+            _sessions[policy.SiteKey] = stored;
             await PersistUnlockedAsync(CancellationToken.None);
-            return (true, null, ToRedacted(stored, now));
+            await KariDownloadsBridge.InvalidateSiteCachesAsync(policy.SiteKey, CancellationToken.None);
+            return (true, null, null, ToStatusV2(stored, now));
         }
         finally
         {
@@ -227,16 +407,132 @@ public sealed class BatchSessionVaultService
         await _lock.WaitAsync(ct);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync(ct, tolerateUnreadableOnOverwrite: true);
+            var nextRev = _siteRevisions.GetValueOrDefault(normalized, 0L) + 1;
+            _siteRevisions[normalized] = nextRev;
+
             var removed = _sessions.Remove(normalized);
             if (removed)
                 await PersistUnlockedAsync(CancellationToken.None);
+            await KariDownloadsBridge.InvalidateSiteCachesAsync(normalized, CancellationToken.None);
             return removed;
         }
         finally
         {
             _lock.Release();
         }
+    }
+
+    public async Task MarkValidationResultAsync(
+        string siteKey,
+        bool validated,
+        string? barrierState = null,
+        string? barrierMessage = null,
+        DateTimeOffset? retryAt = null,
+        CancellationToken ct = default)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(siteKey);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return;
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            if (!_sessions.TryGetValue(normalized, out var existing))
+                return;
+
+            var now = _clock();
+            _sessions[normalized] = existing with
+            {
+                VerificationState = validated ? "VALIDATED" : "REQUIRES_USER",
+                LastValidatedAt = validated ? now : existing.LastValidatedAt,
+                BarrierState = validated ? "READY" : (barrierState ?? existing.BarrierState),
+                BarrierMessage = validated ? null : (barrierMessage ?? existing.BarrierMessage),
+                BarrierRetryAt = validated ? null : (retryAt ?? existing.BarrierRetryAt)
+            };
+            await PersistUnlockedAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    internal async Task<RequestSessionContext?> GetHeadersForUriAsync(
+        Uri targetUri,
+        AccessOperation operation,
+        CancellationToken ct)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(targetUri.IdnHost);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return null;
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            if (!_sessions.TryGetValue(normalized, out var session))
+                return null;
+
+            var now = _clock();
+            if (session.RetainUntil <= now)
+                return null;
+
+            var v2 = ToDomainSession(session);
+            var header = CookieSelector.BuildHeader(v2, targetUri, now);
+            if (string.IsNullOrWhiteSpace(header) && string.IsNullOrWhiteSpace(session.UserAgent))
+                return null;
+
+            _ = operation;
+            return new RequestSessionContext(
+                session.SiteKey,
+                session.SessionId,
+                session.Revision,
+                string.IsNullOrWhiteSpace(header) ? null : header,
+                session.UserAgent,
+                "browser-session");
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    internal async Task<string?> GetNetscapeForSiteAsync(
+        string siteKey,
+        IReadOnlyCollection<string> approvedDomains,
+        CancellationToken ct)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(siteKey);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return null;
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            if (!_sessions.TryGetValue(normalized, out var session))
+                return null;
+
+            var now = _clock();
+            if (session.RetainUntil <= now)
+                return null;
+
+            var v2 = ToDomainSession(session);
+            var txt = CookieSelector.BuildNetscapeCookiesTxt(v2, approvedDomains, now);
+            return txt.Contains('\t') ? txt : null;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    internal long GetRevision(string siteKey)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(siteKey);
+        return normalized != null ? _siteRevisions.GetValueOrDefault(normalized, 0L) : 0L;
     }
 
     internal async Task<BridgedSiteSession?> GetForBridgeAsync(string siteKey, CancellationToken ct)
@@ -252,14 +548,20 @@ public sealed class BatchSessionVaultService
             if (!_sessions.TryGetValue(normalized, out var session))
                 return null;
 
-            var now = DateTimeOffset.UtcNow;
-            var expired = session.ExpiresAt.HasValue && session.ExpiresAt.Value <= now;
+            var now = _clock();
+            var v2 = ToDomainSession(session);
+            var policy = SitePolicyRegistry.TryGetBySiteKey(normalized);
+            var rootHost = policy?.PageHosts.FirstOrDefault() ?? normalized;
+            var rootUri = new Uri($"https://{rootHost}/");
+            var header = CookieSelector.BuildHeader(v2, rootUri, now);
+            var netscape = policy != null ? CookieSelector.BuildNetscapeCookiesTxt(v2, policy.AllowedCookieDomains, now) : string.Empty;
+            var expired = session.RetainUntil <= now || string.IsNullOrWhiteSpace(header);
             return new BridgedSiteSession(
                 session.SiteKey,
-                session.CookieHeader,
+                header,
                 session.UserAgent,
-                session.NetscapeCookiesText,
-                session.ExpiresAt,
+                netscape,
+                session.RetainUntil,
                 expired);
         }
         finally
@@ -278,24 +580,32 @@ public sealed class BatchSessionVaultService
         try
         {
             await EnsureHydratedUnlockedAsync(ct);
+            var now = _clock();
             if (_sessions.TryGetValue(normalized, out var existing))
             {
                 _sessions[normalized] = existing with
                 {
                     BarrierState = report.State,
                     BarrierMessage = report.Message,
-                    BarrierRetryAt = report.RetryAt
+                    BarrierRetryAt = report.RetryAt,
+                    VerificationState = report.State is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+                        ? "REQUIRES_USER"
+                        : existing.VerificationState
                 };
             }
             else
             {
-                _sessions[normalized] = new StoredSiteSession
+                _sessions[normalized] = new StoredSiteSessionV2
                 {
                     SiteKey = normalized,
+                    SessionId = string.Empty,
+                    Revision = 0,
+                    CapturedAt = now,
+                    RetainUntil = now,
+                    VerificationState = "REQUIRES_USER",
                     BarrierState = report.State,
                     BarrierMessage = report.Message,
-                    BarrierRetryAt = report.RetryAt,
-                    CapturedAt = DateTimeOffset.UtcNow
+                    BarrierRetryAt = report.RetryAt
                 };
             }
             await PersistUnlockedAsync(CancellationToken.None);
@@ -308,159 +618,212 @@ public sealed class BatchSessionVaultService
 
     internal static bool IsWantedCookie(string siteKey, string name)
     {
-        if (string.IsNullOrWhiteSpace(name))
-            return false;
-
-        var lower = name.Trim().ToLowerInvariant();
-
-        // Global tracker/analytics denylist (always rejected).
-        if (lower.StartsWith("_ga", StringComparison.Ordinal) ||
-            lower == "_gid" ||
-            lower.StartsWith("_gat", StringComparison.Ordinal) ||
-            lower.StartsWith("_gcl_", StringComparison.Ordinal) ||
-            lower == "_fbp" ||
-            lower.StartsWith("__utm", StringComparison.Ordinal) ||
-            lower.StartsWith("_pk_", StringComparison.Ordinal) ||
-            lower.StartsWith("amplitude", StringComparison.Ordinal) ||
-            lower.StartsWith("mp_", StringComparison.Ordinal) ||
-            lower.StartsWith("intercom", StringComparison.Ordinal) ||
-            lower.StartsWith("clarity", StringComparison.Ordinal) ||
-            lower == "_clck" ||
-            lower == "_clsk" ||
-            lower == "ads_prefs" ||
-            lower == "personalization_id")
-        {
-            return false;
-        }
-
-        if (lower is "cf_clearance" or "__cf_bm" or "_cfuvid")
-            return true;
-
-        return siteKey.ToLowerInvariant() switch
-        {
-            "x.com" => lower is "auth_token" or "ct0" or "twid" or "guest_id" or "gt" or "att" or "lang",
-            "boyfriend.tv" => lower is "phpsessid" or "age_verified" or "rta_terms_accepted"
-                || lower.StartsWith("kt_", StringComparison.Ordinal)
-                || lower.StartsWith("remember", StringComparison.Ordinal)
-                || lower.StartsWith("session", StringComparison.Ordinal)
-                || lower.StartsWith("auth", StringComparison.Ordinal),
-            "thisvid.com" => lower is "phpsessid" or "age_verified"
-                || lower.StartsWith("kt_", StringComparison.Ordinal)
-                || lower.StartsWith("remember", StringComparison.Ordinal)
-                || lower.StartsWith("session", StringComparison.Ordinal)
-                || lower.StartsWith("auth", StringComparison.Ordinal),
-            _ => lower is "phpsessid"
-                || lower.StartsWith("kt_", StringComparison.Ordinal)
-                || lower.Contains("sess", StringComparison.Ordinal)
-                || lower.Contains("auth", StringComparison.Ordinal)
-                || lower.Contains("token", StringComparison.Ordinal)
-                || lower.StartsWith("age", StringComparison.Ordinal)
-                || lower.StartsWith("rta", StringComparison.Ordinal)
-                || lower.StartsWith("sucuri_cloudproxy_uuid_", StringComparison.Ordinal)
-        };
+        var policy = SitePolicyRegistry.TryGetBySiteKey(siteKey);
+        return policy != null && PolicyMatch.Wanted(policy, name);
     }
 
-    private static bool DomainMatchesAllowed(string cookieDomain, string[] allowedDomains)
+    private static SiteSessionV2 ToDomainSession(StoredSiteSessionV2 s)
+        => new(
+            s.OwnerScope,
+            s.SiteKey,
+            s.SessionId,
+            s.Revision,
+            s.CapturedAt,
+            s.RetainUntil,
+            s.UserAgent,
+            s.VerificationState,
+            s.LastValidatedAt,
+            s.Cookies);
+
+    private static RedactedSiteSessionDto ToRedactedV1(StoredSiteSessionV2 s, DateTimeOffset now)
     {
-        if (string.IsNullOrWhiteSpace(cookieDomain))
-            return false;
+        var usable = s.Cookies.Where(c => c.Partition == null && (!c.ExpiresAt.HasValue || c.ExpiresAt.Value > now)).ToList();
+        var names = usable.Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
+        var nextExp = usable.Where(c => c.ExpiresAt.HasValue).Select(c => c.ExpiresAt!.Value).OrderBy(x => x).FirstOrDefault();
+        DateTimeOffset? expiresAt = s.RetainUntil > DateTimeOffset.MinValue
+            ? (nextExp != default && nextExp < s.RetainUntil ? nextExp : s.RetainUntil)
+            : null;
 
-        var normalized = cookieDomain.TrimStart('.').ToLowerInvariant();
-        if (IPAddress.TryParse(normalized, out _) || normalized == "localhost")
-            return false;
-
-        foreach (var allowed in allowedDomains)
-        {
-            if (normalized == allowed || normalized.EndsWith("." + allowed, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
-    }
-
-    private static bool ContainsControlChars(string value)
-    {
-        foreach (var ch in value)
-        {
-            if (char.IsControl(ch))
-                return true;
-        }
-        return false;
-    }
-
-    internal static string BuildNetscapeCookiesTxt(IEnumerable<IncomingSiteCookieDto> cookies)
-    {
-        var sb = new StringBuilder();
-        sb.Append("# Netscape HTTP Cookie File\n");
-        foreach (var c in cookies)
-        {
-            var domain = c.Domain;
-            var includeSubdomains = domain.StartsWith('.') ? "TRUE" : "FALSE";
-            var path = string.IsNullOrWhiteSpace(c.Path) ? "/" : c.Path;
-            var secure = c.Secure ? "TRUE" : "FALSE";
-            var expires = c.ExpiresAt.HasValue && c.ExpiresAt.Value > 0 ? c.ExpiresAt.Value : 0L;
-            sb.Append(domain).Append('\t')
-              .Append(includeSubdomains).Append('\t')
-              .Append(path).Append('\t')
-              .Append(secure).Append('\t')
-              .Append(expires).Append('\t')
-              .Append(c.Name).Append('\t')
-              .Append(c.Value).Append('\n');
-        }
-        return sb.ToString();
-    }
-
-    private static RedactedSiteSessionDto ToRedacted(StoredSiteSession s, DateTimeOffset now)
-        => new()
+        return new RedactedSiteSessionDto
         {
             SiteKey = s.SiteKey,
-            CookieNames = s.CookieNames,
-            CookieCount = s.CookieNames.Count,
+            CookieNames = names,
+            CookieCount = names.Count,
             UserAgent = s.UserAgent,
             CapturedAt = s.CapturedAt,
-            ExpiresAt = s.ExpiresAt,
-            IsExpired = s.ExpiresAt.HasValue && s.ExpiresAt.Value <= now,
+            ExpiresAt = expiresAt,
+            IsExpired = s.RetainUntil <= now || usable.Count == 0,
             BarrierState = s.BarrierState,
             BarrierMessage = s.BarrierMessage,
             BarrierRetryAt = s.BarrierRetryAt
         };
+    }
 
-    private async Task EnsureHydratedUnlockedAsync(CancellationToken ct)
+    private SiteSessionStatusV2Dto ToStatusV2(StoredSiteSessionV2 s, DateTimeOffset now)
     {
-        if (_hydrated || _store == null)
-            return;
+        var usable = s.Cookies.Where(c => c.Partition == null && (!c.ExpiresAt.HasValue || c.ExpiresAt.Value > now)).ToList();
+        var browserOnly = s.Cookies.Count(c => c.Partition != null);
+        var names = usable.Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
+        var nextCookieExp = usable.Where(c => c.ExpiresAt.HasValue).Select(c => c.ExpiresAt!.Value).OrderBy(x => x).FirstOrDefault();
+        var rateLimited = s.BarrierState == "RATE_LIMITED" && s.BarrierRetryAt.HasValue && s.BarrierRetryAt.Value > now;
+        var requiresUser = s.BarrierState is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+            || s.VerificationState == "REQUIRES_USER";
 
+        return new SiteSessionStatusV2Dto
+        {
+            SiteKey = s.SiteKey,
+            SessionId = s.SessionId,
+            Revision = s.Revision,
+            CapturedAt = s.CapturedAt,
+            RetainUntil = s.RetainUntil,
+            UsableUnpartitionedCookieCount = usable.Count,
+            BrowserOnlyCookieCount = browserOnly,
+            CookieNames = names,
+            VerificationState = s.VerificationState,
+            LastValidatedAt = s.LastValidatedAt,
+            NextCookieExpiry = nextCookieExp == default ? null : nextCookieExp,
+            BarrierState = s.BarrierState,
+            BarrierMessage = s.BarrierMessage,
+            BarrierRetryAt = s.BarrierRetryAt,
+            CanProbe = !rateLimited && usable.Count > 0 && s.RetainUntil > now,
+            RequiresUserAction = requiresUser,
+            StoreState = _protectedStore.StoreState
+        };
+    }
+
+    private async Task EnsureHydratedUnlockedAsync(CancellationToken ct, bool tolerateUnreadableOnOverwrite = false)
+    {
+        if (_hydrated)
+            return;
         _hydrated = true;
+
         try
         {
-            var json = await _store.GetAsync(StoreKey, ct);
-            if (string.IsNullOrWhiteSpace(json))
+            var v2Sessions = await _protectedStore.TryLoadV2Async(ct);
+            if (v2Sessions != null)
+            {
+                _sessions.Clear();
+                foreach (var item in v2Sessions)
+                {
+                    if (!string.IsNullOrWhiteSpace(item.SiteKey))
+                    {
+                        _sessions[item.SiteKey] = item;
+                        _siteRevisions[item.SiteKey] = Math.Max(_siteRevisions.GetValueOrDefault(item.SiteKey, 0L), item.Revision);
+                    }
+                }
                 return;
+            }
+        }
+        catch (InvalidDataException) when (tolerateUnreadableOnOverwrite)
+        {
+            _sessions.Clear();
+            return;
+        }
 
-            var list = JsonSerializer.Deserialize<List<StoredSiteSession>>(json, JsonOpts);
-            if (list == null)
+        // Idempotent v1 -> v2 migration.
+        var v1Raw = await _protectedStore.TryLoadLegacyV1RawAsync(ct);
+        if (string.IsNullOrWhiteSpace(v1Raw))
+            return;
+
+        try
+        {
+            var v1List = JsonSerializer.Deserialize<List<LegacyStoredSiteSessionV1>>(v1Raw, JsonOpts);
+            if (v1List == null || v1List.Count == 0)
                 return;
 
             _sessions.Clear();
-            foreach (var item in list)
+            foreach (var v1 in v1List)
             {
-                if (!string.IsNullOrWhiteSpace(item.SiteKey))
-                    _sessions[item.SiteKey] = item;
+                var policy = SitePolicyRegistry.TryGetBySiteKey(v1.SiteKey);
+                if (policy == null)
+                    continue;
+
+                var parsedCookies = ParseLegacyNetscape(v1.NetscapeCookiesText, policy);
+                var captured = v1.CapturedAt == default ? _clock() : v1.CapturedAt;
+                var retainUntil = captured + DefaultRetention;
+                _sessions[policy.SiteKey] = new StoredSiteSessionV2
+                {
+                    OwnerScope = AccessOwner.DefaultDesktopScope,
+                    SiteKey = policy.SiteKey,
+                    SessionId = Guid.NewGuid().ToString("N")[..12],
+                    Revision = 1,
+                    CapturedAt = captured,
+                    RetainUntil = retainUntil,
+                    UserAgent = v1.UserAgent,
+                    VerificationState = "UNVERIFIED",
+                    Cookies = parsedCookies,
+                    BarrierState = v1.BarrierState,
+                    BarrierMessage = v1.BarrierMessage,
+                    BarrierRetryAt = v1.BarrierRetryAt
+                };
+                _siteRevisions[policy.SiteKey] = 1;
+            }
+
+            if (_sessions.Count > 0)
+            {
+                await PersistUnlockedAsync(CancellationToken.None);
+                await _protectedStore.ClearLegacyV1TombstoneAsync(CancellationToken.None);
             }
         }
         catch
         {
-            // Ignore malformed persisted session store
+            // Leave v1 untouched if migration could not parse legacy JSON cleanly.
         }
+    }
+
+    private static List<SiteCookie> ParseLegacyNetscape(string? netscapeText, SitePolicy policy)
+    {
+        var result = new List<SiteCookie>();
+        if (string.IsNullOrWhiteSpace(netscapeText))
+            return result;
+
+        foreach (var line in netscapeText.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#'))
+                continue;
+
+            var cols = trimmed.Split('\t');
+            if (cols.Length < 7)
+                continue;
+
+            var domain = cols[0].Trim();
+            var hostOnly = !domain.StartsWith('.');
+            var path = string.IsNullOrWhiteSpace(cols[2]) ? "/" : cols[2].Trim();
+            var secure = string.Equals(cols[3], "TRUE", StringComparison.OrdinalIgnoreCase);
+            long.TryParse(cols[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var expEpoch);
+            var name = cols[5].Trim();
+            var value = cols[6];
+
+            if (!PolicyMatch.Wanted(policy, name))
+                continue;
+
+            try
+            {
+                CookieValidation.ValidateAtom(name, value);
+                var normDomain = CookieValidation.ValidateAndNormalizeDomain(domain, hostOnly, policy.AllowedCookieDomains);
+                var validPath = CookieValidation.ValidatePath(path);
+                var exp = CookieValidation.ParseExpiry(expEpoch);
+                result.Add(new SiteCookie(name, value, normDomain, validPath, hostOnly, secure, false, exp, null));
+            }
+            catch
+            {
+                // Skip invalid legacy row without widening scope.
+            }
+        }
+
+        return result;
     }
 
     private async Task PersistUnlockedAsync(CancellationToken ct)
     {
-        if (_store == null)
-            return;
-
         var list = _sessions.Values.OrderBy(s => s.SiteKey, StringComparer.OrdinalIgnoreCase).ToList();
-        var json = JsonSerializer.Serialize(list, JsonOpts);
-        await _store.SetAsync(StoreKey, json, ct);
+        await _protectedStore.SaveV2Async(list, ct);
+
+        var barriers = list
+            .Where(s => s.BarrierState != "READY")
+            .Select(s => new PersistedBarrierRecord(s.SiteKey, s.SiteKey, s.BarrierState, s.BarrierState, s.BarrierRetryAt))
+            .ToList();
+        await _protectedStore.SaveBarriersAsync(barriers, ct);
     }
 }

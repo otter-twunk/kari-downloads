@@ -371,7 +371,7 @@ public sealed class JustTheGaysTvDownloaderTests
         Assert.NotNull(match);
         Assert.Equal("Alex Doe fucks Sam Roe", match.Label);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
             new DownloaderRequest(
                 JustTheGaysTvDownloaderExtension.PrimaryDownloaderId,
                 LockdownPageUrl,

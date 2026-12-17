@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cove.Core.DTOs;
 using Cove.Plugins;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace KariDownloads.Shared;
@@ -65,7 +66,7 @@ internal static class KariDownloadsBridge
     };
 
     private static IExtensionServiceExchange? _exchange;
-    private static readonly KariDownloadsBridgeHub FallbackHub = new();
+    private static readonly KariDownloadsBridgeHub FallbackHub = new(clock: () => SiteRequestGate.Clock());
 
     public static void AttachServices(IServiceProvider? services)
     {
@@ -246,22 +247,40 @@ internal static class KariDownloadsBridge
         }
     }
 
-    public static async Task RecordInlineVideoMetadataAsync(ScrapedVideoDto metadata, CancellationToken ct)
+    public static async Task RecordInlineVideoMetadataAsync(
+        ScrapedVideoDto metadata,
+        CancellationToken ct,
+        string? exactRequestUrl = null)
     {
         if (metadata == null)
             return;
 
         var keys = new List<string>();
-        if (metadata.Urls != null)
+        if (!string.IsNullOrWhiteSpace(exactRequestUrl))
+        {
+            var trimmedExact = exactRequestUrl.Trim();
+            keys.Add(trimmedExact);
+            if (!trimmedExact.Contains("#cove-media=", StringComparison.OrdinalIgnoreCase))
+            {
+                var noFrag = StripFragment(trimmedExact);
+                if (!string.Equals(noFrag, trimmedExact, StringComparison.Ordinal))
+                    keys.Add(noFrag);
+            }
+        }
+        else if (metadata.Urls != null)
         {
             foreach (var u in metadata.Urls)
             {
                 if (string.IsNullOrWhiteSpace(u))
                     continue;
-                keys.Add(u.Trim());
-                var noFrag = StripFragment(u.Trim());
-                if (!string.Equals(noFrag, u.Trim(), StringComparison.Ordinal))
-                    keys.Add(noFrag);
+                var trimmed = u.Trim();
+                keys.Add(trimmed);
+                if (!trimmed.Contains("#cove-media=", StringComparison.OrdinalIgnoreCase))
+                {
+                    var noFrag = StripFragment(trimmed);
+                    if (!string.Equals(noFrag, trimmed, StringComparison.Ordinal))
+                        keys.Add(noFrag);
+                }
             }
         }
 
@@ -279,6 +298,107 @@ internal static class KariDownloadsBridge
         catch
         {
             // Best-effort bridge cache
+        }
+    }
+
+    internal static async Task<RequestSessionContext?> GetSessionHeadersForUriAsync(
+        Uri targetUri,
+        AccessOperation operation,
+        CancellationToken ct,
+        string ownerScope = AccessOwner.DefaultDesktopScope)
+    {
+        if (targetUri == null || !targetUri.IsAbsoluteUri)
+            return null;
+
+        try
+        {
+            var res = await InvokeAsync("session.headers.v2", new
+            {
+                ownerScope,
+                targetUrl = targetUri.AbsoluteUri,
+                operation = operation.ToString()
+            }, ct);
+            if (string.IsNullOrWhiteSpace(res))
+                return null;
+
+            var ctx = JsonSerializer.Deserialize<RequestSessionContext>(res, JsonOpts);
+            if (ctx == null || (string.IsNullOrWhiteSpace(ctx.CookieHeader) && string.IsNullOrWhiteSpace(ctx.UserAgent)))
+                return null;
+
+            return ctx;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static async Task<string?> GetSessionNetscapeForSiteAsync(
+        string siteKey,
+        IReadOnlyCollection<string> approvedDomains,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey))
+            return null;
+
+        try
+        {
+            var res = await InvokeAsync("session.netscape.v2", new
+            {
+                siteKey,
+                approvedDomains = approvedDomains.ToArray()
+            }, ct);
+            if (string.IsNullOrWhiteSpace(res))
+                return null;
+
+            var parsed = JsonSerializer.Deserialize<NetscapeExportResponse>(res, JsonOpts);
+            return parsed?.NetscapeCookiesText;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static async Task<long> GetSiteRevisionAsync(string siteKey, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey))
+            return 0;
+
+        try
+        {
+            var res = await InvokeAsync("session.revision.v2", new { siteKey }, ct);
+            if (string.IsNullOrWhiteSpace(res))
+                return 0;
+            var parsed = JsonSerializer.Deserialize<SiteRevisionResponse>(res, JsonOpts);
+            return parsed?.Revision ?? 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    internal static async Task InvalidateSiteCachesAsync(string siteKey, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey))
+            return;
+
+        try
+        {
+            await InvokeAsync("session.invalidate.v2", new { siteKey }, ct);
+        }
+        catch
+        {
+            // Best-effort invalidation
         }
     }
 
@@ -419,12 +539,15 @@ internal static class KariDownloadsBridge
 
     private sealed record GateBlockedResponse(bool Blocked);
     private sealed record HtmlCacheResponse(string? Html);
+    private sealed record NetscapeExportResponse(string? NetscapeCookiesText);
+    private sealed record SiteRevisionResponse(long Revision);
 }
 
 internal sealed class KariDownloadsBridgeHub
 {
     private static readonly TimeSpan HtmlCacheTtl = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan InlineCacheTtl = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan LeaseTtl = TimeSpan.FromSeconds(90);
     private const int MaxHtmlEntries = 64;
     private const int MaxInlineEntries = 128;
 
@@ -443,6 +566,8 @@ internal sealed class KariDownloadsBridgeHub
         public string? BlockReason;
         public string? ActiveLeaseId;
         public DateTimeOffset LeaseAcquiredAt = DateTimeOffset.MinValue;
+        public DateTimeOffset LeaseExpiresAt = DateTimeOffset.MinValue;
+        public long Generation;
     }
 
     private sealed record CachedHtmlEntry(string Html, DateTimeOffset ExpiresAt);
@@ -451,16 +576,29 @@ internal sealed class KariDownloadsBridgeHub
     private readonly ConcurrentDictionary<string, HostGateState> _gates = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedHtmlEntry> _htmlCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CachedInlineEntry> _inlineCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _siteRevisions = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Func<string, CancellationToken, Task<BridgedSiteSession?>>? _sessionLookup;
     private readonly Func<BridgedBarrierReport, CancellationToken, Task>? _barrierReporter;
+    private readonly Func<Uri, AccessOperation, CancellationToken, Task<RequestSessionContext?>>? _sessionHeadersLookup;
+    private readonly Func<string, IReadOnlyCollection<string>, CancellationToken, Task<string?>>? _netscapeLookup;
+    private readonly Func<string, long>? _revisionLookup;
+    private readonly Func<DateTimeOffset> _clock;
 
     public KariDownloadsBridgeHub(
         Func<string, CancellationToken, Task<BridgedSiteSession?>>? sessionLookup = null,
-        Func<BridgedBarrierReport, CancellationToken, Task>? barrierReporter = null)
+        Func<BridgedBarrierReport, CancellationToken, Task>? barrierReporter = null,
+        Func<Uri, AccessOperation, CancellationToken, Task<RequestSessionContext?>>? sessionHeadersLookup = null,
+        Func<string, IReadOnlyCollection<string>, CancellationToken, Task<string?>>? netscapeLookup = null,
+        Func<string, long>? revisionLookup = null,
+        Func<DateTimeOffset>? clock = null)
     {
         _sessionLookup = sessionLookup;
         _barrierReporter = barrierReporter;
+        _sessionHeadersLookup = sessionHeadersLookup;
+        _netscapeLookup = netscapeLookup;
+        _revisionLookup = revisionLookup;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
     public Func<string, string?, CancellationToken, Task<string?>> AsDelegate() => HandleAsync;
@@ -470,6 +608,7 @@ internal sealed class KariDownloadsBridgeHub
         _gates.Clear();
         _htmlCache.Clear();
         _inlineCache.Clear();
+        _siteRevisions.Clear();
     }
 
     public async Task<string?> HandleAsync(string operation, string? jsonPayload, CancellationToken ct)
@@ -478,6 +617,20 @@ internal sealed class KariDownloadsBridgeHub
         {
             case "kari.bridge.ping":
                 return "karinauts.tools.batch-downloader.v1";
+
+            case "access.capabilities.v2":
+                return JsonSerializer.Serialize(new
+                {
+                    protocolVersion = AccessWire.ProtocolVersion,
+                    sessionPush = _sessionHeadersLookup != null || _sessionLookup != null,
+                    encryptedPersistence = true,
+                    structuredCookies = true,
+                    partitionedCookies = "browser-only",
+                    sessionHeadersByExactUri = _sessionHeadersLookup != null,
+                    supportedSiteKeys = SitePolicyRegistry.SupportedSiteKeys,
+                    resolverBackends = new[] { "native", "yt-dlp" },
+                    browserWorker = false
+                }, JsonOpts);
 
             case "session.get":
             {
@@ -489,6 +642,85 @@ internal sealed class KariDownloadsBridgeHub
                     return null;
                 var session = await _sessionLookup(siteKey, ct);
                 return session == null ? null : JsonSerializer.Serialize(session, JsonOpts);
+            }
+
+            case "session.headers.v2":
+            {
+                if (string.IsNullOrWhiteSpace(jsonPayload))
+                    return null;
+                var req = JsonSerializer.Deserialize<SessionHeadersRequest>(jsonPayload, JsonOpts);
+                if (req == null || !Uri.TryCreate(req.TargetUrl, UriKind.Absolute, out var targetUri))
+                    return null;
+                if (!Enum.TryParse<AccessOperation>(req.Operation, true, out var op))
+                    op = AccessOperation.Page;
+
+                if (_sessionHeadersLookup != null)
+                {
+                    var ctx = await _sessionHeadersLookup(targetUri, op, ct);
+                    return ctx == null ? null : JsonSerializer.Serialize(ctx, JsonOpts);
+                }
+
+                if (_sessionLookup != null)
+                {
+                    var siteKey = KariDownloadsBridge.NormalizeSiteKey(targetUri.IdnHost);
+                    if (siteKey == null) return null;
+                    var legacy = await _sessionLookup(siteKey, ct);
+                    if (legacy == null || legacy.IsExpired) return null;
+                    var fallback = new RequestSessionContext(legacy.SiteKey, "legacy", 1, legacy.CookieHeader, legacy.UserAgent, "legacy");
+                    return JsonSerializer.Serialize(fallback, JsonOpts);
+                }
+
+                return null;
+            }
+
+            case "session.netscape.v2":
+            {
+                if (string.IsNullOrWhiteSpace(jsonPayload))
+                    return null;
+                var req = JsonSerializer.Deserialize<SessionNetscapeRequest>(jsonPayload, JsonOpts);
+                if (req == null || string.IsNullOrWhiteSpace(req.SiteKey))
+                    return null;
+
+                if (_netscapeLookup != null)
+                {
+                    var txt = await _netscapeLookup(req.SiteKey, req.ApprovedDomains ?? [], ct);
+                    return txt == null ? null : JsonSerializer.Serialize(new { netscapeCookiesText = txt }, JsonOpts);
+                }
+
+                if (_sessionLookup != null)
+                {
+                    var legacy = await _sessionLookup(req.SiteKey, ct);
+                    if (legacy == null || legacy.IsExpired) return null;
+                    return JsonSerializer.Serialize(new { netscapeCookiesText = legacy.NetscapeCookiesText }, JsonOpts);
+                }
+
+                return null;
+            }
+
+            case "session.revision.v2":
+            {
+                if (string.IsNullOrWhiteSpace(jsonPayload))
+                    return null;
+                using var doc = JsonDocument.Parse(jsonPayload);
+                var siteKey = doc.RootElement.TryGetProperty("siteKey", out var sk) ? sk.GetString() : null;
+                if (string.IsNullOrWhiteSpace(siteKey))
+                    return JsonSerializer.Serialize(new { revision = 0L }, JsonOpts);
+                var rev = _revisionLookup?.Invoke(siteKey) ?? _siteRevisions.GetValueOrDefault(siteKey, 0L);
+                return JsonSerializer.Serialize(new { revision = rev }, JsonOpts);
+            }
+
+            case "session.invalidate.v2":
+            {
+                if (string.IsNullOrWhiteSpace(jsonPayload))
+                    return null;
+                using var doc = JsonDocument.Parse(jsonPayload);
+                var siteKey = doc.RootElement.TryGetProperty("siteKey", out var sk) ? sk.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(siteKey))
+                {
+                    _siteRevisions.AddOrUpdate(siteKey, 1L, (_, prev) => prev + 1);
+                    _htmlCache.Clear();
+                }
+                return null;
             }
 
             case "session.barrier":
@@ -509,7 +741,7 @@ internal sealed class KariDownloadsBridgeHub
                 if (req?.Urls == null || req.Metadata == null)
                     return null;
 
-                var now = DateTimeOffset.UtcNow;
+                var now = _clock();
                 PruneInlineCache(now);
                 var entry = new CachedInlineEntry(req.Metadata, now + InlineCacheTtl);
                 foreach (var url in req.Urls)
@@ -528,7 +760,7 @@ internal sealed class KariDownloadsBridgeHub
                 if (req?.Urls == null)
                     return null;
 
-                var now = DateTimeOffset.UtcNow;
+                var now = _clock();
                 foreach (var url in req.Urls)
                 {
                     if (!string.IsNullOrWhiteSpace(url) &&
@@ -548,7 +780,8 @@ internal sealed class KariDownloadsBridgeHub
                 var req = JsonSerializer.Deserialize<HtmlGetRequest>(jsonPayload, JsonOpts);
                 if (req == null || string.IsNullOrWhiteSpace(req.Key))
                     return null;
-                if (_htmlCache.TryGetValue(req.Key, out var entry) && entry.ExpiresAt > req.NowUtc)
+                var now = _clock();
+                if (_htmlCache.TryGetValue(req.Key, out var entry) && entry.ExpiresAt > now)
                     return JsonSerializer.Serialize(new { html = entry.Html }, JsonOpts);
                 _htmlCache.TryRemove(req.Key, out _);
                 return null;
@@ -561,8 +794,9 @@ internal sealed class KariDownloadsBridgeHub
                 var req = JsonSerializer.Deserialize<HtmlPutRequest>(jsonPayload, JsonOpts);
                 if (req == null || string.IsNullOrWhiteSpace(req.Key) || string.IsNullOrEmpty(req.Html))
                     return null;
-                PruneHtmlCache(req.NowUtc);
-                _htmlCache[req.Key] = new CachedHtmlEntry(req.Html, req.NowUtc + HtmlCacheTtl);
+                var now = _clock();
+                PruneHtmlCache(now);
+                _htmlCache[req.Key] = new CachedHtmlEntry(req.Html, now + HtmlCacheTtl);
                 return null;
             }
 
@@ -575,20 +809,32 @@ internal sealed class KariDownloadsBridgeHub
                     return null;
 
                 var state = _gates.GetOrAdd(req.Host, _ => new HostGateState());
+                // Reclaim expired active lease if an isolated caller crashed without releasing.
+                if (state.Lock.CurrentCount == 0 && state.LeaseExpiresAt <= _clock())
+                {
+                    state.ActiveLeaseId = null;
+                    state.Generation++;
+                    try { state.Lock.Release(); } catch (SemaphoreFullException) { }
+                }
+
                 await state.Lock.WaitAsync(ct);
                 try
                 {
-                    if (state.BlockedUntil > req.NowUtc)
+                    // Compute authoritative clock AFTER waiting on the lock.
+                    var now = _clock();
+                    if (state.BlockedUntil > now)
                     {
                         state.Lock.Release();
                         return JsonSerializer.Serialize(new KariDownloadsBridge.GateAcquireResponse(
                             false, null, state.BlockedUntil, state.BlockReason, 0), JsonOpts);
                     }
 
-                    var waitMs = Math.Max(0L, (long)Math.Ceiling((state.NextAllowed - req.NowUtc).TotalMilliseconds));
+                    var waitMs = Math.Max(0L, (long)Math.Ceiling((state.NextAllowed - now).TotalMilliseconds));
                     var leaseId = Guid.NewGuid().ToString("N");
                     state.ActiveLeaseId = leaseId;
-                    state.LeaseAcquiredAt = DateTimeOffset.UtcNow;
+                    state.Generation++;
+                    state.LeaseAcquiredAt = now;
+                    state.LeaseExpiresAt = now + LeaseTtl;
                     return JsonSerializer.Serialize(new KariDownloadsBridge.GateAcquireResponse(
                         true, leaseId, null, null, waitMs), JsonOpts);
                 }
@@ -609,19 +855,23 @@ internal sealed class KariDownloadsBridgeHub
                 if (!_gates.TryGetValue(req.Host, out var state))
                     return null;
 
+                var now = _clock();
                 if (req.BlockedUntil.HasValue && req.BlockedUntil.Value > state.BlockedUntil)
                 {
                     state.BlockedUntil = req.BlockedUntil.Value;
                     state.BlockReason = req.BlockReason;
                 }
 
-                var next = req.NowUtc + TimeSpan.FromMilliseconds(Math.Max(0, req.MinIntervalMs));
+                var next = now + TimeSpan.FromMilliseconds(Math.Max(0, req.MinIntervalMs));
                 if (next > state.NextAllowed)
                     state.NextAllowed = next;
 
-                if (state.ActiveLeaseId == req.LeaseId && state.Lock.CurrentCount == 0)
+                if (state.ActiveLeaseId != null &&
+                    string.Equals(state.ActiveLeaseId, req.LeaseId, StringComparison.Ordinal) &&
+                    state.Lock.CurrentCount == 0)
                 {
                     state.ActiveLeaseId = null;
+                    state.LeaseExpiresAt = DateTimeOffset.MinValue;
                     state.Lock.Release();
                 }
                 return null;
@@ -632,10 +882,11 @@ internal sealed class KariDownloadsBridgeHub
                 if (string.IsNullOrWhiteSpace(jsonPayload))
                     return null;
                 var req = JsonSerializer.Deserialize<GateBlockedRequest>(jsonPayload, JsonOpts);
+                var now = _clock();
                 var blocked = req != null
                     && !string.IsNullOrWhiteSpace(req.Host)
                     && _gates.TryGetValue(req.Host, out var state)
-                    && state.BlockedUntil > req.NowUtc;
+                    && state.BlockedUntil > now;
                 return JsonSerializer.Serialize(new { blocked }, JsonOpts);
             }
 
@@ -685,4 +936,6 @@ internal sealed class KariDownloadsBridgeHub
     private sealed record GateAcquireRequest(string Host, long MinIntervalMs, DateTimeOffset NowUtc);
     private sealed record GateReleaseRequest(string Host, string? LeaseId, long MinIntervalMs, DateTimeOffset NowUtc, DateTimeOffset? BlockedUntil, string? BlockReason);
     private sealed record GateBlockedRequest(string Host, DateTimeOffset NowUtc);
+    private sealed record SessionHeadersRequest(string? OwnerScope, string TargetUrl, string? Operation);
+    private sealed record SessionNetscapeRequest(string SiteKey, string[]? ApprovedDomains);
 }

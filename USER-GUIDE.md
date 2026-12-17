@@ -182,19 +182,19 @@ All 8 sites below support **scoped session push** from `cove-downloader-helper`,
 
 | Site | Downloader | Scraper | Entities | Auth / Challenge Notes | Built-in Pacing / Gate |
 |---|---|---|---|---|---|
-| **BoyfriendTV** | `v0.1.8` | `v0.1.6` | Video, Performer | Cloudflare-gated login; **Session Push** or `cookie` + `userAgent` | HLS remux; session-aware |
-| **JustTheGays.tv** | `v0.1.10` | `v0.1.7` | Video, Performer | "Looks automated" 403 / 429; **Session Push** supported | `SiteRequestGate` (2.5s scraper pacing, 20m block, 2m HTML cache) |
-| **JustTheGays.com** | `v0.1.8` | `v0.1.7` | Video, Performer | Sucuri 307 / 403 / 429; **Session Push** supported | `SiteRequestGate` (2.5s pacing, 20m block, 2m HTML cache) |
-| **ThisVid** | `v0.1.5` | `v0.1.4` | Video | Optional age-verification / login cookies (`PHPSESSID`, `kt_*`) | Session-aware (`cookie` setting or **Session Push**) |
-| **X / Twitter** | `v0.1.4` | *(inline metadata)* | Video, Image, Gallery | Requires `yt-dlp`; **Session Push** (ephemeral Netscape file) or `cookiesFile` | Progressive MP4 only; 2-min process timeout |
-| **GayFappy** | `v0.1.4` | `v0.1.2` | Video, Gallery | Public by default; **Session Push** available if needed | Gallery ZIP + video `MediaFinalizer` |
-| **Gay0day** | `v0.1.5` | `v0.1.3` | Video, Performer | Public by default; **Session Push** available if needed | Direct download + `MediaFinalizer` |
-| **GayPornTube** | `v0.1.5` | `v0.1.3` | Video | Public by default; **Session Push** available if needed | Direct download + `MediaFinalizer` |
+| **BoyfriendTV** | `v0.1.9` | `v0.1.7` | Video, Performer | Cloudflare-gated login; **Session Push** or `cookie` + `userAgent` | HLS remux; session-aware |
+| **JustTheGays.tv** | `v0.1.11` | `v0.1.8` | Video, Performer | "Looks automated" 403 / 429; **Session Push** supported | `SiteRequestGate` (2.5s scraper pacing, 20m block, 2m HTML cache) |
+| **JustTheGays.com** | `v0.1.9` | `v0.1.8` | Video, Performer | Sucuri 307 / 403 / 429; **Session Push** supported | `SiteRequestGate` (2.5s pacing, 20m block, 2m HTML cache) |
+| **ThisVid** | `v0.1.6` | `v0.1.5` | Video | Optional age-verification / login cookies (`PHPSESSID`, `kt_*`) | Session-aware (`cookie` setting or **Session Push**) |
+| **X / Twitter** | `v0.1.5` | *(inline metadata)* | Video, Image, Gallery | Requires `yt-dlp`; **Session Push** (ephemeral Netscape file) or `cookiesFile` | Progressive MP4 only; 2-min process timeout |
+| **GayFappy** | `v0.1.5` | `v0.1.4` | Video, Gallery | Public by default; **Session Push** available if needed | Gallery ZIP + video `MediaFinalizer` |
+| **Gay0day** | `v0.1.6` | `v0.1.4` | Video, Performer | Public by default; **Session Push** available if needed | Direct download + `MediaFinalizer` |
+| **GayPornTube** | `v0.1.6` | `v0.1.4` | Video | Public by default; **Session Push** available if needed | Direct download + `MediaFinalizer` |
 
 ---
 
 ### 5.1 BoyfriendTV (`boyfriend.tv` / `boyfriendtv.com`)
-- **Extensions:** `karinauts.downloaders.boyfriendtv` (`v0.1.8`), `karinauts.scrapers.boyfriendtv` (`v0.1.6`)
+- **Extensions:** `karinauts.downloaders.boyfriendtv` (`v0.1.9`), `karinauts.scrapers.boyfriendtv` (`v0.1.7`)
 - **Capabilities:** HLS video download with remux to faststart MP4; video & performer scraping and search.
 - **Additional Setup (Cloudflare / Login):**
   - Because BoyfriendTV's login sits behind Cloudflare, choose one of three auth methods:
@@ -206,7 +206,7 @@ All 8 sites below support **scoped session push** from `cove-downloader-helper`,
   - Keep FFmpeg available so HLS streams remux directly into faststart MP4 without re-encoding.
 
 ### 5.2 JustTheGays.tv (`justthegays.tv`)
-- **Extensions:** `karinauts.downloaders.just-the-gays-tv` (`v0.1.10`), `karinauts.scrapers.just-the-gays-tv` (`v0.1.7`)
+- **Extensions:** `karinauts.downloaders.just-the-gays-tv` (`v0.1.11`), `karinauts.scrapers.just-the-gays-tv` (`v0.1.8`)
 - **Capabilities:** HLS video download + remux (fixes `.ts` fallbacks into faststart MP4); video & performer scraping and search.
 - **Additional Setup:** None required for public videos; **Push JustTheGays.tv session** is available if you encounter a challenge.
 - **Optimization Tips:**
@@ -215,7 +215,7 @@ All 8 sites below support **scoped session push** from `cove-downloader-helper`,
   - Ensure FFmpeg is configured (Cove's bundled FFmpeg works automatically) so HLS segments remux cleanly into faststart MP4.
 
 ### 5.3 JustTheGays.com (`justthegays.com`)
-- **Extensions:** `karinauts.downloaders.just-the-gays-com` (`v0.1.8`), `karinauts.scrapers.just-the-gays-com` (`v0.1.7`)
+- **Extensions:** `karinauts.downloaders.just-the-gays-com` (`v0.1.9`), `karinauts.scrapers.just-the-gays-com` (`v0.1.8`)
 - **Capabilities:** Direct MP4 download; video & performer scraping and search.
 - **Additional Setup:** None required for public videos; **Push JustTheGays.com session** is available for Sucuri/Cloudflare barriers.
 - **Optimization Tips:**
@@ -223,7 +223,7 @@ All 8 sites below support **scoped session push** from `cove-downloader-helper`,
   - Like `.tv`, `SiteRequestGate` enforces **2.5-second** host pacing, a **20-minute** Sucuri/429 backoff, and a **2-minute shared HTML cache** between downloader and scraper.
 
 ### 5.4 ThisVid (`thisvid.com`)
-- **Extensions:** `karinauts.downloaders.thisvid` (`v0.1.5`), `karinauts.scrapers.thisvid` (`v0.1.4`)
+- **Extensions:** `karinauts.downloaders.thisvid` (`v0.1.6`), `karinauts.scrapers.thisvid` (`v0.1.5`)
 - **Capabilities:** Direct video download; video scraping and search.
 - **Additional Setup (Age Verification / Private Videos):**
   - **Recommended:** Sign in / verify age in Chrome and click **Push ThisVid session** in `cove-downloader-helper` (forwards `PHPSESSID`, `age_verified`, `kt_*`, and Cloudflare cookies).
@@ -232,7 +232,7 @@ All 8 sites below support **scoped session push** from `cove-downloader-helper`,
   - Both the downloader and scraper attach to `KariDownloadsBridge`, so a single **Push ThisVid session** click covers both downloading and post-import scraping without copying cookies into two settings screens.
 
 ### 5.5 X / Twitter (`x.com` / `twitter.com`)
-- **Extension:** `karinauts.downloaders.xcom` (`v0.1.4`) — *no separate scraper; metadata is supplied via `InlineVideoMetadata` + `KariDownloadsBridge`.*
+- **Extension:** `karinauts.downloaders.xcom` (`v0.1.5`) — *no separate scraper; metadata is supplied via `InlineVideoMetadata` + `KariDownloadsBridge`.*
 - **Capabilities:** Progressive MP4 video downloads via `yt-dlp` (including multi-video posts via `MatchAllAsync` and `/video/N` selection); optional public photo/gallery ZIP fallback.
 - **Additional Setup:**
   1. **Install `yt-dlp` (Required):** Make `yt-dlp` available on `PATH`, under `<COVE_HOME>\tools` / `<COVE_HOME>\yt-dlp`, or set `ytDlpPath`.
@@ -246,21 +246,21 @@ All 8 sites below support **scoped session push** from `cove-downloader-helper`,
   - Keep `yt-dlp` updated regularly when X changes its web extractor endpoints.
 
 ### 5.6 GayFappy (`gayfappy.com`)
-- **Extensions:** `karinauts.downloaders.gay-fappy` (`v0.1.4`), `karinauts.scrapers.gay-fappy` (`v0.1.2`)
+- **Extensions:** `karinauts.downloaders.gay-fappy` (`v0.1.5`), `karinauts.scrapers.gay-fappy` (`v0.1.4`)
 - **Capabilities:** Both **Video** downloads (`MediaFinalizer` faststart MP4) and **Gallery** downloads (packed as ZIP); video & gallery scraping and search.
 - **Additional Setup:** None required by default. Leave `ffmpegPath` blank to use Cove's bundled FFmpeg for video results (gallery ZIPs bypass `MediaFinalizer`).
 - **Optimization Tips:**
   - In `cove-downloader-helper`, use the **Type override** (`Video` vs `Image/Gallery`) in the Download panel if a page contains both video and gallery assets and you want a specific entity type.
 
 ### 5.7 Gay0day (`gay0day.com`)
-- **Extensions:** `karinauts.downloaders.gay0day` (`v0.1.5`), `karinauts.scrapers.gay0day` (`v0.1.3`)
+- **Extensions:** `karinauts.downloaders.gay0day` (`v0.1.6`), `karinauts.scrapers.gay0day` (`v0.1.4`)
 - **Capabilities:** Direct video download (`MediaFinalizer`); video & performer scraping and search.
 - **Additional Setup:** None required by default; leave `ffmpegPath` blank to use Cove's bundled FFmpeg.
 - **Optimization Tips:**
   - Pair with `BatchScraper` (`Auto-Match by Video URL`) to hydrate performer profiles and tags on older imports.
 
 ### 5.8 GayPornTube (`gayporntube.com`)
-- **Extensions:** `karinauts.downloaders.gayporntube` (`v0.1.5`), `karinauts.scrapers.gayporntube` (`v0.1.3`)
+- **Extensions:** `karinauts.downloaders.gayporntube` (`v0.1.6`), `karinauts.scrapers.gayporntube` (`v0.1.4`)
 - **Capabilities:** Direct video download (`MediaFinalizer`); video scraping and search.
 - **Additional Setup:** None required by default; leave `ffmpegPath` blank to use Cove's bundled FFmpeg.
 - **Optimization Tips:**

@@ -443,7 +443,7 @@ public sealed class BoyfriendtvScraperExtension : CoveExtensionBase, IScraperPro
         using var response = await client.SendAsync(request, ct);
         var html = await response.Content.ReadAsStringAsync(ct);
 
-        BoyfriendtvAuthHelper.ThrowIfBlockedOrAgeGated(response.StatusCode, html, url);
+        await BoyfriendtvAuthHelper.ThrowIfBlockedOrAgeGatedAsync(response, html, url, ct);
         response.EnsureSuccessStatusCode();
         return html;
     }

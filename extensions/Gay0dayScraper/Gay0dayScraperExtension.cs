@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Gay0dayScraper;
@@ -45,6 +46,7 @@ public sealed class Gay0dayScraperExtension : CoveExtensionBase, IScraperProvide
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        KariDownloadsBridge.AttachServices(services);
         return Task.CompletedTask;
     }
 
@@ -87,8 +89,13 @@ public sealed class Gay0dayScraperExtension : CoveExtensionBase, IScraperProvide
         }
 
         var normalizedUrl = NormalizeVideoUrl(sourceUrl!);
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(VideoScraperId), normalizedUrl, ct);
-        return ParseVideoHtml(html, normalizedUrl, request.Input);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(VideoScraperId),
+            new Uri(normalizedUrl),
+            AccessOperation.Metadata,
+            ct,
+            parserVersion: "gay0day-scraper-v2");
+        return ParseVideoHtml(doc.Body, doc.FinalUri.AbsoluteUri, request.Input);
     }
 
     public async Task<IReadOnlyList<ScrapedVideoDto>> SearchVideosAsync(
@@ -100,8 +107,13 @@ public sealed class Gay0dayScraperExtension : CoveExtensionBase, IScraperProvide
             return [];
 
         var searchUrl = $"https://gay0day.com/search/{Uri.EscapeDataString(query)}/";
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(VideoScraperId), searchUrl, ct);
-        return ParseSearchResultsHtml(html, searchUrl);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(VideoScraperId),
+            new Uri(searchUrl),
+            AccessOperation.Search,
+            ct,
+            parserVersion: "gay0day-scraper-v2");
+        return ParseSearchResultsHtml(doc.Body, doc.FinalUri.AbsoluteUri);
     }
 
     public async Task<ScrapedPerformerDto?> ScrapePerformerAsync(
@@ -112,8 +124,13 @@ public sealed class Gay0dayScraperExtension : CoveExtensionBase, IScraperProvide
         if (!IsSupportedPerformerUrl(sourceUrl))
             return null;
 
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(PerformerScraperId), sourceUrl!, ct);
-        return ParsePerformerHtml(html, sourceUrl!, request.Input);
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            CreateHttpClient(PerformerScraperId),
+            new Uri(sourceUrl!),
+            AccessOperation.Metadata,
+            ct,
+            parserVersion: "gay0day-scraper-v2");
+        return ParsePerformerHtml(doc.Body, doc.FinalUri.AbsoluteUri, request.Input);
     }
 
     public static bool IsSupportedVideoUrl(string? url)

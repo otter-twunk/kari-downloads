@@ -2,6 +2,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 
 namespace XcomDownloader;
 
@@ -19,11 +21,14 @@ public sealed class XcomProcessRunner : IXcomProcessRunner
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
-        using var process = new Process { StartInfo = new ProcessStartInfo(executable)
+        var psi = new ProcessStartInfo(executable)
         {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true
-        }};
+        };
+        foreach (var envName in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME" })
+            psi.Environment.Remove(envName);
+        using var process = new Process { StartInfo = psi };
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         try
         {
@@ -76,47 +81,55 @@ public sealed class YtDlpResolver(IXcomProcessRunner runner)
         string? netscapeCookiesContent = null,
         string? userAgent = null)
     {
-        string? temporaryCookies = null;
+        PrivateCookieLease? lease = null;
         ResolverOutput output;
         try
         {
-            List<string> arguments = ["--ignore-config", "--no-cookies-from-browser", "--no-warnings",
-                "--skip-download", "--dump-single-json", "--socket-timeout", "20", "--retries", "1", "--use-extractors", "twitter.*"];
+            string? cookiePath = null;
             if (!string.IsNullOrWhiteSpace(cookiesFile))
             {
-                if (!File.Exists(cookiesFile)) throw new InvalidOperationException("The configured X cookies file is unavailable; choose an existing Netscape-format cookies export.");
-                // yt-dlp updates its cookie jar on exit; use a private temporary copy to preserve the user's export.
-                temporaryCookies = Path.Combine(Path.GetTempPath(), "xcom-cookies-" + Guid.NewGuid().ToString("N") + ".txt");
-                File.Copy(cookiesFile, temporaryCookies);
-                arguments.AddRange(["--cookies", temporaryCookies]);
+                if (!File.Exists(cookiesFile))
+                    throw new InvalidOperationException("The configured X cookies file is unavailable; choose an existing Netscape-format cookies export.");
+                var content = await File.ReadAllTextAsync(cookiesFile, ct);
+                lease = await PrivateCookieLease.CreateAsync(null, content, ct);
+                cookiePath = lease.FilePath;
             }
             else if (!string.IsNullOrWhiteSpace(netscapeCookiesContent))
             {
-                temporaryCookies = Path.Combine(Path.GetTempPath(), "xcom-lease-" + Guid.NewGuid().ToString("N") + ".txt");
-                await File.WriteAllTextAsync(temporaryCookies, netscapeCookiesContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
-                arguments.AddRange(["--cookies", temporaryCookies]);
+                lease = await PrivateCookieLease.CreateAsync(null, netscapeCookiesContent, ct);
+                cookiePath = lease.FilePath;
             }
-            else arguments.Add("--no-cookies");
-            if (!string.IsNullOrWhiteSpace(userAgent))
-                arguments.AddRange(["--user-agent", userAgent]);
-            arguments.AddRange(["--", status.CanonicalUrl]);
+
+            var arguments = YtDlpCommandBuilder.BuildResolveArgs(
+                "twitter.*",
+                new Uri(status.CanonicalUrl),
+                cookiePath,
+                userAgent);
             output = await runner.RunAsync(executable, arguments, ct);
         }
         finally
         {
-            if (temporaryCookies != null && File.Exists(temporaryCookies)) File.Delete(temporaryCookies);
+            if (lease != null)
+                await lease.DisposeAsync();
         }
         if (output.ExitCode != 0)
         {
             // Never echo raw stderr: upstream messages can contain signed URLs, cookies or tokens.
+            var failure = YtDlpCommandBuilder.ClassifyStderr("x.com", "x.com", output.Error);
+            if (failure.Kind == AccessKind.RateLimited)
+            {
+                await KariDownloadsBridge.ReportBarrierAsync(
+                    status.CanonicalUrl,
+                    SiteBarrierKind.RateLimited,
+                    AccessWire.FormatUserMessage(failure),
+                    failure.RetryAt,
+                    CancellationToken.None);
+            }
             var error = output.Error.ToLowerInvariant();
-            throw new InvalidOperationException(error.Contains("429") || error.Contains("rate limit")
-                ? "X rate limit reached; retry later."
-                : error.Contains("no video") || error.Contains("no formats")
-                    ? "No downloadable video found. The post may contain only photos or require an X login; configure an authorized X cookies file for login-gated media."
-                    : error.Contains("login") || error.Contains("private") || error.Contains("protected") || error.Contains("not available") || error.Contains("404")
-                        ? "This post is not publicly accessible (unavailable, deleted or login required)."
-                        : "yt-dlp could not resolve this status; check network access and update yt-dlp.");
+            var friendlyMsg = error.Contains("no video") || error.Contains("no formats")
+                ? "No downloadable video found. The post may contain only photos or require an X login; configure an authorized X session."
+                : AccessWire.FormatUserMessage(failure);
+            throw AccessWire.ToCompatibleException(failure, friendlyMsg);
         }
         try
         {

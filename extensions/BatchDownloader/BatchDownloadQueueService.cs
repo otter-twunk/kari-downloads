@@ -6,6 +6,7 @@ using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 using Cove.Plugins;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BatchDownloader;
@@ -34,6 +35,9 @@ public sealed record BatchDownloadQueueItemDto
     public bool MarkOrganized { get; init; }
     public bool HydratePerformers { get; init; }
     public string Status { get; init; } = "Pending"; // "Pending" | "Running" | "Completed" | "Skipped" | "Failed"
+    public string Stage { get; init; } = "Pending";  // "Pending" | "WaitingForAccess" | "Downloading" | "Completed" | "Failed" | "Skipped"
+    public string? AccessCode { get; init; }
+    public DateTimeOffset? RetryAt { get; init; }
     public double Progress { get; init; }
     public string? StatusMessage { get; init; }
     public int? ImportedEntityId { get; init; }
@@ -93,10 +97,11 @@ public sealed class BatchDownloadQueueService
 {
     private const string StoreKey = "queue.v1";
 
-    public BatchDownloadQueueService() : this(null) { }
-    internal BatchDownloadQueueService(LoopbackCoveApiClient? loopbackClient)
+    public BatchDownloadQueueService() : this(null, null) { }
+    internal BatchDownloadQueueService(LoopbackCoveApiClient? loopbackClient, MetadataRepairQueue? repairQueue = null)
     {
         _loopbackClient = loopbackClient ?? new LoopbackCoveApiClient();
+        _repairQueue = repairQueue ?? new MetadataRepairQueue();
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -123,6 +128,7 @@ public sealed class BatchDownloadQueueService
     private readonly SemaphoreSlim _stateLock = new(1, 1);
     private readonly Dictionary<string, ActiveItemExecution> _activeExecutions = new(StringComparer.OrdinalIgnoreCase);
     private readonly LoopbackCoveApiClient _loopbackClient;
+    private readonly MetadataRepairQueue _repairQueue;
 
     private IExtensionStore? _store;
     private bool _hydrated;
@@ -130,14 +136,19 @@ public sealed class BatchDownloadQueueService
     private bool _finishAfterCurrent;
     private string? _activeJobId;
     private bool _workerLoopActive;
+    private int _workerRunningFlag;
+    private Timer? _wakeupTimer;
     private BatchGenerateOptionsDto? _pendingGenerateOptions;
     private List<int> _pendingGenerateVideoIds = [];
     private List<BatchDownloadQueueItemDto> _items = [];
+
+    public MetadataRepairQueue RepairQueue => _repairQueue;
 
     public void AttachStore(IExtensionStore store)
     {
         _store = store;
         _hydrated = false;
+        _repairQueue.AttachStore(store);
     }
 
     public async Task<BatchDownloadQueueStateDto> GetStateAsync(CancellationToken ct = default)
@@ -703,24 +714,38 @@ public sealed class BatchDownloadQueueService
         IExtensionServiceScopeFactory scopeFactory,
         IJobService jobService)
     {
-        var jobId = jobService.Enqueue(
-            "download-batch",
-            "Processing persistent download queue",
-            async (jobProgress, jobCt) =>
-            {
-                await RunQueueProcessorLoopAsync(scopeFactory, jobProgress, jobCt);
-            },
-            exclusive: false);
+        if (Interlocked.CompareExchange(ref _workerRunningFlag, 1, 0) != 0)
+            return;
 
-        _stateLock.Wait();
         try
         {
-            _activeJobId = jobId;
-            _workerLoopActive = true;
+            _wakeupTimer?.Dispose();
+            _wakeupTimer = null;
+
+            var jobId = jobService.Enqueue(
+                "download-batch",
+                "Processing persistent download queue",
+                async (jobProgress, jobCt) =>
+                {
+                    await RunQueueProcessorLoopAsync(scopeFactory, jobProgress, jobCt);
+                },
+                exclusive: false);
+
+            _stateLock.Wait();
+            try
+            {
+                _activeJobId = jobId;
+                _workerLoopActive = true;
+            }
+            finally
+            {
+                _stateLock.Release();
+            }
         }
-        finally
+        catch
         {
-            _stateLock.Release();
+            Interlocked.Exchange(ref _workerRunningFlag, 0);
+            throw;
         }
     }
 
@@ -733,6 +758,7 @@ public sealed class BatchDownloadQueueService
         try
         {
             _workerLoopActive = true;
+            Interlocked.Exchange(ref _workerRunningFlag, 1);
         }
         finally
         {
@@ -745,6 +771,7 @@ public sealed class BatchDownloadQueueService
             {
                 BatchDownloadQueueItemDto? nextItem = null;
                 ActiveItemExecution? execution = null;
+                var blockedHostsThisPass = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 await _stateLock.WaitAsync(CancellationToken.None);
                 try
@@ -762,12 +789,55 @@ public sealed class BatchDownloadQueueService
                         break;
                     }
 
-                    var nextIdx = _items.FindIndex(i => i.Status == "Pending");
+                    var now = DateTimeOffset.UtcNow;
+                    var nextIdx = -1;
+                    for (var idx = 0; idx < _items.Count; idx++)
+                    {
+                        var candidate = _items[idx];
+                        if (candidate.Status != "Pending")
+                            continue;
+                        if (candidate.Stage == "WaitingForAccess" && candidate.RetryAt.HasValue && candidate.RetryAt.Value > now)
+                            continue;
+
+                        var hostKey = TryGetHostKey(candidate.Url);
+                        if (hostKey != null && blockedHostsThisPass.Contains(hostKey))
+                            continue;
+                        if (hostKey != null && KariDownloadsBridge.IsHostGateBlockedAsync(hostKey, now, CancellationToken.None).GetAwaiter().GetResult())
+                        {
+                            blockedHostsThisPass.Add(hostKey);
+                            continue;
+                        }
+
+                        nextIdx = idx;
+                        break;
+                    }
+
                     if (nextIdx < 0)
                     {
                         _finishAfterCurrent = false;
-                        _runnerStatus = "Idle";
+                        var anyWaiting = _items.Any(i => i.Status == "Pending");
+                        _runnerStatus = anyWaiting ? "WaitingForAccess" : "Idle";
                         await PersistUnlockedAsync(CancellationToken.None);
+
+                        if (anyWaiting)
+                        {
+                            var nextWake = _items
+                                .Where(i => i.Status == "Pending" && i.RetryAt.HasValue && i.RetryAt.Value > now)
+                                .Select(i => i.RetryAt!.Value)
+                                .OrderBy(t => t)
+                                .FirstOrDefault();
+                            if (nextWake != default)
+                            {
+                                var delay = nextWake - now + TimeSpan.FromSeconds(1);
+                                if (delay < TimeSpan.FromSeconds(2))
+                                    delay = TimeSpan.FromSeconds(2);
+                                _wakeupTimer?.Dispose();
+                                _wakeupTimer = new Timer(_ =>
+                                {
+                                    _ = WakeWaitingItemsAsync(scopeFactory);
+                                }, null, delay, Timeout.InfiniteTimeSpan);
+                            }
+                        }
                         break;
                     }
 
@@ -776,6 +846,9 @@ public sealed class BatchDownloadQueueService
                     nextItem = _items[nextIdx] with
                     {
                         Status = "Running",
+                        Stage = "Downloading",
+                        AccessCode = null,
+                        RetryAt = null,
                         Progress = 0,
                         StatusMessage = $"Downloading {_items[nextIdx].Label}...",
                     };
@@ -994,6 +1067,7 @@ public sealed class BatchDownloadQueueService
                 catch (Exception ex)
                 {
                     var isBarrier = IsBarrierException(ex);
+                    AccessWire.TryRead(ex, out var accessFailure);
                     await _stateLock.WaitAsync(CancellationToken.None);
                     try
                     {
@@ -1002,20 +1076,46 @@ public sealed class BatchDownloadQueueService
                         {
                             if (isBarrier)
                             {
+                                var blockedHost = TryGetHostKey(_items[idx].Url);
+                                var retryAt = accessFailure?.RetryAt;
+                                var accessCode = accessFailure?.Code ?? "BARRIER";
                                 _items[idx] = _items[idx] with
                                 {
                                     Status = "Pending",
+                                    Stage = "WaitingForAccess",
+                                    AccessCode = accessCode,
+                                    RetryAt = retryAt,
                                     Progress = 0,
-                                    StatusMessage = $"Paused — {ex.Message}",
+                                    StatusMessage = $"Waiting ({accessCode}) — {ex.Message}",
                                 };
-                                _runnerStatus = "Paused";
-                                _finishAfterCurrent = false;
+
+                                // Mark any other queued items on the exact same blocked host as WaitingForAccess
+                                // while allowing items on other unblocked sites to continue downloading.
+                                if (blockedHost != null)
+                                {
+                                    for (var j = 0; j < _items.Count; j++)
+                                    {
+                                        if (j == idx || _items[j].Status != "Pending")
+                                            continue;
+                                        if (string.Equals(TryGetHostKey(_items[j].Url), blockedHost, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            _items[j] = _items[j] with
+                                            {
+                                                Stage = "WaitingForAccess",
+                                                AccessCode = accessCode,
+                                                RetryAt = retryAt,
+                                                StatusMessage = $"Waiting ({accessCode})"
+                                            };
+                                        }
+                                    }
+                                }
                             }
                             else
                             {
                                 _items[idx] = _items[idx] with
                                 {
                                     Status = "Failed",
+                                    Stage = "Failed",
                                     Progress = 0,
                                     StatusMessage = ex.Message,
                                     CompletedAt = DateTimeOffset.UtcNow,
@@ -1028,9 +1128,6 @@ public sealed class BatchDownloadQueueService
                     {
                         _stateLock.Release();
                     }
-
-                    if (isBarrier)
-                        break;
                 }
                 finally
                 {
@@ -1056,6 +1153,7 @@ public sealed class BatchDownloadQueueService
             try
             {
                 _workerLoopActive = false;
+                Interlocked.Exchange(ref _workerRunningFlag, 0);
                 _activeJobId = null;
                 if (_runnerStatus == "Running" && !HasPendingUnlocked())
                 {
@@ -1116,10 +1214,18 @@ public sealed class BatchDownloadQueueService
         Cove.Core.Interfaces.IJobProgress? progress,
         CancellationToken ct)
     {
+        var metaUrl = !string.IsNullOrWhiteSpace(item.SourceUrl) ? item.SourceUrl! : item.Url;
+        var siteKey = KariDownloadsBridge.NormalizeSiteKey(metaUrl) ?? "unknown";
+        var idempotencyKey = $"video:{videoId}:metadata-v2";
+
         try
         {
             progress?.Report(99, "Applying metadata...");
-            var metaUrl = !string.IsNullOrWhiteSpace(item.SourceUrl) ? item.SourceUrl! : item.Url;
+
+            // Apply inline metadata to empty fields first so imported media is immediately usable.
+            var inline = await KariDownloadsBridge.TryGetInlineVideoMetadataAsync([item.Url, metaUrl, item.RawUrl], ct);
+            if (inline != null)
+                await ApplyInlineVideoMetadataAsync(sp, videoId, inline, item.StudioId.HasValue, ct);
 
             var (matchedScraper, applied, detail) = await _loopbackClient.TryApplyScraperMetadataAsync(
                 sp,
@@ -1134,14 +1240,27 @@ public sealed class BatchDownloadQueueService
                 ct);
 
             if (matchedScraper)
-                return applied ? $"scraped via {detail}" : $"metadata warning: {detail}";
+            {
+                if (applied)
+                    return $"scraped via {detail}";
 
-            var inline = await KariDownloadsBridge.TryGetInlineVideoMetadataAsync([metaUrl, item.Url, item.RawUrl], ct);
-            if (inline == null)
-                return null;
+                await _repairQueue.EnqueueOnceAsync(new MetadataRepairJobDto
+                {
+                    IdempotencyKey = idempotencyKey,
+                    EntityId = videoId,
+                    EntityType = "video",
+                    SourceUrl = KariDownloadsBridge.StripFragment(metaUrl),
+                    MediaId = ExtractMediaId(item.Url),
+                    SiteKey = siteKey,
+                    State = "WaitingForAccess",
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    PreserveStudio = item.StudioId.HasValue,
+                    LastErrorCode = "SCRAPE_APPLY_DEFERRED"
+                }, ct);
+                return $"metadata queued for repair: {detail}";
+            }
 
-            await ApplyInlineVideoMetadataAsync(sp, videoId, inline, item.StudioId.HasValue, ct);
-            return "applied inline metadata";
+            return inline != null ? "applied inline metadata" : null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1149,7 +1268,72 @@ public sealed class BatchDownloadQueueService
         }
         catch (Exception ex)
         {
-            return $"metadata warning: {ex.Message}";
+            AccessWire.TryRead(ex, out var failure);
+            await _repairQueue.EnqueueOnceAsync(new MetadataRepairJobDto
+            {
+                IdempotencyKey = idempotencyKey,
+                EntityId = videoId,
+                EntityType = "video",
+                SourceUrl = KariDownloadsBridge.StripFragment(metaUrl),
+                MediaId = ExtractMediaId(item.Url),
+                SiteKey = siteKey,
+                State = failure != null ? "WaitingForAccess" : "Pending",
+                CreatedAt = DateTimeOffset.UtcNow,
+                NotBefore = failure?.RetryAt,
+                PreserveStudio = item.StudioId.HasValue,
+                LastErrorCode = failure?.Code ?? "METADATA_REPAIR_PENDING"
+            }, CancellationToken.None);
+            return $"metadata queued for repair ({failure?.Code ?? ex.Message})";
+        }
+    }
+
+    private static string? TryGetHostKey(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return null;
+        var host = uri.IdnHost;
+        return host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? host[4..] : host;
+    }
+
+    private static string? ExtractMediaId(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return null;
+        const string prefix = "#cove-media=";
+        var idx = url.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        return idx >= 0 ? url[(idx + prefix.Length)..] : null;
+    }
+
+    private async Task WakeWaitingItemsAsync(IExtensionServiceScopeFactory scopeFactory)
+    {
+        try
+        {
+            await using var scope = scopeFactory.CreateAsyncScope();
+            var jobService = scope.ServiceProvider.GetService<IJobService>();
+            if (jobService == null)
+                return;
+
+            var shouldStart = false;
+            await _stateLock.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (_runnerStatus == "WaitingForAccess" && HasPendingUnlocked() && !_workerLoopActive)
+                {
+                    _runnerStatus = "Running";
+                    shouldStart = true;
+                }
+            }
+            finally
+            {
+                _stateLock.Release();
+            }
+
+            if (shouldStart)
+                StartBackgroundWorkerLoop(scopeFactory, jobService);
+        }
+        catch
+        {
+            // Best-effort wakeup timer
         }
     }
 

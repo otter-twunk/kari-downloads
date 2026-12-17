@@ -175,7 +175,7 @@ public sealed class ThisvidDownloaderTests
         var extension = new ThisvidDownloaderExtension();
         await extension.InitializeAsync(harness.Services);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             extension.DownloadAsync(
                 new DownloaderRequest(
                     ThisvidDownloaderExtension.PrimaryDownloaderId,
@@ -185,7 +185,8 @@ public sealed class ThisvidDownloaderTests
                 harness,
                 CancellationToken.None));
 
-        Assert.Contains("age-verification gate", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("age verification", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("AgeVerificationRequired", ex.Data["KariBarrier"]?.ToString());
     }
 
     [Fact]
