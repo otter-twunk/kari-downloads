@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GayporntubeDownloader;
@@ -54,6 +55,7 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
         new(StringComparer.OrdinalIgnoreCase);
 
     private IServiceProvider? _services;
+    private IConfiguration? _configuration;
 
     private static readonly DownloaderDescriptor PrimaryDescriptor = new(
         PrimaryDownloaderId,
@@ -64,11 +66,13 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
+        _configuration = context.Configuration;
     }
 
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        _configuration ??= services.GetService<IConfiguration>();
         return Task.CompletedTask;
     }
 
@@ -130,8 +134,7 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
             startProgress: 15.0,
             endProgress: 95.0);
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -145,7 +148,7 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
                 StudioName = StudioName,
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.gayporntube"), ct);
     }
 
     public static bool IsSupportedUrl(string? url)

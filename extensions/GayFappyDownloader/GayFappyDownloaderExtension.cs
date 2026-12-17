@@ -6,6 +6,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GayFappyDownloader;
@@ -91,6 +92,7 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
         new(StringComparer.OrdinalIgnoreCase);
 
     private IServiceProvider? _services;
+    private IConfiguration? _configuration;
 
     private static readonly DownloaderDescriptor VideoDescriptor = new(
         VideoDownloaderId,
@@ -118,11 +120,13 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
+        _configuration = context.Configuration;
     }
 
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        _configuration ??= services.GetService<IConfiguration>();
         return Task.CompletedTask;
     }
 
@@ -234,6 +238,7 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
                 headers: headers);
 
             host.ReportProgress(100.0, "Completed gallery download.");
+            // media-spec: not video (gallery result, MediaFinalizer applies to video only)
             return new DownloaderResult(
                 LocalPath: Path.GetFileName(zipPath),
                 OriginalFilename: Path.GetFileName(zipPath),
@@ -274,8 +279,7 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title, "gayfappy-video") + finalExtension;
         var canonicalSourceUrl = request.SourceUrl ?? pageInfo.PageUrl;
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -289,7 +293,7 @@ public sealed class GayFappyDownloaderExtension : CoveExtensionBase, IDownloader
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames,
                 Urls = [canonicalSourceUrl]
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.gay-fappy"), ct);
     }
 
     public static bool IsSupportedUrl(string? url)

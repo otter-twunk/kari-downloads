@@ -200,8 +200,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title, "justthegays-tv-video") + finalExtension;
         var canonicalSourceUrl = request.SourceUrl ?? pageInfo.PageUrl;
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -215,7 +214,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames,
                 Urls = [canonicalSourceUrl]
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.just-the-gays-tv"), ct);
     }
 
     public static bool IsSupportedUrl(string? url)

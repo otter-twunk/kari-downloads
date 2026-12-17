@@ -91,6 +91,8 @@ const displayName =
   args.title ??
   name.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
 const entity = args.entity ?? "Video";
+// Video downloaders finish through MediaFinalizer (MEDIA-OUTPUT-SPEC.md); DownloaderConformanceTests enforces it.
+const isVideoDownloader = kind === "downloader" && entity === "Video";
 const minCoveVersion = args["min-cove-version"] ?? "1.6.0";
 const repoUrl = "https://github.com/otter-twunk/kari-downloads";
 const author = args.author ?? "Kari";
@@ -199,7 +201,10 @@ const csprojContent = `<Project Sdk="Microsoft.NET.Sdk">
   </PropertyGroup>
 
   ${isPluginKind ? "" : `<ItemGroup>
-    <Compile Include="..\\Shared\\${kind === "downloader" ? "DownloaderUtilities.cs" : "ScraperUtilities.cs"}" Link="Shared\\${kind === "downloader" ? "DownloaderUtilities.cs" : "ScraperUtilities.cs"}" />
+    <Compile Include="..\\Shared\\${kind === "downloader" ? "DownloaderUtilities.cs" : "ScraperUtilities.cs"}" Link="Shared\\${kind === "downloader" ? "DownloaderUtilities.cs" : "ScraperUtilities.cs"}" />${isVideoDownloader ? `
+    <Compile Include="..\\Shared\\FfmpegLocator.cs" Link="Shared\\FfmpegLocator.cs" />
+    <Compile Include="..\\Shared\\MediaOutputSpec.cs" Link="Shared\\MediaOutputSpec.cs" />
+    <Compile Include="..\\Shared\\MediaFinalizer.cs" Link="Shared\\MediaFinalizer.cs" />` : ""}
   </ItemGroup>`}
 
 </Project>
@@ -238,7 +243,29 @@ const manifest = {
     network: domain ? [domain, `*.${domain}`] : [],
     scraperRuntime: kind === "scraper" ? [domain, `*.${domain}`] : [],
     downloaderRuntime: kind === "downloader" ? [domain, `*.${domain}`] : []
-  }
+  },
+  ...(isVideoDownloader
+    ? {
+        externalDependencies: [
+          {
+            id: "ffmpeg",
+            name: "FFmpeg",
+            description:
+              "Optional FFmpeg/FFprobe used to remux downloads to the Cove media output spec (faststart MP4, hvc1, AAC). Cove's bundled FFmpeg is found automatically; without it files are kept as downloaded.",
+            required: false,
+            configurationKeys: ["ffmpegPath"]
+          }
+        ],
+        settings: [
+          {
+            name: "ffmpegPath",
+            displayName: "FFmpeg executable path",
+            type: "STRING",
+            description: "Path to ffmpeg executable. Defaults to Cove's bundled FFmpeg, then ffmpeg on PATH. FFprobe is expected next to it."
+          }
+        ]
+      }
+    : {})
 };
 fs.writeFileSync(path.join(extensionDir, "extension.json"), JSON.stringify(manifest, null, 2) + "\n");
 
@@ -344,16 +371,19 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace ${name};
 
 public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
 {
+    public const string ExtensionId = "${id}";
     public const string PrimaryDownloaderId = "${downloaderId}";
     private static readonly string[] SupportedDomains = ["${domain}"];
 
     private IServiceProvider? _services;
+    private IConfiguration? _configuration;
 
     private static readonly DownloaderDescriptor PrimaryDescriptor = new(
         PrimaryDownloaderId,
@@ -364,11 +394,13 @@ public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
+        _configuration = context.Configuration;
     }
 
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        _configuration ??= services.GetService<IConfiguration>();
         return Task.CompletedTask;
     }
 
@@ -412,10 +444,14 @@ public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
             localFileName,
             ct);
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+${isVideoDownloader
+    ? `        // Brings the file in line with the Cove media output spec (MEDIA-OUTPUT-SPEC.md) and reports completion.
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(`
+    : `        host.ReportProgress(100.0, "Completed download.");
+        // media-spec: not video (${entity.toLowerCase()} result, MediaFinalizer applies to video only)
+        return new DownloaderResult(`}
             LocalPath: Path.GetFileName(localPath),
-            OriginalFilename: originalFileName,
+            OriginalFilename: originalFileName${isVideoDownloader ? `,
             InlineVideoMetadata: new ScrapedVideoDto
             {
                 Title = pageInfo.Title,
@@ -423,7 +459,8 @@ public sealed class ${name}Extension : CoveExtensionBase, IDownloaderProvider
                 Urls = [request.SourceUrl ?? request.Url],
                 StudioName = "${displayName.replace(/\s*Downloader.*$/i, "")}",
                 TagNames = pageInfo.TagNames
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, ExtensionId), ct);` : `);
+            // TODO: add the Inline${entity}Metadata matching DownloaderEntity.${entity}.`}
     }
 
     public static bool IsSupportedUrl(string? url)
@@ -754,11 +791,12 @@ public sealed class ${name}Tests
 
         Assert.NotNull(result);
         Assert.Equal("Sample Clip.mp4", result.OriginalFilename);
-        Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
+        Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));${isVideoDownloader ? `
         Assert.NotNull(result.InlineVideoMetadata);
         Assert.Equal("Sample Clip", result.InlineVideoMetadata.Title);
         Assert.Contains("TagOne", result.InlineVideoMetadata.TagNames);
-        Assert.Contains("TagTwo", result.InlineVideoMetadata.TagNames);
+        Assert.Contains("TagTwo", result.InlineVideoMetadata.TagNames);` : `
+        // TODO: assert the Inline${entity}Metadata once the downloader fills it in.`}
     }
 }
 `

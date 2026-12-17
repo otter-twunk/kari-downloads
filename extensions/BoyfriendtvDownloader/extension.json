@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.boyfriendtv",
   "name": "BoyfriendTV Downloader",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Downloads video media and inline metadata from boyfriend.tv and boyfriendtv.com.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
@@ -58,6 +58,17 @@
       "type": "STRING",
       "displayName": "FFmpeg Path",
       "description": "Optional full path to ffmpeg. Leave blank to use Cove's bundled FFmpeg (its configured FFmpeg path), then ffmpeg on PATH."
+    }
+  ],
+  "externalDependencies": [
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg",
+      "description": "Optional FFmpeg/FFprobe used to remux downloads to the Cove media output spec (faststart MP4, hvc1, AAC). Cove's bundled FFmpeg is found automatically; without it files are kept as downloaded.",
+      "required": false,
+      "configurationKeys": [
+        "ffmpegPath"
+      ]
     }
   ]
 }

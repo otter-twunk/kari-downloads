@@ -109,6 +109,7 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
                 }
                 ct.ThrowIfCancellationRequested();
                 host.ReportProgress(100, "Completed download.");
+                // media-spec: not video (image or gallery result, MediaFinalizer applies to video only)
                 return new(path, SafeName(photos.Title, status.StatusId) + Path.GetExtension(path),
                     InlineImageMetadata: photos.Urls.Count == 1 ? new ScrapedImageDto { Title = photos.Title, Urls = [status.CanonicalUrl] } : null,
                     InlineGalleryMetadata: photos.Urls.Count > 1 ? new ScrapedGalleryDto { Title = photos.Title, Urls = [status.CanonicalUrl], StudioName = "X / Twitter" } : null);
@@ -124,12 +125,11 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
             var localPath = Path.Combine(work, "video.mp4");
             await SaveAsync(client, format.Url, localPath, host, 5, 90, ct);
             ct.ThrowIfCancellationRequested();
-            host.ReportProgress(100, "Completed download.");
-            return new(localPath, SafeName(selected.Title, status.StatusId) + ".mp4", InlineVideoMetadata: new ScrapedVideoDto
+            return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(localPath, SafeName(selected.Title, status.StatusId) + ".mp4", InlineVideoMetadata: new ScrapedVideoDto
             {
                 Title = selected.Title, Details = selected.Details, Date = selected.Date,
                 StudioName = selected.Uploader, Urls = [status.CanonicalUrl]
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.xcom"), ct);
         }
         catch
         {

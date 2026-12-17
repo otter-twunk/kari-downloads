@@ -4,6 +4,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Gay0dayDownloader;
@@ -24,6 +25,7 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
         new(StringComparer.OrdinalIgnoreCase);
 
     private IServiceProvider? _services;
+    private IConfiguration? _configuration;
 
     private static readonly DownloaderDescriptor PrimaryDescriptor = new(
         PrimaryDownloaderId,
@@ -34,11 +36,13 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
+        _configuration = context.Configuration;
     }
 
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        _configuration ??= services.GetService<IConfiguration>();
         return Task.CompletedTask;
     }
 
@@ -92,8 +96,7 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
             localFileName,
             ct);
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -107,7 +110,7 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
                 StudioName = pageInfo.StudioName ?? DefaultStudioName,
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.gay0day"), ct);
     }
 
     public static bool IsSupportedUrl(string? url)

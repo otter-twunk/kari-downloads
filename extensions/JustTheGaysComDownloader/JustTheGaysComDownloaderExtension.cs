@@ -135,15 +135,6 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
             ct,
             headers: headers);
 
-        // justthegays.com serves MP4s with the index (moov) after the media data; bring the file in line
-        // with the Cove media output spec (faststart, hvc1, AAC) before Cove imports it. Never fails the job.
-        var finalized = await MediaFinalizer.FinalizeVideoAsync(
-            localPath,
-            FfmpegLocator.Resolve(_configuration, ExtensionId),
-            host,
-            ct);
-        localPath = finalized.Path;
-
         var finalExtension = Path.GetExtension(localPath);
         if (string.IsNullOrWhiteSpace(finalExtension))
             finalExtension = ".mp4";
@@ -151,8 +142,9 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title, "justthegays-com-video") + finalExtension;
         var canonicalSourceUrl = request.SourceUrl ?? pageInfo.PageUrl;
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        // justthegays.com serves MP4s with the index (moov) after the media data; CompleteVideoAsync brings
+        // the file in line with the Cove media output spec (faststart, hvc1, AAC) before Cove imports it.
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -166,7 +158,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames,
                 Urls = [canonicalSourceUrl]
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, ExtensionId), ct);
     }
 
     public static bool IsSupportedUrl(string? url)
