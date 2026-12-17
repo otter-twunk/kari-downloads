@@ -1,8 +1,8 @@
 {
   "id": "karinauts.downloaders.just-the-gays-com",
   "name": "JustTheGays.com Downloader",
-  "version": "0.1.5",
-  "description": "Downloads video scenes with inline metadata from justthegays.com.",
+  "version": "0.1.6",
+  "description": "Downloads video scenes with inline metadata from justthegays.com and optimises them for playback (Cove media output spec).",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
   "categories": [
@@ -27,5 +27,24 @@
       "hr1alfri.xyz",
       "*.hr1alfri.xyz"
     ]
-  }
+  },
+  "externalDependencies": [
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg",
+      "description": "Optional FFmpeg/FFprobe used to remux downloads to the Cove media output spec (faststart MP4, hvc1, AAC). Cove's bundled FFmpeg is found automatically; without it files are kept as downloaded.",
+      "required": false,
+      "configurationKeys": [
+        "ffmpegPath"
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "name": "ffmpegPath",
+      "displayName": "FFmpeg executable path",
+      "type": "STRING",
+      "description": "Path to ffmpeg executable. Defaults to Cove's bundled FFmpeg, then ffmpeg on PATH. FFprobe is expected next to it."
+    }
+  ]
 }
