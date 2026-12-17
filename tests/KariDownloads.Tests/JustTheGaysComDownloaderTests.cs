@@ -1,6 +1,10 @@
+using System.Runtime.CompilerServices;
 using Cove.Plugins;
 using JustTheGaysComDownloader;
+using KariDownloads.Shared;
 using KariDownloads.Tests.Infrastructure;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace KariDownloads.Tests;
 
@@ -314,5 +318,75 @@ public sealed class JustTheGaysComDownloaderTests
         Assert.Equal("Peachyyboy dominates Romeo Twink with a dildo before he cum on his ass.mp4", result.OriginalFilename);
         Assert.NotNull(result.InlineVideoMetadata);
         Assert.Equal(["PeachyyBoy", "Romeo Twink"], result.InlineVideoMetadata.PerformerNames);
+    }
+
+    [RequiresFfmpegFact("libx264")]
+    public async Task JustTheGaysCom_DownloadWithIndexAtEnd_IsFaststartedBeforeHandoff()
+    {
+        const string pageUrl = "https://justthegays.com/video/15307-danny-senpai-and-trent-benz-fuck-outside-102622/";
+        const string mp4Url = "https://justthegays.hr1alfri.xyz/l/l/04.23/mig/107167.mp4";
+        const string html = """
+            <!doctype html>
+            <html lang="en-US">
+            <head><meta property="og:title" content="Spec Check - JustTheGays.com - Best Free Gay Porn" /></head>
+            <body>
+                <article id="post-15307" class="post-15307 video type-video">
+                    <video><source src="https://justthegays.hr1alfri.xyz/l/l/04.23/mig/107167.mp4" type="video/mp4" /></video>
+                    <h1 class="post-title">Spec Check</h1>
+                </article>
+            </body>
+            </html>
+            """;
+
+        // What justthegays.com serves: H.264/AAC MP4 with the moov index after the media data.
+        var source = Path.Combine(Path.GetTempPath(), "jtg-spec-" + Guid.NewGuid().ToString("N") + ".mp4");
+        TestFfmpeg.Make("-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=10", "-f", "lavfi", "-i", "sine=duration=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", source);
+        var payload = await File.ReadAllBytesAsync(source);
+        File.Delete(source);
+        Assert.False(MediaOutputSpec.HasMoovBeforeMdat(new MemoryStream(payload)));
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html)
+            .MapBytes(mp4Url, payload, "video/mp4");
+
+        var extension = new JustTheGaysComDownloaderExtension();
+        extension.ConfigureServices(new ServiceCollection(), ContextWithFfmpeg(TestFfmpeg.Path!));
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                JustTheGaysComDownloaderExtension.PrimaryDownloaderId,
+                pageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["justthegays.com", "justthegays.hr1alfri.xyz"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("Spec Check.mp4", result.OriginalFilename);
+        var saved = Path.Combine(harness.TempDirectory, result.LocalPath);
+        await using (var stream = File.OpenRead(saved))
+            Assert.True(MediaOutputSpec.HasMoovBeforeMdat(stream));
+        Assert.Contains(harness.ProgressUpdates, u => u.Message?.StartsWith("Optimised video for playback") == true);
+    }
+
+    /// <summary>
+    /// Builds the host's ExtensionContext with an ffmpegPath setting. The SDK offers no public factory for tests,
+    /// so the instance is created uninitialised and only its Configuration is set.
+    /// </summary>
+    private static ExtensionContext ContextWithFfmpeg(string ffmpegPath)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["ffmpegPath"] = ffmpegPath })
+            .Build();
+        var context = (ExtensionContext)RuntimeHelpers.GetUninitializedObject(typeof(ExtensionContext));
+        var property = typeof(ExtensionContext).GetProperty(nameof(ExtensionContext.Configuration))!;
+        if (property.SetMethod is not null)
+            property.SetValue(context, configuration);
+        else
+            typeof(ExtensionContext).GetField("<Configuration>k__BackingField",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(context, configuration);
+        return context;
     }
 }

@@ -6,6 +6,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace JustTheGaysComDownloader;
@@ -15,6 +16,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
     // justthegays.com sits behind a Sucuri firewall that rate-limits bursts; see SiteRequestGate.
     internal static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
 
+    public const string ExtensionId = "karinauts.downloaders.just-the-gays-com";
     public const string PrimaryDownloaderId = "karinauts.downloaders.just-the-gays-com.video";
     public const string DefaultStudioName = "Just The Gays";
 
@@ -58,6 +60,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
         new(StringComparer.OrdinalIgnoreCase);
 
     private IServiceProvider? _services;
+    private IConfiguration? _configuration;
 
     private static readonly DownloaderDescriptor PrimaryDescriptor = new(
         PrimaryDownloaderId,
@@ -74,6 +77,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
+        _configuration = context.Configuration;
     }
 
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
@@ -130,6 +134,15 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
             localFileName,
             ct,
             headers: headers);
+
+        // justthegays.com serves MP4s with the index (moov) after the media data; bring the file in line
+        // with the Cove media output spec (faststart, hvc1, AAC) before Cove imports it. Never fails the job.
+        var finalized = await MediaFinalizer.FinalizeVideoAsync(
+            localPath,
+            FfmpegLocator.Resolve(_configuration, ExtensionId),
+            host,
+            ct);
+        localPath = finalized.Path;
 
         var finalExtension = Path.GetExtension(localPath);
         if (string.IsNullOrWhiteSpace(finalExtension))

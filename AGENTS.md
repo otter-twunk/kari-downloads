@@ -75,6 +75,7 @@ This automatically generates the project/manifest under `extensions/<Name>/`, co
 - **Naming Conventions**:
   - Extension IDs: `karinauts.downloaders.<slug>` or `karinauts.scrapers.<slug>` (or `karinauts.scrapers.pack.<slug>`).
   - Tag prefixes in `extensions/catalog.json`: lowercase kebab-case ending with `/` (e.g., `site-downloader/`, `site-scraper/`).
+- **Media Output Spec**: Video downloaders must pass the downloaded file through `MediaFinalizer.FinalizeVideoAsync` (`extensions/Shared/MediaFinalizer.cs`) before returning `DownloaderResult`, so Cove receives faststart MP4 with H.264/HEVC (`hvc1`) video and AAC audio. Lossless only, never fails the job. See [`MEDIA-OUTPUT-SPEC.md`](./MEDIA-OUTPUT-SPEC.md).
 - **Progress Reporting**: `IDownloaderHost.ReportProgress(double progress, string? message)` expects `progress` in **`0.0` to `100.0`** (not `0.0` to `1.0`).
 - **Date Normalization**: All scraped dates (`ScrapedVideoDto.Date`, `ScrapedPerformerDto.Birthdate`, etc.) must be normalized to ISO **`yyyy-MM-dd`** (use `ScraperUtilities.NormalizeIsoDate`).
 - **Studio Fallback**: Always populate a sensible `StudioName` fallback on scraped scenes/galleries so imported items are attributable in Cove.
@@ -113,7 +114,10 @@ kari-downloads/
 │   ├── catalog.json                 # Single source of truth for all extensions & tag prefixes
 │   ├── Shared/                      # Shared C# helpers linked into extensions
 │   │   ├── DownloaderUtilities.cs   # Streaming download, progress, gallery ZIP, HTML/meta helpers
-│   │   └── ScraperUtilities.cs      # JSON-LD, OpenGraph, ISO date, code & HTML helpers
+│   │   ├── ScraperUtilities.cs      # JSON-LD, OpenGraph, ISO date, code & HTML helpers
+│   │   ├── FfmpegLocator.cs         # Finds Cove's bundled FFmpeg
+│   │   ├── MediaOutputSpec.cs       # Cove media output spec rules (pure)
+│   │   └── MediaFinalizer.cs        # Probe, remux, verify, swap a download to the spec
 │   └── <ExtensionName>/             # Individual extension directories
 ├── tests/
 │   └── KariDownloads.Tests/         # Offline xUnit test suite & FakeDownloaderHost harness
