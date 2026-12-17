@@ -21,7 +21,7 @@ The agent follows [`AGENTS.md`](./AGENTS.md) and the bundled skills in [`.agents
 4. Write deterministic offline fixture unit tests in [`tests/KariDownloads.Tests/`](./tests/KariDownloads.Tests/) using [`FakeDownloaderHost`](./tests/KariDownloads.Tests/Infrastructure/FakeDownloaderHost.cs).
 5. Run `npm run verify` to validate the repo catalog/manifests, bundle extension UIs (`build-extension-ui.mjs`), execute all xUnit tests, and package `artifacts/packages/<id>-<version>.zip`.
 
-See [`MEDIA-OUTPUT-SPEC.md`](./MEDIA-OUTPUT-SPEC.md) for the faststart MP4/AAC output contract and [`DOWNLOAD-SCRAPE-WORKFLOW.md`](./DOWNLOAD-SCRAPE-WORKFLOW.md) for the end-to-end download, metadata, and session architecture.
+See [`USER-GUIDE.md`](./USER-GUIDE.md) for day-to-day usage, setup, maintenance, and per-site optimization, [`MEDIA-OUTPUT-SPEC.md`](./MEDIA-OUTPUT-SPEC.md) for the faststart MP4/AAC output contract, and [`DOWNLOAD-SCRAPE-WORKFLOW.md`](./DOWNLOAD-SCRAPE-WORKFLOW.md) for the end-to-end download, metadata, and session architecture.
 
 ---
 
