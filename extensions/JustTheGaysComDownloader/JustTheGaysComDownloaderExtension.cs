@@ -12,6 +12,9 @@ namespace JustTheGaysComDownloader;
 
 public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDownloaderProvider
 {
+    // justthegays.com sits behind a Sucuri firewall that rate-limits bursts; see SiteRequestGate.
+    internal static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
+
     public const string PrimaryDownloaderId = "karinauts.downloaders.just-the-gays-com.video";
     public const string DefaultStudioName = "Just The Gays";
 
@@ -240,13 +243,13 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
 
         if (WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, url, ct);
+            var json = await SiteRequestGate.FetchHtmlAsync(client, url, SiteRequestInterval, ct);
             var jsonPage = ParseJustTheGaysComWpJson(json, url);
             _pageCache[url] = (jsonPage, DateTime.UtcNow.AddMinutes(10));
             return jsonPage;
         }
 
-        var comHtml = await ScraperUtilities.FetchHtmlAsync(client, url, ct);
+        var comHtml = await SiteRequestGate.FetchHtmlAsync(client, url, SiteRequestInterval, ct);
         if (Is404Html(comHtml))
         {
             var searchTerms = ExtractSearchTermsFromUrl(url);
@@ -255,7 +258,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
                 var searchApiUrl = $"https://justthegays.com/wp-json/wp/v2/search?subtype=video&per_page=5&search={Uri.EscapeDataString(searchTerms)}";
                 try
                 {
-                    var searchJson = await ScraperUtilities.FetchHtmlAsync(client, searchApiUrl, ct);
+                    var searchJson = await SiteRequestGate.FetchHtmlAsync(client, searchApiUrl, SiteRequestInterval, ct);
                     using var doc = JsonDocument.Parse(searchJson);
                     if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
                     {
@@ -268,7 +271,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
                         }
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not SiteRateLimitedException)
                 {
                     // Fall through to error
                 }
@@ -289,7 +292,7 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
         var wpApiUrl = ExtractComWpJsonUrl(comHtml, url);
         if (!string.IsNullOrWhiteSpace(wpApiUrl))
         {
-            var apiJson = await ScraperUtilities.FetchHtmlAsync(client, wpApiUrl, ct);
+            var apiJson = await SiteRequestGate.FetchHtmlAsync(client, wpApiUrl, SiteRequestInterval, ct);
             var merged = MergeComHtmlAndWpJson(parsedCom, ParseJustTheGaysComWpJson(apiJson, url));
             _pageCache[url] = (merged, DateTime.UtcNow.AddMinutes(10));
             if (!string.Equals(merged.PageUrl, url, StringComparison.OrdinalIgnoreCase))

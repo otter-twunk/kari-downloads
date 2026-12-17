@@ -4,6 +4,10 @@
        ..\..\Directory.Build.targets. Metadata lives in extension.json (copied centrally by
        ..\..\Directory.Build.props). -->
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="KariDownloads.Tests" />
+  </ItemGroup>
+
   <ItemGroup Condition="Exists('dist')">
     <Content Include="dist\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

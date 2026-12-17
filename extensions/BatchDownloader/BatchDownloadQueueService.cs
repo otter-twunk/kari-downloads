@@ -174,7 +174,7 @@ public sealed class BatchDownloadQueueService
 
                     if (string.IsNullOrWhiteSpace(downloaderId))
                     {
-                        var matches = await downloaderService.MatchUrlAsync(cleanedUrl, ct);
+                        var matches = await HostPacer.RunAsync(cleanedUrl, () => downloaderService.MatchUrlAsync(cleanedUrl, ct), ct);
                         var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
                         if (best == null)
                         {
@@ -250,7 +250,7 @@ public sealed class BatchDownloadQueueService
                     await matchSemaphore.WaitAsync(ct);
                     try
                     {
-                        var matches = await downloaderService.MatchUrlAsync(url, ct);
+                        var matches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, ct), ct);
                         matchedByIndex[index] = BatchDownloaderExtension.SelectPreferredMatch(matches);
                     }
                     finally

@@ -12,6 +12,9 @@ namespace JustTheGaysComScraper;
 
 public sealed class JustTheGaysComScraperExtension : CoveExtensionBase, IScraperProvider
 {
+    // justthegays.com sits behind a Sucuri firewall that rate-limits bursts; see SiteRequestGate.
+    internal static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
+
     public const string VideoScraperId = "karinauts.scrapers.just-the-gays-com.video";
     public const string PerformerScraperId = "karinauts.scrapers.just-the-gays-com.performer";
     public const string DefaultStudioName = "Just The Gays";
@@ -179,12 +182,12 @@ public sealed class JustTheGaysComScraperExtension : CoveExtensionBase, IScraper
 
         if (Uri.TryCreate(sourceUrl, UriKind.Absolute, out var uri) && WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, sourceUrl!, ct);
+            var json = await SiteRequestGate.FetchHtmlAsync(client, sourceUrl!, SiteRequestInterval, ct);
             return ParseVideoWpJson(json, sourceUrl!, request.Input);
         }
 
         var normalizedUrl = NormalizeVideoUrl(sourceUrl!);
-        var html = await ScraperUtilities.FetchHtmlAsync(client, normalizedUrl, ct);
+        var html = await SiteRequestGate.FetchHtmlAsync(client, normalizedUrl, SiteRequestInterval, ct);
 
         if (Is404Html(html))
         {
@@ -230,7 +233,7 @@ public sealed class JustTheGaysComScraperExtension : CoveExtensionBase, IScraper
             {
                 try
                 {
-                    var apiJson = await ScraperUtilities.FetchHtmlAsync(client, wpJsonUrl, ct);
+                    var apiJson = await SiteRequestGate.FetchHtmlAsync(client, wpJsonUrl, SiteRequestInterval, ct);
                     var parsedFromApi = ParseVideoWpJson(apiJson, normalizedUrl, request.Input);
                     return MergeVideoResults(parsedFromHtml, parsedFromApi);
                 }
@@ -257,14 +260,14 @@ public sealed class JustTheGaysComScraperExtension : CoveExtensionBase, IScraper
 
         try
         {
-            var json = await ScraperUtilities.FetchHtmlAsync(client, searchApiUrl, ct);
+            var json = await SiteRequestGate.FetchHtmlAsync(client, searchApiUrl, SiteRequestInterval, ct);
             return ParseSearchApiJson(json);
         }
         catch
         {
             // Fallback to HTML search
             var searchHtmlUrl = $"https://justthegays.com/?s={Uri.EscapeDataString(query)}";
-            var html = await ScraperUtilities.FetchHtmlAsync(client, searchHtmlUrl, ct);
+            var html = await SiteRequestGate.FetchHtmlAsync(client, searchHtmlUrl, SiteRequestInterval, ct);
             return ParseSearchHtml(html, searchHtmlUrl);
         }
     }
@@ -277,7 +280,7 @@ public sealed class JustTheGaysComScraperExtension : CoveExtensionBase, IScraper
         if (!IsSupportedPerformerUrl(sourceUrl))
             return null;
 
-        var html = await ScraperUtilities.FetchHtmlAsync(CreateHttpClient(), sourceUrl!, ct);
+        var html = await SiteRequestGate.FetchHtmlAsync(CreateHttpClient(), sourceUrl!, SiteRequestInterval, ct);
         return ParsePerformerHtml(html, sourceUrl!, request.Input);
     }
 
