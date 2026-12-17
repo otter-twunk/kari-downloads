@@ -163,8 +163,7 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             startProgress: 15.0,
             endProgress: 95.0);
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -178,7 +177,7 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
                 StudioName = DefaultStudioName,
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.thisvid"), ct);
     }
 
     public static bool IsSupportedUrl(string? url)

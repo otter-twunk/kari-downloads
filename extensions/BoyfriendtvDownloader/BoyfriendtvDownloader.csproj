@@ -14,6 +14,8 @@
     <Compile Include="..\Shared\ScraperUtilities.cs" Link="Shared\ScraperUtilities.cs" />
     <Compile Include="..\Shared\BoyfriendtvAuthHelper.cs" Link="Shared\BoyfriendtvAuthHelper.cs" />
     <Compile Include="..\Shared\FfmpegLocator.cs" Link="Shared\FfmpegLocator.cs" />
+    <Compile Include="..\Shared\MediaOutputSpec.cs" Link="Shared\MediaOutputSpec.cs" />
+    <Compile Include="..\Shared\MediaFinalizer.cs" Link="Shared\MediaFinalizer.cs" />
   </ItemGroup>
 
 </Project>

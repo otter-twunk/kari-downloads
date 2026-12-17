@@ -166,8 +166,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         var codeMatch = VideoIdRegex.Match(request.Url);
         var code = codeMatch.Success ? codeMatch.Groups["id"].Value : null;
 
-        host.ReportProgress(100.0, "Completed download.");
-        return new DownloaderResult(
+        return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
             OriginalFilename: originalFileName,
             InlineVideoMetadata: new ScrapedVideoDto
@@ -181,7 +180,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames,
                 ImageUrl = pageInfo.ImageUrl
-            });
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.boyfriendtv"), ct);
     }
 
     public static bool IsSupportedUrl(string? url)

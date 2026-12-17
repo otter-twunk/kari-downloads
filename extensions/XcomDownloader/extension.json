@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.xcom",
   "name": "X / Twitter Downloader",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Resolves public X/Twitter videos with yt-dlp and downloads progressive MP4s, with an opt-in public photo/gallery fallback.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
@@ -52,6 +52,15 @@
         "ytDlpPath"
       ],
       "name": "yt-dlp"
+    },
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg",
+      "description": "Optional FFmpeg/FFprobe used to remux downloads to the Cove media output spec (faststart MP4, hvc1, AAC). Cove's bundled FFmpeg is found automatically; without it files are kept as downloaded.",
+      "required": false,
+      "configurationKeys": [
+        "ffmpegPath"
+      ]
     }
   ],
   "settings": [
@@ -72,6 +81,12 @@
       "description": "Opt-in best-effort public HTML photo metadata extraction. Disabled when unset; no login or private media support.",
       "displayName": "Enable public photo fallback",
       "name": "enablePublicPhotoFallback"
+    },
+    {
+      "name": "ffmpegPath",
+      "displayName": "FFmpeg executable path",
+      "type": "STRING",
+      "description": "Path to ffmpeg executable. Defaults to Cove's bundled FFmpeg, then ffmpeg on PATH. FFprobe is expected next to it."
     }
   ]
 }

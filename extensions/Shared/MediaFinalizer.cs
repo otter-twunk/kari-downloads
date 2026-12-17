@@ -42,6 +42,38 @@ internal static class MediaFinalizer
     private static readonly TimeSpan RemuxTimeout = TimeSpan.FromMinutes(30);
     private const long FreeSpaceHeadroomBytes = 512L * 1024 * 1024;
 
+    /// <summary>
+    /// The one way a downloader finishes a video download: brings the result's file in line with the spec, then
+    /// returns the result with <see cref="DownloaderResult.LocalPath"/> and <see cref="DownloaderResult.OriginalFilename"/>
+    /// following any extension change (e.g. <c>.ts</c> to <c>.mp4</c>). LocalPath may be a file name relative to
+    /// <see cref="IDownloaderHost.TempDirectory"/> or an absolute path; the same form is returned. Reports
+    /// "Completed download." at 100 % when done, so callers should not report 100 % themselves.
+    /// DownloaderConformanceTests fails the build when a downloader returns a video result without this.
+    /// </summary>
+    public static async Task<DownloaderResult> CompleteVideoAsync(
+        DownloaderResult result,
+        IDownloaderHost host,
+        string ffmpegPath,
+        CancellationToken ct)
+    {
+        var rooted = System.IO.Path.IsPathRooted(result.LocalPath);
+        var fullPath = rooted ? result.LocalPath : System.IO.Path.Combine(host.TempDirectory, result.LocalPath);
+
+        var finalized = await FinalizeVideoAsync(fullPath, ffmpegPath, host, ct);
+        host.ReportProgress(100.0, "Completed download.");
+        if (string.Equals(finalized.Path, fullPath, StringComparison.OrdinalIgnoreCase))
+            return result;
+
+        var extension = System.IO.Path.GetExtension(finalized.Path);
+        return result with
+        {
+            LocalPath = rooted ? finalized.Path : System.IO.Path.GetRelativePath(host.TempDirectory, finalized.Path),
+            OriginalFilename = string.IsNullOrEmpty(result.OriginalFilename)
+                ? result.OriginalFilename
+                : System.IO.Path.ChangeExtension(result.OriginalFilename, extension)
+        };
+    }
+
     public static async Task<MediaFinalizeResult> FinalizeVideoAsync(
         string path,
         string ffmpegPath,

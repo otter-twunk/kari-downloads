@@ -34,38 +34,60 @@ Guarantees:
 
 ## Using it in a downloader
 
-After the file is in `host.TempDirectory`, and before returning `DownloaderResult`:
+Return every video result through `MediaFinalizer.CompleteVideoAsync`:
 
 ```csharp
-var finalized = await MediaFinalizer.FinalizeVideoAsync(
-    localPath,
-    FfmpegLocator.Resolve(_configuration, ExtensionId),   // Cove's bundled FFmpeg; FFprobe is found next to it
+// media-spec step + "Completed download." at 100 %: do not report 100 % yourself first.
+return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
+    LocalPath: Path.GetFileName(localPath),
+    OriginalFilename: originalFileName,
+    InlineVideoMetadata: new ScrapedVideoDto { ... }),
     host,
+    FfmpegLocator.Resolve(_configuration, ExtensionId),   // Cove's bundled FFmpeg; FFprobe is found next to it
     ct);
-localPath = finalized.Path;   // the extension may change (e.g. .ts -> .mp4); derive OriginalFilename from this
+```
+
+It finalizes the file and returns the result with `LocalPath` and `OriginalFilename` following any extension
+change (e.g. `.ts` to `.mp4`). `LocalPath` may be a file name in `host.TempDirectory` or an absolute path; the
+same form comes back.
+
+A result that is not a video (gallery ZIP, image, audio) is returned as before, with a marker on the line above:
+
+```csharp
+// media-spec: not video (gallery result, MediaFinalizer applies to video only)
+return new DownloaderResult(LocalPath: ..., InlineGalleryMetadata: ...);
 ```
 
 Also:
 
 1. Link `Shared/FfmpegLocator.cs`, `Shared/MediaOutputSpec.cs` and `Shared/MediaFinalizer.cs` in the `.csproj`.
-2. Keep `IConfiguration` from `ConfigureServices(..., context)` (`_configuration = context.Configuration;`).
-3. Declare the optional `ffmpeg` external dependency and the `ffmpegPath` setting in `extension.json`
-   (see `extensions/JustTheGaysComDownloader/extension.json`).
+2. Keep `IConfiguration`: `_configuration = context.Configuration;` in `ConfigureServices`, and
+   `_configuration ??= services.GetService<IConfiguration>();` in `InitializeAsync`.
+3. Declare the optional `ffmpeg` external dependency and the `ffmpegPath` setting in `extension.json`.
 4. Bump the extension's patch version.
 
-`FinalizeVideoAsync` reports progress itself and returns `Outcome` (`AlreadyConformant`, `Optimized`,
-`LeftUnchanged`), the `Changes` made and any `Warnings`.
+`node scripts/new-extension.mjs --kind downloader --entity Video ...` generates all of this. Lower level,
+`MediaFinalizer.FinalizeVideoAsync(path, ffmpegPath, host, ct)` works on a single file and returns
+`Outcome` (`AlreadyConformant`, `Optimized`, `LeftUnchanged`), the `Changes` made and any `Warnings`.
+
+## Enforcement
+
+`DownloaderConformanceTests` scans every `IDownloaderProvider` in `extensions/` and fails the build when a
+`DownloaderResult` is returned without `MediaFinalizer.CompleteVideoAsync`, unless the line above carries
+`// media-spec: not video` and the result has no `InlineVideoMetadata`. The failure message says how to fix it.
 
 ## Adoption
 
-| Downloader | Status |
-|---|---|
-| JustTheGays.com | Uses `MediaFinalizer` (v0.1.6). This site serves MP4s with the index at the end |
-| JustTheGays.tv, BoyfriendTV | Own HLS remux already writes faststart MP4; to move onto `MediaFinalizer` |
-| Gay0day, GayFappy, Gayporntube, Thisvid, X | Not yet using it; to adopt `MediaFinalizer` |
-
-The next step is a build test that fails when a downloader returns a `DownloaderResult` for a video without going
-through `MediaFinalizer`, so new downloaders cannot skip it.
+| Downloader | Version | Notes |
+|---|---|---|
+| JustTheGays.com | 0.1.7 | The site serves MP4s with the index at the end; this is where the fix matters most |
+| JustTheGays.tv | 0.1.9 | Own HLS remux already writes faststart MP4; the step confirms it and fixes `.ts` fallbacks |
+| BoyfriendTV | 0.1.7 | Own HLS remux already writes faststart MP4; the step confirms it |
+| Gay0day | 0.1.4 | Direct download |
+| GayFappy | 0.1.3 | Video results only; gallery ZIPs are marked not video |
+| Gayporntube | 0.1.4 | Direct download |
+| Thisvid | 0.1.4 | Direct download |
+| X / Twitter | 0.1.3 | Video results only; photo and gallery results are marked not video |
 
 ## Tests
 
