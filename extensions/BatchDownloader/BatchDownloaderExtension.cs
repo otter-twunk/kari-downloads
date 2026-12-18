@@ -244,6 +244,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     "queue-changes",
                     "queue-filtering",
                     "queue-retention",
+                    "queue-reorder",
                     "staging-persistence",
                     "saved-links",
                     "x-archive-companion",
@@ -565,6 +566,30 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Clear finished or all items from the download queue")
         .WithDescription("Removes completed, skipped, and failed items (or all items when onlyFinished=false) from the persistent download queue.");
+
+        group.MapPost("/queue/reorder", async (HttpContext http, [FromBody] BatchQueueReorderRequest request, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var state = await _queueService.ReorderItemsAsync(request, ct);
+            return Results.Ok(state);
+        })
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
+        .WithSummary("Reorder one or more items in the persistent download queue")
+        .WithDescription("Supports single-item and multi-item dynamic reordering via move-top, move-bottom, move-up, move-down, move-before, and move-after.");
+
+        group.MapPost("/queue/generate-options", async (HttpContext http, [FromBody] BatchGenerateOptionsDto request, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var state = await _queueService.UpdateGenerateOptionsAsync(request, ct);
+            return Results.Ok(state);
+        })
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
+        .WithSummary("Update post-download generation options for the active queue")
+        .WithDescription("Persists updated post-download generation options so they take effect immediately for the current and remaining downloads in the queue.");
 
         // --- Persistent Paste & Stage list endpoints ---
         group.MapGet("/staging", async (HttpContext http, CancellationToken ct) =>

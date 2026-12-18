@@ -65,7 +65,7 @@ public sealed class BatchDownloaderTests
 
         Assert.Equal("karinauts.tools.batch-downloader", root.GetProperty("id").GetString());
         Assert.Equal("Batch URL Downloader", root.GetProperty("name").GetString());
-        Assert.Equal("0.1.18", root.GetProperty("version").GetString());
+        Assert.Equal("0.1.19", root.GetProperty("version").GetString());
         Assert.Equal("BatchDownloader.dll", root.GetProperty("entryDll").GetString());
         Assert.Equal("dist/bundle.js", root.GetProperty("jsBundle").GetString());
         Assert.Equal("dist/bundle.css", root.GetProperty("cssBundle").GetString());
@@ -548,6 +548,75 @@ public sealed class BatchDownloaderTests
         Assert.Equal("pending", restored.Items[0].Status);
         Assert.Equal("matched", restored.Items[1].Status);
         Assert.Contains("https://example.test/staged-1", restored.InputText);
+    }
+
+    [Fact]
+    public async Task QueueReorder_SingleAndMultiItemMoves_PersistAcrossRestarts()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new ControlledDownloaderService();
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        var enq = await queueService.EnqueueAsync(
+            new BatchQueueApiRequest
+            {
+                Urls =
+                [
+                    "https://example.test/q1",
+                    "https://example.test/q2",
+                    "https://example.test/q3",
+                    "https://example.test/q4",
+                    "https://example.test/q5",
+                ],
+                AutoStart = false,
+            },
+            downloaderService, null, null, CancellationToken.None);
+
+        var ids = enq.Queue.Items.Select(i => i.Id).ToList();
+        // Order: q1, q2, q3, q4, q5
+
+        // Single-item move-up: q3 -> index 1 => q1, q3, q2, q4, q5
+        var afterUp = await queueService.ReorderItemsAsync(new BatchQueueReorderRequest([ids[2]], "move-up"));
+        Assert.Equal([ids[0], ids[2], ids[1], ids[3], ids[4]], afterUp.Items.Select(i => i.Id));
+
+        // Multi-item move-top: [q4, q5] -> front preserving relative order => q4, q5, q1, q3, q2
+        var afterTop = await queueService.ReorderItemsAsync(new BatchQueueReorderRequest([ids[3], ids[4]], "move-top"));
+        Assert.Equal([ids[3], ids[4], ids[0], ids[2], ids[1]], afterTop.Items.Select(i => i.Id));
+
+        // Multi-item move-after target q3: [q4, q1] after q3 => q5, q3, q4, q1, q2
+        var afterDrop = await queueService.ReorderItemsAsync(new BatchQueueReorderRequest([ids[3], ids[0]], "move-after", ids[2]));
+        Assert.Equal([ids[4], ids[2], ids[3], ids[0], ids[1]], afterDrop.Items.Select(i => i.Id));
+
+        // Multi-item move-bottom: [q5, q3] -> bottom => q4, q1, q2, q5, q3
+        var afterBottom = await queueService.ReorderItemsAsync(new BatchQueueReorderRequest([ids[4], ids[2]], "move-bottom"));
+        Assert.Equal([ids[3], ids[0], ids[1], ids[4], ids[2]], afterBottom.Items.Select(i => i.Id));
+
+        // Verify persisted order survives a service restart
+        var restarted = new BatchDownloadQueueService();
+        restarted.AttachStore(store);
+        var restored = await restarted.GetStateAsync();
+        Assert.Equal([ids[3], ids[0], ids[1], ids[4], ids[2]], restored.Items.Select(i => i.Id));
+
+        // Verify live UpdateGenerateOptionsAsync persists across restarts
+        var updatedGen = await restarted.UpdateGenerateOptionsAsync(new BatchGenerateOptionsDto
+        {
+            Thumbnails = true,
+            Previews = true,
+            Sprites = true,
+            Phashes = false,
+            Md5 = true,
+        });
+        Assert.NotNull(updatedGen.GenerateOptions);
+        Assert.True(updatedGen.GenerateOptions!.Previews);
+        Assert.True(updatedGen.GenerateOptions!.Md5);
+
+        var reloaded = new BatchDownloadQueueService();
+        reloaded.AttachStore(store);
+        var reloadedState = await reloaded.GetStateAsync();
+        Assert.NotNull(reloadedState.GenerateOptions);
+        Assert.True(reloadedState.GenerateOptions!.Sprites);
+        Assert.True(reloadedState.GenerateOptions!.Md5);
     }
 
     private static int GetHttpStatusCode(Microsoft.AspNetCore.Http.IResult result)

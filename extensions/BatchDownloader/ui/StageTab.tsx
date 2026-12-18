@@ -15,6 +15,10 @@ import {
   BookmarkPlus,
   Search,
   Send,
+  Plus,
+  RefreshCw,
+  Download,
+  X,
 } from "@cove/runtime/lucide-react";
 import {
   EntityReferenceMultiSelector,
@@ -41,8 +45,6 @@ interface StageTabProps {
   setAutoApplyMetadata: (val: boolean) => void;
   allowDuplicates: boolean;
   setAllowDuplicates: (val: boolean) => void;
-  showAdvancedGen: boolean;
-  setShowAdvancedGen: (val: boolean) => void;
   selectedTags: EntityReferenceOption[];
   setSelectedTags: (val: EntityReferenceOption[]) => void;
   selectedStudioId: number | null;
@@ -61,13 +63,26 @@ interface StageTabProps {
   setGenPhashes: (val: boolean) => void;
   genMd5: boolean;
   setGenMd5: (val: boolean) => void;
+  onApplyGenerateOptions: () => Promise<void>;
+  isApplyingGenerate: boolean;
+  generateFeedback: string | null;
   submitSummary: { queued: number; skipped: Array<{ url: string; reason: string }> } | null;
   setSubmitSummary: (val: { queued: number; skipped: Array<{ url: string; reason: string }> } | null) => void;
   unsupportedCount: number;
   duplicateCount: number;
   removeItem: (rawUrl: string) => void;
+  removeItems: (rawUrls: string[]) => void;
   removeUnsupported: () => void;
   removeDuplicates: () => void;
+  clearStagedItems: () => void;
+  detectedInputCount: number;
+  onStageInputUrls: () => void;
+  onInspectUrls: (subset?: ParsedUrlItem[]) => void;
+  onInspectPendingOrFailed: () => void;
+  onCancelInspection: () => void;
+  onQueueSelected: (selected: ParsedUrlItem[], autoStart: boolean) => void;
+  isInspecting: boolean;
+  isSubmitting: boolean;
   onSaveItemsForLater: (itemsToSave: ParsedUrlItem[], removeAfterSave: boolean) => Promise<void>;
   isSavingForLater: boolean;
 }
@@ -88,8 +103,6 @@ export function StageTab(props: StageTabProps) {
     setAutoApplyMetadata,
     allowDuplicates,
     setAllowDuplicates,
-    showAdvancedGen,
-    setShowAdvancedGen,
     selectedTags,
     setSelectedTags,
     selectedStudioId,
@@ -108,13 +121,26 @@ export function StageTab(props: StageTabProps) {
     setGenPhashes,
     genMd5,
     setGenMd5,
+    onApplyGenerateOptions,
+    isApplyingGenerate,
+    generateFeedback,
     submitSummary,
     setSubmitSummary,
     unsupportedCount,
     duplicateCount,
     removeItem,
+    removeItems,
     removeUnsupported,
     removeDuplicates,
+    clearStagedItems,
+    detectedInputCount,
+    onStageInputUrls,
+    onInspectUrls,
+    onInspectPendingOrFailed,
+    onCancelInspection,
+    onQueueSelected,
+    isInspecting,
+    isSubmitting,
     onSaveItemsForLater,
     isSavingForLater,
   } = props;
@@ -123,6 +149,31 @@ export function StageTab(props: StageTabProps) {
   const [stageQuery, setStageQuery] = useState("");
   const [stagePage, setStagePage] = useState(1);
   const [stagePageSize, setStagePageSize] = useState(50);
+  const [selectedUrls, setSelectedUrls] = useState<Set<string>>(new Set());
+
+  // Prune selections when items are queued/removed
+  useEffect(() => {
+    const valid = new Set(items.map((i) => i.rawUrl));
+    setSelectedUrls((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const u of prev) {
+        if (valid.has(u)) next.add(u);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
+
+  const retryableCount = useMemo(
+    () => items.filter((i) => i.status === "pending" || i.status === "error" || i.status === "inspecting").length,
+    [items]
+  );
+  const matchedCount = useMemo(
+    () => items.filter((i) => i.status === "matched").length,
+    [items]
+  );
 
   const companionCount = useMemo(
     () =>
@@ -163,6 +214,43 @@ export function StageTab(props: StageTabProps) {
     const start = (stagePage - 1) * stagePageSize;
     return filteredItems.slice(start, start + stagePageSize);
   }, [filteredItems, stagePage, stagePageSize]);
+
+  const allPageSelected =
+    pagedItems.length > 0 && pagedItems.every((i) => selectedUrls.has(i.rawUrl));
+
+  const selectedItems = useMemo(
+    () => items.filter((i) => selectedUrls.has(i.rawUrl)),
+    [items, selectedUrls]
+  );
+
+  const selectedQueueableCount = useMemo(
+    () =>
+      selectedItems.filter(
+        (i) => i.status !== "unsupported" && i.status !== "error" && (allowDuplicates || !i.isDuplicate)
+      ).length,
+    [selectedItems, allowDuplicates]
+  );
+
+  const toggleSelectAllPage = () => {
+    setSelectedUrls((prev) => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        for (const item of pagedItems) next.delete(item.rawUrl);
+      } else {
+        for (const item of pagedItems) next.add(item.rawUrl);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectOne = (rawUrl: string) => {
+    setSelectedUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(rawUrl)) next.delete(rawUrl);
+      else next.add(rawUrl);
+      return next;
+    });
+  };
 
   return (
     <div className="space-y-6">
@@ -212,12 +300,17 @@ export function StageTab(props: StageTabProps) {
                 Add URLs to Stage
               </label>
               <div className="flex items-center gap-2">
-                {items.length > 0 && (
-                  <span className="text-xs px-2 py-0.5 rounded-full bg-accent/10 text-accent font-medium">
-                    {items.length} {items.length === 1 ? "URL" : "URLs"} staged
+                {detectedInputCount > 0 && (
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-surface text-foreground border border-border font-medium">
+                    {detectedInputCount} {detectedInputCount === 1 ? "URL" : "URLs"} in box
                   </span>
                 )}
-                {(inputText || dismissedUrls.size > 0) && (
+                {items.length > 0 && (
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-accent/10 text-accent font-medium">
+                    {items.length} staged
+                  </span>
+                )}
+                {inputText && (
                   <button
                     type="button"
                     onClick={() => {
@@ -226,7 +319,7 @@ export function StageTab(props: StageTabProps) {
                     }}
                     className="text-xs text-muted hover:text-foreground transition-colors cursor-pointer"
                   >
-                    Clear
+                    Clear Box
                   </button>
                 )}
               </div>
@@ -236,12 +329,68 @@ export function StageTab(props: StageTabProps) {
               value={inputText}
               onChange={(e) => {
                 setInputText(e.target.value);
-                setDismissedUrls(new Set());
               }}
-              placeholder="Paste URLs here to inspect, save for later, or append to the persistent download queue (one per line, comma-separated, or pasted from Markdown/chat logs)..."
+              placeholder="Paste URLs here, then click Stage URLs (or Inspect) to add them to your persistent Staged URLs list..."
               rows={5}
               className="w-full rounded-lg border border-border bg-background p-3 text-foreground placeholder:text-muted focus:outline-none focus:ring-1 focus:ring-accent font-mono text-xs"
             />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onStageInputUrls}
+                  disabled={detectedInputCount === 0 || isSubmitting}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-accent text-white hover:bg-accent-hover transition-colors disabled:opacity-50 shadow-sm cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {detectedInputCount > 0
+                    ? `Stage ${detectedInputCount} ${detectedInputCount === 1 ? "URL" : "URLs"}`
+                    : "Stage URLs"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onInspectUrls()}
+                  disabled={(items.length === 0 && detectedInputCount === 0) || isInspecting || isSubmitting}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-surface hover:bg-card text-foreground transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {isInspecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  {isInspecting
+                    ? "Inspecting..."
+                    : detectedInputCount > 0 && items.length === 0
+                    ? `Stage & Inspect (${detectedInputCount})`
+                    : items.length > 0
+                    ? `Inspect Staged (${items.length + detectedInputCount})`
+                    : "Inspect"}
+                </button>
+                {isInspecting && (
+                  <button
+                    type="button"
+                    onClick={onCancelInspection}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer"
+                    title="Stop stalled inspection and reset pending items"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Stop / Reset
+                  </button>
+                )}
+                {!isInspecting && retryableCount > 0 && matchedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onInspectPendingOrFailed}
+                    disabled={isSubmitting}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 transition-colors disabled:opacity-50 cursor-pointer"
+                    title="Re-inspect only pending or failed URLs"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry Pending / Failed ({retryableCount})
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-muted">
+                Staged URLs persist automatically across reloads &amp; restarts.
+              </p>
+            </div>
 
             <p className="text-[11px] text-muted">
               Supports installed Cove downloaders, X / Twitter status links (routed to the <span className="text-foreground font-medium">x-archive</span> companion), and any unsupported links you want to park in <span className="text-foreground font-medium">Save for Later</span>.
@@ -355,43 +504,52 @@ export function StageTab(props: StageTabProps) {
 
             <hr className="border-border/60" />
 
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => setShowAdvancedGen(!showAdvancedGen)}
-                className="w-full flex items-center justify-between text-xs font-medium text-foreground hover:text-accent transition-colors cursor-pointer"
-              >
-                <span className="flex items-center gap-1.5">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                   <Sparkles className="w-3.5 h-3.5 text-accent" />
                   Post-Download Generation
                 </span>
-                <span className="text-[10px] text-muted">{showAdvancedGen ? "Hide" : "Show"}</span>
-              </button>
+                <span className="text-[10px] text-muted">Persistent</span>
+              </div>
 
-              {showAdvancedGen && (
-                <div className="space-y-2 pt-2 border-t border-border/40">
-                  <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
-                    <input type="checkbox" checked={genThumbnails} onChange={(e) => setGenThumbnails(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
-                    Generate covers & thumbnails
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
-                    <input type="checkbox" checked={genPreviews} onChange={(e) => setGenPreviews(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
-                    Generate video previews
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
-                    <input type="checkbox" checked={genSprites} onChange={(e) => setGenSprites(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
-                    Generate scrub sprites
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
-                    <input type="checkbox" checked={genPhashes} onChange={(e) => setGenPhashes(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
-                    Compute perceptual hashes
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
-                    <input type="checkbox" checked={genMd5} onChange={(e) => setGenMd5(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
-                    Compute MD5 checksums
-                  </label>
-                </div>
-              )}
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                  <input type="checkbox" checked={genThumbnails} onChange={(e) => setGenThumbnails(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
+                  Generate covers &amp; thumbnails
+                </label>
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                  <input type="checkbox" checked={genPreviews} onChange={(e) => setGenPreviews(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
+                  Generate video previews
+                </label>
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                  <input type="checkbox" checked={genSprites} onChange={(e) => setGenSprites(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
+                  Generate scrub sprites
+                </label>
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                  <input type="checkbox" checked={genPhashes} onChange={(e) => setGenPhashes(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
+                  Compute perceptual hashes
+                </label>
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                  <input type="checkbox" checked={genMd5} onChange={(e) => setGenMd5(e.target.checked)} className="rounded border-border text-accent focus:ring-accent" />
+                  Compute MD5 checksums
+                </label>
+              </div>
+
+              <div className="pt-1 flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  disabled={isApplyingGenerate}
+                  onClick={() => void onApplyGenerateOptions()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-accent/40 bg-accent/10 hover:bg-accent/20 text-accent transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isApplyingGenerate ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                  {isApplyingGenerate ? "Applying..." : "Apply to Active Queue"}
+                </button>
+                {generateFeedback && (
+                  <span className="text-[11px] text-emerald-400">{generateFeedback}</span>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -450,6 +608,14 @@ export function StageTab(props: StageTabProps) {
                     Remove Duplicates ({duplicateCount})
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={clearStagedItems}
+                  disabled={isInspecting || isSubmitting}
+                  className="text-xs px-2.5 py-1 rounded-md border border-border bg-surface text-muted hover:text-red-400 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Clear Staged
+                </button>
               </div>
             </div>
 
@@ -498,6 +664,93 @@ export function StageTab(props: StageTabProps) {
                 </div>
               </div>
             )}
+            {/* Bulk Action Bar for Selected Staged URLs */}
+            {selectedUrls.size > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-foreground">{selectedUrls.size} selected</span>
+                  {filteredItems.length > pagedItems.length && selectedUrls.size < filteredItems.length && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedUrls(new Set(filteredItems.map((i) => i.rawUrl)))}
+                      className="text-accent hover:underline cursor-pointer"
+                    >
+                      Select all {filteredItems.length} filtered
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedUrls(new Set())}
+                    className="text-muted hover:text-foreground cursor-pointer"
+                  >
+                    Clear selection
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {selectedQueueableCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => {
+                          onQueueSelected(selectedItems, true);
+                          setSelectedUrls(new Set());
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-accent text-white hover:bg-accent-hover font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Download className="w-3 h-3" />
+                        Queue &amp; Start ({selectedQueueableCount})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => {
+                          onQueueSelected(selectedItems, false);
+                          setSelectedUrls(new Set());
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-border bg-surface hover:bg-card text-foreground font-medium transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Queue Paused
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isInspecting || isSubmitting}
+                    onClick={() => onInspectUrls(selectedItems)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-border bg-surface hover:bg-card text-foreground font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Inspect Selected
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingForLater}
+                    onClick={async () => {
+                      await onSaveItemsForLater(selectedItems, true);
+                      setSelectedUrls(new Set());
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-border bg-surface hover:bg-card text-foreground font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <BookmarkPlus className="w-3 h-3 text-accent" />
+                    Save for Later
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      removeItems(selectedItems.map((i) => i.rawUrl));
+                      setSelectedUrls(new Set());
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-red-500/25 bg-red-500/10 hover:bg-red-500/20 text-red-400 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Remove ({selectedItems.length})
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div
@@ -509,6 +762,15 @@ export function StageTab(props: StageTabProps) {
             <table className="w-full text-left text-xs border-separate border-spacing-0">
               <thead className="bg-surface text-muted uppercase text-[10px] tracking-wider border-b border-border">
                 <tr>
+                  <th scope="col" className="py-2.5 px-3 border-b border-border w-8">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={toggleSelectAllPage}
+                      aria-label="Select all staged URLs on page"
+                      className="rounded border-border text-accent focus:ring-accent cursor-pointer"
+                    />
+                  </th>
                   <th scope="col" className="py-2.5 px-3 border-b border-border">Status</th>
                   <th scope="col" className="py-2.5 px-3 border-b border-border">URL / Label</th>
                   <th scope="col" className="py-2.5 px-3 border-b border-border">Route / Downloader</th>
@@ -523,8 +785,21 @@ export function StageTab(props: StageTabProps) {
                     item.companionTarget === "x-archive" ||
                     item.downloaderId === "karinauts.downloaders.xcom.video" ||
                     isXStatusUrl(item.rawUrl);
+                  const isSelected = selectedUrls.has(item.rawUrl);
                   return (
-                    <tr key={item.id} className="hover:bg-surface/30 transition-colors">
+                    <tr
+                      key={item.id}
+                      className={`hover:bg-surface/30 transition-colors ${isSelected ? "bg-accent/5" : ""}`}
+                    >
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOne(item.rawUrl)}
+                          aria-label={`Select ${item.label || item.rawUrl}`}
+                          className="rounded border-border text-accent focus:ring-accent cursor-pointer"
+                        />
+                      </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         {item.status === "inspecting" ? (
                           <Loader2 className="w-4 h-4 animate-spin text-accent" />
@@ -644,6 +919,16 @@ export function StageTab(props: StageTabProps) {
 
                       <td className="py-2.5 px-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isInspecting || isSubmitting}
+                            onClick={() => onInspectUrls([item])}
+                            className="text-muted hover:text-accent transition-colors p-1 cursor-pointer disabled:opacity-40"
+                            title="Retry / refresh inspection for this URL"
+                            aria-label={`Inspect ${item.label || item.rawUrl}`}
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             type="button"
                             disabled={isSavingForLater}

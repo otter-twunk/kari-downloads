@@ -14,6 +14,11 @@ import {
   BookmarkPlus,
   Send,
   Layers,
+  GripVertical,
+  ArrowUp,
+  ArrowDown,
+  ChevronsUp,
+  ChevronsDown,
 } from "@cove/runtime/lucide-react";
 import {
   type PersistentQueueItem,
@@ -21,6 +26,14 @@ import {
   type WorkspaceTab,
   PaginationBar,
 } from "./types";
+
+export type QueueReorderAction =
+  | "move-top"
+  | "move-bottom"
+  | "move-up"
+  | "move-down"
+  | "move-before"
+  | "move-after";
 
 interface QueueTabProps {
   queueState: PersistentQueueState;
@@ -32,8 +45,13 @@ interface QueueTabProps {
   onRetryItem: (id: string) => void;
   onRetryAllFailed: () => void;
   onRemoveQueueItem: (id: string) => void;
+  onBulkSkipItems: (ids: string[]) => Promise<void>;
+  onBulkRetryItems: (ids: string[]) => Promise<void>;
+  onBulkRemoveItems: (ids: string[]) => Promise<void>;
+  onReorderItems: (ids: string[], action: QueueReorderAction, targetItemId?: string) => Promise<void>;
   onClearQueue: (onlyFinished: boolean) => void;
   onSaveQueueItemForLater: (item: PersistentQueueItem) => Promise<void>;
+  onSaveQueueItemsForLater: (items: PersistentQueueItem[]) => Promise<void>;
   isSavingForLater: boolean;
   onJumpToTab: (tab: WorkspaceTab) => void;
 }
@@ -50,8 +68,13 @@ export function QueueTab({
   onRetryItem,
   onRetryAllFailed,
   onRemoveQueueItem,
+  onBulkSkipItems,
+  onBulkRetryItems,
+  onBulkRemoveItems,
+  onReorderItems,
   onClearQueue,
   onSaveQueueItemForLater,
+  onSaveQueueItemsForLater,
   isSavingForLater,
   onJumpToTab,
 }: QueueTabProps) {
@@ -59,6 +82,25 @@ export function QueueTab({
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [isBulkWorking, setIsBulkWorking] = useState(false);
+  const [draggingIds, setDraggingIds] = useState<string[]>([]);
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: "before" | "after" } | null>(null);
+
+  // Prune selections when queue items are removed
+  useEffect(() => {
+    const valid = new Set(queueState.items.map((i) => i.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [queueState.items]);
 
   const processedQueueCount =
     queueState.completedCount + queueState.skippedCount + queueState.failedCount;
@@ -100,6 +142,95 @@ export function QueueTab({
     const start = (page - 1) * pageSize;
     return filteredItems.slice(start, start + pageSize);
   }, [filteredItems, page, pageSize]);
+
+  const allPageSelected =
+    pagedItems.length > 0 && pagedItems.every((i) => selectedIds.has(i.id));
+
+  const selectedItems = useMemo(
+    () => queueState.items.filter((i) => selectedIds.has(i.id)),
+    [queueState.items, selectedIds]
+  );
+
+  const selectedRetryableIds = useMemo(
+    () => selectedItems.filter((i) => i.status === "Failed" || i.status === "Skipped").map((i) => i.id),
+    [selectedItems]
+  );
+
+  const selectedSkippableIds = useMemo(
+    () => selectedItems.filter((i) => i.status === "Pending" || i.status === "Running").map((i) => i.id),
+    [selectedItems]
+  );
+
+  const toggleSelectAllPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        for (const item of pagedItems) next.delete(item.id);
+      } else {
+        for (const item of pagedItems) next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const runBulk = async (action: () => Promise<void>, clearAfter = true) => {
+    setIsBulkWorking(true);
+    try {
+      await action();
+      if (clearAfter) setSelectedIds(new Set());
+    } finally {
+      setIsBulkWorking(false);
+    }
+  };
+
+  const handleRowDragStart = (e: React.DragEvent<HTMLTableRowElement>, rowId: string) => {
+    const movingIds = selectedIds.has(rowId)
+      ? queueState.items.filter((i) => selectedIds.has(i.id)).map((i) => i.id)
+      : [rowId];
+    setDraggingIds(movingIds);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", movingIds.join(","));
+  };
+
+  const handleRowDragOver = (e: React.DragEvent<HTMLTableRowElement>, targetId: string) => {
+    if (draggingIds.length === 0 || draggingIds.includes(targetId)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const rect = e.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    setDropTarget((prev) =>
+      prev && prev.id === targetId && prev.position === position ? prev : { id: targetId, position }
+    );
+  };
+
+  const handleRowDrop = (e: React.DragEvent<HTMLTableRowElement>, targetId: string) => {
+    e.preventDefault();
+    if (draggingIds.length === 0 || draggingIds.includes(targetId)) {
+      setDraggingIds([]);
+      setDropTarget(null);
+      return;
+    }
+    const action: QueueReorderAction =
+      dropTarget?.id === targetId && dropTarget.position === "after" ? "move-after" : "move-before";
+    const idsToMove = [...draggingIds];
+    setDraggingIds([]);
+    setDropTarget(null);
+    void runBulk(() => onReorderItems(idsToMove, action, targetId), false);
+  };
+
+  const handleRowDragEnd = () => {
+    setDraggingIds([]);
+    setDropTarget(null);
+  };
 
   if (queueState.totalCount === 0) {
     return (
@@ -321,6 +452,113 @@ export function QueueTab({
             </button>
           </div>
         </div>
+
+        {/* Bulk Action Bar for Selected Queue Items */}
+        {selectedIds.size > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-foreground">{selectedIds.size} selected</span>
+              {filteredItems.length > pagedItems.length && selectedIds.size < filteredItems.length && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set(filteredItems.map((i) => i.id)))}
+                  className="text-accent hover:underline cursor-pointer"
+                >
+                  Select all {filteredItems.length} filtered
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="text-muted hover:text-foreground cursor-pointer"
+              >
+                Clear selection
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-md border border-border bg-card overflow-hidden">
+                <button
+                  type="button"
+                  disabled={isBulkWorking}
+                  onClick={() => void runBulk(() => onReorderItems(selectedItems.map((i) => i.id), "move-top"), false)}
+                  className="inline-flex items-center gap-1 px-2 py-1 hover:bg-surface text-foreground transition-colors cursor-pointer disabled:opacity-50"
+                  title="Move selected items to top of queue"
+                >
+                  <ChevronsUp className="w-3.5 h-3.5" />
+                  Top
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkWorking}
+                  onClick={() => void runBulk(() => onReorderItems(selectedItems.map((i) => i.id), "move-up"), false)}
+                  className="inline-flex items-center gap-1 px-2 py-1 border-l border-border hover:bg-surface text-foreground transition-colors cursor-pointer disabled:opacity-50"
+                  title="Move selected items up"
+                >
+                  <ArrowUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkWorking}
+                  onClick={() => void runBulk(() => onReorderItems(selectedItems.map((i) => i.id), "move-down"), false)}
+                  className="inline-flex items-center gap-1 px-2 py-1 border-l border-border hover:bg-surface text-foreground transition-colors cursor-pointer disabled:opacity-50"
+                  title="Move selected items down"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkWorking}
+                  onClick={() => void runBulk(() => onReorderItems(selectedItems.map((i) => i.id), "move-bottom"), false)}
+                  className="inline-flex items-center gap-1 px-2 py-1 border-l border-border hover:bg-surface text-foreground transition-colors cursor-pointer disabled:opacity-50"
+                  title="Move selected items to bottom of queue"
+                >
+                  <ChevronsDown className="w-3.5 h-3.5" />
+                  Bottom
+                </button>
+              </div>
+              {selectedRetryableIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isBulkWorking}
+                  onClick={() => void runBulk(() => onBulkRetryItems(selectedRetryableIds))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-accent text-white hover:bg-accent-hover font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Retry Selected ({selectedRetryableIds.length})
+                </button>
+              )}
+              {selectedSkippableIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isBulkWorking}
+                  onClick={() => void runBulk(() => onBulkSkipItems(selectedSkippableIds))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-border bg-card hover:bg-surface text-foreground font-medium transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <SkipForward className="w-3 h-3" />
+                  Skip Selected ({selectedSkippableIds.length})
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isBulkWorking || isSavingForLater}
+                onClick={() => void runBulk(() => onSaveQueueItemsForLater(selectedItems), false)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-border bg-card hover:bg-surface text-foreground font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <BookmarkPlus className="w-3 h-3 text-accent" />
+                Save for Later ({selectedItems.length})
+              </button>
+              <button
+                type="button"
+                disabled={isBulkWorking}
+                onClick={() => void runBulk(() => onBulkRemoveItems(selectedItems.map((i) => i.id)))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-red-500/25 bg-red-500/10 hover:bg-red-500/20 text-red-400 font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3 h-3" />
+                Remove ({selectedItems.length})
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Full-Height Paginated Queue Table */}
@@ -328,6 +566,15 @@ export function QueueTab({
         <table className="w-full text-left text-xs border-separate border-spacing-0">
           <thead className="bg-surface text-muted uppercase text-[10px] tracking-wider border-b border-border">
             <tr>
+              <th scope="col" className="py-2.5 px-3 border-b border-border w-8">
+                <input
+                  type="checkbox"
+                  checked={allPageSelected}
+                  onChange={toggleSelectAllPage}
+                  aria-label="Select all queue items on page"
+                  className="rounded border-border text-accent focus:ring-accent cursor-pointer"
+                />
+              </th>
               <th scope="col" className="py-2.5 px-3 border-b border-border">Status</th>
               <th scope="col" className="py-2.5 px-3 border-b border-border">Item / URL</th>
               <th scope="col" className="py-2.5 px-3 border-b border-border">Route / Downloader</th>
@@ -336,10 +583,48 @@ export function QueueTab({
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
-            {pagedItems.map((qItem) => {
+            {pagedItems.map((qItem, rowIdx) => {
               const isForwarded = qItem.stage === "ForwardedToCompanion";
+              const isSelected = selectedIds.has(qItem.id);
+              const isDragging = draggingIds.includes(qItem.id);
+              const isDropBefore = dropTarget?.id === qItem.id && dropTarget.position === "before";
+              const isDropAfter = dropTarget?.id === qItem.id && dropTarget.position === "after";
+              const globalIdx = queueState.items.findIndex((x) => x.id === qItem.id);
               return (
-                <tr key={qItem.id} className="hover:bg-surface/30 transition-colors">
+                <tr
+                  key={qItem.id}
+                  draggable={!isBulkWorking}
+                  onDragStart={(e) => handleRowDragStart(e, qItem.id)}
+                  onDragOver={(e) => handleRowDragOver(e, qItem.id)}
+                  onDrop={(e) => handleRowDrop(e, qItem.id)}
+                  onDragEnd={handleRowDragEnd}
+                  className={`hover:bg-surface/30 transition-colors ${isSelected ? "bg-accent/5" : ""} ${
+                    isDragging ? "opacity-50" : ""
+                  } ${isDropBefore ? "shadow-[inset_0_2px_0_0_var(--accent,#6366f1)]" : ""} ${
+                    isDropAfter ? "shadow-[inset_0_-2px_0_0_var(--accent,#6366f1)]" : ""
+                  }`}
+                >
+                  <td className="py-2.5 px-3 whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <span
+                        className="text-muted/70 hover:text-foreground cursor-grab active:cursor-grabbing"
+                        title={
+                          isSelected && selectedIds.size > 1
+                            ? `Drag to reorder ${selectedIds.size} selected items`
+                            : "Drag to reorder"
+                        }
+                      >
+                        <GripVertical className="w-3.5 h-3.5" />
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSelectOne(qItem.id)}
+                        aria-label={`Select ${qItem.label || qItem.url}`}
+                        className="rounded border-border text-accent focus:ring-accent cursor-pointer"
+                      />
+                    </div>
+                  </td>
                   <td className="py-2.5 px-3 whitespace-nowrap">
                     {qItem.status === "Running" ? (
                       <div className="space-y-1 min-w-[110px]">
@@ -424,7 +709,27 @@ export function QueueTab({
                   </td>
 
                   <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-1.5">
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={isBulkWorking || globalIdx <= 0}
+                        onClick={() => void runBulk(() => onReorderItems([qItem.id], "move-up"), false)}
+                        className="text-muted hover:text-foreground transition-colors p-1 cursor-pointer disabled:opacity-30"
+                        title="Move up in queue"
+                        aria-label={`Move ${qItem.label || qItem.url} up`}
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkWorking || globalIdx < 0 || globalIdx >= queueState.items.length - 1}
+                        onClick={() => void runBulk(() => onReorderItems([qItem.id], "move-down"), false)}
+                        className="text-muted hover:text-foreground transition-colors p-1 cursor-pointer disabled:opacity-30"
+                        title="Move down in queue"
+                        aria-label={`Move ${qItem.label || qItem.url} down`}
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
                       {(qItem.status === "Pending" || qItem.status === "Running") && (
                         <button
                           type="button"
@@ -473,7 +778,7 @@ export function QueueTab({
             })}
             {pagedItems.length === 0 && (
               <tr>
-                <td colSpan={5} className="py-8 text-center text-muted">
+                <td colSpan={6} className="py-8 text-center text-muted">
                   No queue items match your current filter.
                 </td>
               </tr>

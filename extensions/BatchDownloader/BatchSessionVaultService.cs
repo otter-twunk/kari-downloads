@@ -1172,11 +1172,10 @@ public sealed class BatchSessionVaultService
     {
         if (_hydrated)
             return;
-        _hydrated = true;
 
         try
         {
-            var v2Sessions = await _protectedStore.TryLoadV2Async(ct);
+            var v2Sessions = await _protectedStore.TryLoadV2Async(CancellationToken.None);
             if (v2Sessions != null)
             {
                 _sessions.Clear();
@@ -1188,25 +1187,33 @@ public sealed class BatchSessionVaultService
                         _siteRevisions[item.SiteKey] = Math.Max(_siteRevisions.GetValueOrDefault(item.SiteKey, 0L), item.Revision);
                     }
                 }
+                _hydrated = true;
                 return;
             }
         }
         catch (InvalidDataException) when (tolerateUnreadableOnOverwrite)
         {
             _sessions.Clear();
+            _hydrated = true;
             return;
         }
 
         // Idempotent v1 -> v2 migration.
-        var v1Raw = await _protectedStore.TryLoadLegacyV1RawAsync(ct);
+        var v1Raw = await _protectedStore.TryLoadLegacyV1RawAsync(CancellationToken.None);
         if (string.IsNullOrWhiteSpace(v1Raw))
+        {
+            _hydrated = true;
             return;
+        }
 
         try
         {
             var v1List = JsonSerializer.Deserialize<List<LegacyStoredSiteSessionV1>>(v1Raw, JsonOpts);
             if (v1List == null || v1List.Count == 0)
+            {
+                _hydrated = true;
                 return;
+            }
 
             _sessions.Clear();
             foreach (var v1 in v1List)
@@ -1241,10 +1248,12 @@ public sealed class BatchSessionVaultService
                 await PersistUnlockedAsync(CancellationToken.None);
                 await _protectedStore.ClearLegacyV1TombstoneAsync(CancellationToken.None);
             }
+            _hydrated = true;
         }
         catch
         {
             // Leave v1 untouched if migration could not parse legacy JSON cleanly.
+            _hydrated = true;
         }
     }
 
@@ -1295,12 +1304,12 @@ public sealed class BatchSessionVaultService
     private async Task PersistUnlockedAsync(CancellationToken ct)
     {
         var list = _sessions.Values.OrderBy(s => s.SiteKey, StringComparer.OrdinalIgnoreCase).ToList();
-        await _protectedStore.SaveV2Async(list, ct);
+        await _protectedStore.SaveV2Async(list, CancellationToken.None);
 
         var barriers = list
             .Where(s => s.BarrierState != "READY")
             .Select(s => new PersistedBarrierRecord(s.SiteKey, s.SiteKey, s.BarrierState, s.BarrierState, s.BarrierRetryAt))
             .ToList();
-        await _protectedStore.SaveBarriersAsync(barriers, ct);
+        await _protectedStore.SaveBarriersAsync(barriers, CancellationToken.None);
     }
 }

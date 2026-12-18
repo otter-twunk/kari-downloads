@@ -35,6 +35,7 @@ public sealed record BatchStagingStateDto
     public string DefaultEntity { get; init; } = "auto";
     public bool AutoApplyMetadata { get; init; } = true;
     public bool AllowDuplicates { get; init; }
+    public BatchGenerateOptionsDto? Generate { get; init; }
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
 }
 
@@ -115,6 +116,7 @@ public sealed class BatchStagingService
             DefaultEntity = string.IsNullOrWhiteSpace(next.DefaultEntity) ? "auto" : next.DefaultEntity.Trim(),
             AutoApplyMetadata = next.AutoApplyMetadata,
             AllowDuplicates = next.AllowDuplicates,
+            Generate = next.Generate,
             UpdatedAt = DateTimeOffset.UtcNow,
         };
 

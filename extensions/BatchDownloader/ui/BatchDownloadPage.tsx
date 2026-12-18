@@ -31,6 +31,22 @@ import { SaveForLaterTab } from "./SaveForLaterTab";
 const LOCAL_CACHE_KEY = "cove.batchDownloader.queue.v1";
 const STAGING_CACHE_KEY = "cove.batchDownloader.staging.v1";
 
+interface PersistedGenerateOptions {
+  thumbnails: boolean;
+  previews: boolean;
+  sprites: boolean;
+  phashes: boolean;
+  md5: boolean;
+}
+
+const DEFAULT_GENERATE: PersistedGenerateOptions = {
+  thumbnails: true,
+  previews: false,
+  sprites: false,
+  phashes: false,
+  md5: false,
+};
+
 interface PersistedStagingState {
   inputText: string;
   dismissedUrls: string[];
@@ -38,6 +54,7 @@ interface PersistedStagingState {
   defaultEntity: DownloadEntityType;
   autoApplyMetadata: boolean;
   allowDuplicates: boolean;
+  generate?: PersistedGenerateOptions;
   updatedAt?: string;
 }
 
@@ -48,6 +65,7 @@ const EMPTY_STAGING: PersistedStagingState = {
   defaultEntity: "auto",
   autoApplyMetadata: true,
   allowDuplicates: false,
+  generate: DEFAULT_GENERATE,
 };
 
 function sanitizeStagedItems(rawItems: unknown): ParsedUrlItem[] {
@@ -73,6 +91,15 @@ function loadCachedStaging(): PersistedStagingState {
       defaultEntity: (parsed.defaultEntity as DownloadEntityType) || "auto",
       autoApplyMetadata: typeof parsed.autoApplyMetadata === "boolean" ? parsed.autoApplyMetadata : true,
       allowDuplicates: typeof parsed.allowDuplicates === "boolean" ? parsed.allowDuplicates : false,
+      generate: parsed.generate && typeof parsed.generate === "object"
+        ? {
+            thumbnails: Boolean(parsed.generate.thumbnails),
+            previews: Boolean(parsed.generate.previews),
+            sprites: Boolean(parsed.generate.sprites),
+            phashes: Boolean(parsed.generate.phashes),
+            md5: Boolean(parsed.generate.md5),
+          }
+        : DEFAULT_GENERATE,
       updatedAt: parsed.updatedAt,
     };
   } catch {
@@ -123,6 +150,7 @@ export function BatchDownloadPage() {
   const initialStaging = useMemo(() => loadCachedStaging(), []);
   const stagingHydratedRef = useRef(false);
   const stagingDirtyRef = useRef(false);
+  const inspectAbortRef = useRef<AbortController | null>(null);
 
   // Staging state (persisted in localStorage + server staging.v1)
   const [inputText, setInputTextState] = useState(initialStaging.inputText);
@@ -130,7 +158,6 @@ export function BatchDownloadPage() {
   const [defaultEntity, setDefaultEntity] = useState<DownloadEntityType>(initialStaging.defaultEntity);
   const [autoApplyMetadata, setAutoApplyMetadata] = useState(initialStaging.autoApplyMetadata);
   const [allowDuplicates, setAllowDuplicates] = useState(initialStaging.allowDuplicates);
-  const [showAdvancedGen, setShowAdvancedGen] = useState(false);
 
   const setInputText = useCallback((next: string) => {
     stagingDirtyRef.current = true;
@@ -143,12 +170,15 @@ export function BatchDownloadPage() {
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [selectedPerformers, setSelectedPerformers] = useState<EntityReferenceOption[]>([]);
 
-  // Generation options
-  const [genThumbnails, setGenThumbnails] = useState(true);
-  const [genPreviews, setGenPreviews] = useState(false);
-  const [genSprites, setGenSprites] = useState(false);
-  const [genPhashes, setGenPhashes] = useState(false);
-  const [genMd5, setGenMd5] = useState(false);
+  // Generation options (persisted in localStorage + staging.v1 + live queue)
+  const initialGen = initialStaging.generate ?? DEFAULT_GENERATE;
+  const [genThumbnails, setGenThumbnails] = useState(initialGen.thumbnails);
+  const [genPreviews, setGenPreviews] = useState(initialGen.previews);
+  const [genSprites, setGenSprites] = useState(initialGen.sprites);
+  const [genPhashes, setGenPhashes] = useState(initialGen.phashes);
+  const [genMd5, setGenMd5] = useState(initialGen.md5);
+  const [isApplyingGenerate, setIsApplyingGenerate] = useState(false);
+  const [generateFeedback, setGenerateFeedback] = useState<string | null>(null);
 
   // Staging Items table
   const [items, setItems] = useState<ParsedUrlItem[]>(initialStaging.items);
@@ -253,6 +283,13 @@ export function BatchDownloadPage() {
           if (data?.defaultEntity) setDefaultEntity(data.defaultEntity);
           if (typeof data?.autoApplyMetadata === "boolean") setAutoApplyMetadata(data.autoApplyMetadata);
           if (typeof data?.allowDuplicates === "boolean") setAllowDuplicates(data.allowDuplicates);
+          if (data?.generate && typeof data.generate === "object") {
+            setGenThumbnails(Boolean(data.generate.thumbnails));
+            setGenPreviews(Boolean(data.generate.previews));
+            setGenSprites(Boolean(data.generate.sprites));
+            setGenPhashes(Boolean(data.generate.phashes));
+            setGenMd5(Boolean(data.generate.md5));
+          }
           saveCachedStaging({
             inputText: serverText,
             dismissedUrls: Array.isArray(data?.dismissedUrls) ? data.dismissedUrls : [],
@@ -260,8 +297,15 @@ export function BatchDownloadPage() {
             defaultEntity: (data?.defaultEntity as DownloadEntityType) || "auto",
             autoApplyMetadata: typeof data?.autoApplyMetadata === "boolean" ? data.autoApplyMetadata : true,
             allowDuplicates: typeof data?.allowDuplicates === "boolean" ? data.allowDuplicates : false,
+            generate: data?.generate ?? initialGen,
             updatedAt: data?.updatedAt,
           });
+        } else if (data?.generate && typeof data.generate === "object") {
+          setGenThumbnails(Boolean(data.generate.thumbnails));
+          setGenPreviews(Boolean(data.generate.previews));
+          setGenSprites(Boolean(data.generate.sprites));
+          setGenPhashes(Boolean(data.generate.phashes));
+          setGenMd5(Boolean(data.generate.md5));
         } else if (localHasContent) {
           // Local cache has staged URLs not yet synced to server: push them up instead of losing them.
           void persistStagingToServer(initialStaging);
@@ -281,6 +325,17 @@ export function BatchDownloadPage() {
     void fetchStagingState();
   }, [fetchQueueState, fetchSessions, fetchSavedSummaryCount, fetchStagingState]);
 
+  const currentGenerateOptions = useMemo<PersistedGenerateOptions>(
+    () => ({
+      thumbnails: genThumbnails,
+      previews: genPreviews,
+      sprites: genSprites,
+      phashes: genPhashes,
+      md5: genMd5,
+    }),
+    [genThumbnails, genPreviews, genSprites, genPhashes, genMd5]
+  );
+
   useEffect(() => {
     const payload: PersistedStagingState = {
       inputText,
@@ -289,6 +344,7 @@ export function BatchDownloadPage() {
       defaultEntity,
       autoApplyMetadata,
       allowDuplicates,
+      generate: currentGenerateOptions,
     };
     saveCachedStaging(payload);
 
@@ -297,7 +353,53 @@ export function BatchDownloadPage() {
       void persistStagingToServer(payload);
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [inputText, dismissedUrls, items, defaultEntity, autoApplyMetadata, allowDuplicates, persistStagingToServer]);
+  }, [
+    inputText,
+    dismissedUrls,
+    items,
+    defaultEntity,
+    autoApplyMetadata,
+    allowDuplicates,
+    currentGenerateOptions,
+    persistStagingToServer,
+  ]);
+
+  const handleApplyGenerateOptions = async () => {
+    setIsApplyingGenerate(true);
+    setGenerateFeedback(null);
+    try {
+      await persistStagingToServer({
+        inputText,
+        dismissedUrls: Array.from(dismissedUrls),
+        items: items.map((i) => (i.status === "inspecting" ? { ...i, status: "pending" } : i)),
+        defaultEntity,
+        autoApplyMetadata,
+        allowDuplicates,
+        generate: currentGenerateOptions,
+      });
+
+      const res = await extensionFetch("/api/ext/batch-downloader/queue/generate-options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(currentGenerateOptions),
+      });
+      if (res.ok) {
+        const nextQueue = await res.json();
+        applyQueueState(nextQueue);
+        setGenerateFeedback(
+          nextQueue.runningCount > 0 || nextQueue.pendingCount > 0
+            ? "Applied — takes effect after current download"
+            : "Saved for future downloads"
+        );
+      } else {
+        setGenerateFeedback("Saved locally (queue update failed)");
+      }
+    } catch {
+      setGenerateFeedback("Saved locally (network error)");
+    } finally {
+      setIsApplyingGenerate(false);
+    }
+  };
 
   useEffect(() => {
     if (
@@ -316,7 +418,7 @@ export function BatchDownloadPage() {
     return () => window.clearInterval(interval);
   }, [fetchQueueState, fetchSessions, queueState.runnerStatus, queueState.runningCount]);
 
-  // Extract URLs from raw text
+  // Extract URLs currently typed/pasted in the input box (staged only when submitted)
   const extractedUrls = useMemo(() => {
     if (!inputText.trim()) return [];
     const urlRegex = /https?:\/\/[^\s<>"'{}|\\^`\]\)]+/g;
@@ -331,44 +433,109 @@ export function BatchDownloadPage() {
           return false;
         }
       });
-    return Array.from(new Set(cleaned)).filter((u) => !dismissedUrls.has(u));
-  }, [inputText, dismissedUrls]);
+    return Array.from(new Set(cleaned));
+  }, [inputText]);
 
+  // Update targetEntity on existing staged items when defaultEntity changes
   useEffect(() => {
     setItems((prevItems) => {
-      const prevMap = new Map(prevItems.map((item) => [item.rawUrl, item]));
-      return extractedUrls.map((url) => {
-        const existing = prevMap.get(url);
-        if (existing) {
-          if (existing.manualEntityOverride) {
-            return existing;
-          }
-          const effectiveTarget =
-            defaultEntity === "auto"
-              ? ((existing.detectedEntity as ParsedUrlItem["targetEntity"]) || "Video")
-              : defaultEntity;
-          return { ...existing, targetEntity: effectiveTarget };
-        }
-        return {
-          id: url,
-          rawUrl: url,
-          normalizedUrl: url,
-          companionTarget: isXStatusUrl(url) ? "x-archive" : null,
-          targetEntity: defaultEntity === "auto" ? "Video" : defaultEntity,
-          status: "pending",
-        };
+      let changed = false;
+      const next = prevItems.map((existing) => {
+        if (existing.manualEntityOverride) return existing;
+        const effectiveTarget =
+          defaultEntity === "auto"
+            ? ((existing.detectedEntity as ParsedUrlItem["targetEntity"]) || "Video")
+            : defaultEntity;
+        if (existing.targetEntity === effectiveTarget) return existing;
+        changed = true;
+        return { ...existing, targetEntity: effectiveTarget };
       });
+      return changed ? next : prevItems;
     });
-  }, [extractedUrls, defaultEntity]);
+  }, [defaultEntity]);
 
-  // Preflight inspection
-  const inspectUrls = async () => {
-    if (items.length === 0) return;
+  const stageUrlsFromInput = useCallback((): ParsedUrlItem[] => {
+    if (extractedUrls.length === 0) return items;
+
+    const existingKeys = new Set(items.map((item) => item.rawUrl.toLowerCase()));
+    const additions: ParsedUrlItem[] = [];
+    for (const url of extractedUrls) {
+      if (existingKeys.has(url.toLowerCase())) continue;
+      existingKeys.add(url.toLowerCase());
+      additions.push({
+        id: url,
+        rawUrl: url,
+        normalizedUrl: url,
+        companionTarget: isXStatusUrl(url) ? "x-archive" : null,
+        targetEntity: defaultEntity === "auto" ? "Video" : defaultEntity,
+        status: "pending",
+      });
+    }
+
+    const nextItems = additions.length > 0 ? [...items, ...additions] : items;
+    stagingDirtyRef.current = true;
+    setItems(nextItems);
+    setInputTextState("");
+    setDismissedUrls(new Set());
+    void persistStagingToServer({
+      inputText: "",
+      dismissedUrls: [],
+      items: nextItems,
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
+    });
+    return nextItems;
+  }, [
+    extractedUrls,
+    items,
+    defaultEntity,
+    autoApplyMetadata,
+    allowDuplicates,
+    persistStagingToServer,
+  ]);
+
+  const cancelInspection = useCallback(() => {
+    if (inspectAbortRef.current) {
+      inspectAbortRef.current.abort();
+      inspectAbortRef.current = null;
+    }
+    setItems((prev) =>
+      prev.map((item) =>
+        item.status === "inspecting"
+          ? { ...item, status: "pending", statusMessage: "Inspection stopped — click Retry" }
+          : item
+      )
+    );
+    setIsInspecting(false);
+  }, []);
+
+  // Preflight inspection with per-URL timeout and abort support so stalled requests never lock the UI
+  const inspectUrls = async (subset?: ParsedUrlItem[]) => {
+    const targetItems = subset
+      ? subset
+      : extractedUrls.length > 0
+      ? stageUrlsFromInput()
+      : items;
+    if (targetItems.length === 0) return;
+
+    if (inspectAbortRef.current) {
+      inspectAbortRef.current.abort();
+    }
+    const runAbort = new AbortController();
+    inspectAbortRef.current = runAbort;
     setIsInspecting(true);
 
-    const snapshot = items.map((item) => ({ ...item, status: "inspecting" as const }));
-    setItems(snapshot);
+    const targetRawSet = new Set(targetItems.map((i) => i.rawUrl));
+    setItems((prev) =>
+      prev.map((item) =>
+        targetRawSet.has(item.rawUrl)
+          ? { ...item, status: "inspecting" as const, statusMessage: undefined }
+          : item
+      )
+    );
 
+    const snapshot = targetItems.map((item) => ({ ...item, status: "inspecting" as const }));
     const concurrency = Math.min(4, snapshot.length);
     let cursor = 0;
 
@@ -378,16 +545,33 @@ export function BatchDownloadPage() {
       );
     };
 
+    const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs: number) => {
+      const itemAbort = new AbortController();
+      const onParentAbort = () => itemAbort.abort();
+      runAbort.signal.addEventListener("abort", onParentAbort, { once: true });
+      const timer = window.setTimeout(() => itemAbort.abort(), timeoutMs);
+      try {
+        return await extensionFetch(url, { ...init, signal: itemAbort.signal });
+      } finally {
+        window.clearTimeout(timer);
+        runAbort.signal.removeEventListener("abort", onParentAbort);
+      }
+    };
+
     const worker = async () => {
-      while (cursor < snapshot.length) {
+      while (cursor < snapshot.length && !runAbort.signal.aborted) {
         const index = cursor++;
         const item = snapshot[index];
         try {
-          const res = await extensionFetch("/api/ext/batch-downloader/match", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ urls: [item.rawUrl] }),
-          });
+          const res = await fetchWithTimeout(
+            "/api/ext/batch-downloader/match",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ urls: [item.rawUrl] }),
+            },
+            35000
+          );
 
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const payload = await res.json();
@@ -407,18 +591,22 @@ export function BatchDownloadPage() {
             let duplicateReason: string | undefined;
             if (!companionTarget) {
               try {
-                const preflightRes = await extensionFetch("/api/system/downloaders/preflight", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ url: normalizedUrl, entity: targetEntity }),
-                });
+                const preflightRes = await fetchWithTimeout(
+                  "/api/system/downloaders/preflight",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ url: normalizedUrl, entity: targetEntity }),
+                  },
+                  12000
+                );
                 if (preflightRes.ok) {
                   const preflight = await preflightRes.json();
                   isDuplicate = Boolean(preflight.isDuplicate);
                   duplicateReason = preflight.duplicateReason || undefined;
                 }
               } catch {
-                // ignore preflight failure
+                // ignore preflight failure/timeout
               }
             }
 
@@ -440,54 +628,121 @@ export function BatchDownloadPage() {
             });
           } else {
             updateOne(item.rawUrl, {
-              status: "unsupported",
-              statusMessage: "No downloader matched this URL",
+              status: matched?.error ? "error" : "unsupported",
+              statusMessage: matched?.error || "No downloader matched this URL",
             });
           }
         } catch (err: any) {
-          updateOne(item.rawUrl, {
-            status: "error",
-            statusMessage: err?.message || "Failed to inspect URL",
-          });
+          if (runAbort.signal.aborted) {
+            updateOne(item.rawUrl, {
+              status: "pending",
+              statusMessage: "Inspection stopped — click Retry",
+            });
+          } else if (err?.name === "AbortError") {
+            updateOne(item.rawUrl, {
+              status: "error",
+              statusMessage: "Inspection timed out — click Retry",
+            });
+          } else {
+            updateOne(item.rawUrl, {
+              status: "error",
+              statusMessage: err?.message || "Failed to inspect URL",
+            });
+          }
         }
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    setIsInspecting(false);
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    } finally {
+      if (inspectAbortRef.current === runAbort) {
+        inspectAbortRef.current = null;
+        setIsInspecting(false);
+      }
+    }
+  };
+
+  const inspectPendingOrFailed = () => {
+    const retryable = items.filter((i) => i.status === "pending" || i.status === "error" || i.status === "inspecting");
+    if (retryable.length > 0) {
+      void inspectUrls(retryable);
+    }
+  };
+
+  const removeItems = (rawUrls: string[]) => {
+    if (rawUrls.length === 0) return;
+    const removeSet = new Set(rawUrls);
+    const nextItems = items.filter((item) => !removeSet.has(item.rawUrl));
+    stagingDirtyRef.current = true;
+    setItems(nextItems);
+    void persistStagingToServer({
+      inputText,
+      dismissedUrls: [],
+      items: nextItems,
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
+    });
   };
 
   const removeItem = (rawUrl: string) => {
-    setDismissedUrls((prev) => {
-      const next = new Set(prev);
-      next.add(rawUrl);
-      return next;
+    const nextItems = items.filter((item) => item.rawUrl !== rawUrl);
+    stagingDirtyRef.current = true;
+    setItems(nextItems);
+    void persistStagingToServer({
+      inputText,
+      dismissedUrls: [],
+      items: nextItems,
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
     });
-    setItems((prev) => prev.filter((item) => item.rawUrl !== rawUrl));
   };
 
   const removeUnsupported = () => {
-    const toRemove = items
-      .filter((i) => i.status === "unsupported" || i.status === "error")
-      .map((i) => i.rawUrl);
-    if (toRemove.length === 0) return;
-    setDismissedUrls((prev) => {
-      const next = new Set(prev);
-      for (const u of toRemove) next.add(u);
-      return next;
+    const nextItems = items.filter((i) => i.status !== "unsupported" && i.status !== "error");
+    if (nextItems.length === items.length) return;
+    stagingDirtyRef.current = true;
+    setItems(nextItems);
+    void persistStagingToServer({
+      inputText,
+      dismissedUrls: [],
+      items: nextItems,
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
     });
-    setItems((prev) => prev.filter((i) => i.status !== "unsupported" && i.status !== "error"));
   };
 
   const removeDuplicates = () => {
-    const toRemove = items.filter((i) => i.isDuplicate).map((i) => i.rawUrl);
-    if (toRemove.length === 0) return;
-    setDismissedUrls((prev) => {
-      const next = new Set(prev);
-      for (const u of toRemove) next.add(u);
-      return next;
+    const nextItems = items.filter((i) => !i.isDuplicate);
+    if (nextItems.length === items.length) return;
+    stagingDirtyRef.current = true;
+    setItems(nextItems);
+    void persistStagingToServer({
+      inputText,
+      dismissedUrls: [],
+      items: nextItems,
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
     });
-    setItems((prev) => prev.filter((i) => !i.isDuplicate));
+  };
+
+  const clearStagedItems = () => {
+    if (items.length === 0) return;
+    stagingDirtyRef.current = true;
+    setItems([]);
+    setDismissedUrls(new Set());
+    void persistStagingToServer({
+      inputText,
+      dismissedUrls: [],
+      items: [],
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
+    });
   };
 
   const unsupportedCount = useMemo(
@@ -528,15 +783,11 @@ export function BatchDownloadPage() {
         if (removeAfterSave) {
           const savedSet = new Set(itemsToSave.map((i) => i.rawUrl));
           const remainingItems = items.filter((i) => !savedSet.has(i.rawUrl));
-          const nextText = remainingItems.map((i) => i.rawUrl).join("\n");
-          const nextDismissed = remainingItems.length === 0 ? new Set<string>() : new Set([...dismissedUrls, ...savedSet]);
           stagingDirtyRef.current = true;
-          setDismissedUrls(nextDismissed);
           setItems(remainingItems);
-          setInputTextState(nextText);
           void persistStagingToServer({
-            inputText: nextText,
-            dismissedUrls: Array.from(nextDismissed),
+            inputText,
+            dismissedUrls: [],
             items: remainingItems,
             defaultEntity,
             autoApplyMetadata,
@@ -551,23 +802,22 @@ export function BatchDownloadPage() {
     }
   };
 
-  const handleSaveQueueItemForLater = async (qItem: PersistentQueueItem) => {
+  const handleSaveQueueItemsForLater = async (qItems: PersistentQueueItem[]) => {
+    if (qItems.length === 0) return;
     setIsSavingForLater(true);
     try {
       const res = await extensionFetch("/api/ext/batch-downloader/saved", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          items: [
-            {
-              url: qItem.url,
-              title: qItem.label && !qItem.label.startsWith("Forward to x-archive") ? qItem.label : undefined,
-              entityType: qItem.entity,
-              downloaderId: qItem.downloaderId,
-              downloaderName: qItem.downloaderName,
-              qualityId: qItem.qualityId || undefined,
-            },
-          ],
+          items: qItems.map((qItem) => ({
+            url: qItem.url,
+            title: qItem.label && !qItem.label.startsWith("Forward to x-archive") ? qItem.label : undefined,
+            entityType: qItem.entity,
+            downloaderId: qItem.downloaderId,
+            downloaderName: qItem.downloaderName,
+            qualityId: qItem.qualityId || undefined,
+          })),
           fetchMetadata: true,
           sourceOrigin: "QueueTab",
         }),
@@ -581,8 +831,12 @@ export function BatchDownloadPage() {
     }
   };
 
-  const handleAddToQueue = async (autoStart = true) => {
-    const eligibleItems = items.filter(
+  const handleSaveQueueItemForLater = async (qItem: PersistentQueueItem) =>
+    handleSaveQueueItemsForLater([qItem]);
+
+  const handleAddToQueue = async (autoStart = true, subset?: ParsedUrlItem[]) => {
+    const sourceItems = subset ?? items;
+    const eligibleItems = sourceItems.filter(
       (item) =>
         item.status !== "unsupported" &&
         item.status !== "error" &&
@@ -680,15 +934,11 @@ export function BatchDownloadPage() {
           return false;
         });
 
-        const nextText = remainingItems.map((i) => i.rawUrl).join("\n");
-        const nextDismissed = remainingItems.length === 0 ? new Set<string>() : dismissedUrls;
         stagingDirtyRef.current = true;
-        setInputTextState(nextText);
-        setDismissedUrls(nextDismissed);
         setItems(remainingItems);
         void persistStagingToServer({
-          inputText: nextText,
-          dismissedUrls: Array.from(nextDismissed),
+          inputText,
+          dismissedUrls: [],
           items: remainingItems,
           defaultEntity,
           autoApplyMetadata,
@@ -749,6 +999,47 @@ export function BatchDownloadPage() {
 
   const handleClearQueue = async (onlyFinished: boolean) => {
     const res = await extensionFetch(`/api/ext/batch-downloader/queue/clear?onlyFinished=${onlyFinished}`, { method: "POST" });
+    if (res.ok) applyQueueState(await res.json());
+  };
+
+  const handleBulkQueueSkip = async (itemIds: string[]) => {
+    let latest: PersistentQueueState | null = null;
+    for (const id of itemIds) {
+      const res = await extensionFetch(`/api/ext/batch-downloader/queue/skip/${encodeURIComponent(id)}`, { method: "POST" });
+      if (res.ok) latest = await res.json();
+    }
+    if (latest) applyQueueState(latest);
+  };
+
+  const handleBulkQueueRetry = async (itemIds: string[]) => {
+    let latest: PersistentQueueState | null = null;
+    for (const id of itemIds) {
+      const res = await extensionFetch(`/api/ext/batch-downloader/queue/retry/${encodeURIComponent(id)}`, { method: "POST" });
+      if (res.ok) latest = await res.json();
+    }
+    if (latest) applyQueueState(latest);
+  };
+
+  const handleBulkQueueRemove = async (itemIds: string[]) => {
+    let latest: PersistentQueueState | null = null;
+    for (const id of itemIds) {
+      const res = await extensionFetch(`/api/ext/batch-downloader/queue/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (res.ok) latest = await res.json();
+    }
+    if (latest) applyQueueState(latest);
+  };
+
+  const handleReorderQueue = async (
+    itemIds: string[],
+    action: "move-top" | "move-bottom" | "move-up" | "move-down" | "move-before" | "move-after",
+    targetItemId?: string
+  ) => {
+    if (itemIds.length === 0) return;
+    const res = await extensionFetch("/api/ext/batch-downloader/queue/reorder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ itemIds, action, targetItemId }),
+    });
     if (res.ok) applyQueueState(await res.json());
   };
 
@@ -875,15 +1166,6 @@ export function BatchDownloadPage() {
           {/* Contextual Stage Actions */}
           {activeTab === "stage" && items.length > 0 && (
             <>
-              <button
-                type="button"
-                onClick={inspectUrls}
-                disabled={isInspecting || isSubmitting}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-surface text-foreground transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                {isInspecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                Inspect
-              </button>
               {!isQueueRunning && !isQueuePaused && (
                 <button
                   type="button"
@@ -1133,8 +1415,6 @@ export function BatchDownloadPage() {
           setAutoApplyMetadata={setAutoApplyMetadata}
           allowDuplicates={allowDuplicates}
           setAllowDuplicates={setAllowDuplicates}
-          showAdvancedGen={showAdvancedGen}
-          setShowAdvancedGen={setShowAdvancedGen}
           selectedTags={selectedTags}
           setSelectedTags={setSelectedTags}
           selectedStudioId={selectedStudioId}
@@ -1144,22 +1424,55 @@ export function BatchDownloadPage() {
           selectedPerformers={selectedPerformers}
           setSelectedPerformers={setSelectedPerformers}
           genThumbnails={genThumbnails}
-          setGenThumbnails={setGenThumbnails}
+          setGenThumbnails={(val) => {
+            stagingDirtyRef.current = true;
+            setGenerateFeedback(null);
+            setGenThumbnails(val);
+          }}
           genPreviews={genPreviews}
-          setGenPreviews={setGenPreviews}
+          setGenPreviews={(val) => {
+            stagingDirtyRef.current = true;
+            setGenerateFeedback(null);
+            setGenPreviews(val);
+          }}
           genSprites={genSprites}
-          setGenSprites={setGenSprites}
+          setGenSprites={(val) => {
+            stagingDirtyRef.current = true;
+            setGenerateFeedback(null);
+            setGenSprites(val);
+          }}
           genPhashes={genPhashes}
-          setGenPhashes={setGenPhashes}
+          setGenPhashes={(val) => {
+            stagingDirtyRef.current = true;
+            setGenerateFeedback(null);
+            setGenPhashes(val);
+          }}
           genMd5={genMd5}
-          setGenMd5={setGenMd5}
+          setGenMd5={(val) => {
+            stagingDirtyRef.current = true;
+            setGenerateFeedback(null);
+            setGenMd5(val);
+          }}
+          onApplyGenerateOptions={handleApplyGenerateOptions}
+          isApplyingGenerate={isApplyingGenerate}
+          generateFeedback={generateFeedback}
           submitSummary={submitSummary}
           setSubmitSummary={setSubmitSummary}
           unsupportedCount={unsupportedCount}
           duplicateCount={duplicateCount}
           removeItem={removeItem}
+          removeItems={removeItems}
           removeUnsupported={removeUnsupported}
           removeDuplicates={removeDuplicates}
+          clearStagedItems={clearStagedItems}
+          detectedInputCount={extractedUrls.length}
+          onStageInputUrls={stageUrlsFromInput}
+          onInspectUrls={inspectUrls}
+          onInspectPendingOrFailed={inspectPendingOrFailed}
+          onCancelInspection={cancelInspection}
+          onQueueSelected={(selected, autoStart) => void handleAddToQueue(autoStart, selected)}
+          isInspecting={isInspecting}
+          isSubmitting={isSubmitting}
           onSaveItemsForLater={handleSaveItemsForLater}
           isSavingForLater={isSavingForLater}
         />
@@ -1176,8 +1489,13 @@ export function BatchDownloadPage() {
           onRetryItem={handleRetryItem}
           onRetryAllFailed={handleRetryAllFailed}
           onRemoveQueueItem={handleRemoveQueueItem}
+          onBulkSkipItems={handleBulkQueueSkip}
+          onBulkRetryItems={handleBulkQueueRetry}
+          onBulkRemoveItems={handleBulkQueueRemove}
+          onReorderItems={handleReorderQueue}
           onClearQueue={handleClearQueue}
           onSaveQueueItemForLater={handleSaveQueueItemForLater}
+          onSaveQueueItemsForLater={handleSaveQueueItemsForLater}
           isSavingForLater={isSavingForLater}
           onJumpToTab={setActiveTab}
         />

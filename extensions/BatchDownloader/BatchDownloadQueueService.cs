@@ -62,6 +62,7 @@ public sealed record BatchDownloadQueueStateDto
     public int? Page { get; init; }
     public int? PageSize { get; init; }
     public int? TotalPages { get; init; }
+    public BatchGenerateOptionsDto? GenerateOptions { get; init; }
     public IReadOnlyList<BatchDownloadQueueItemDto> Items { get; init; } = [];
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
 
@@ -123,6 +124,11 @@ public sealed class BatchQueueItemInput
 }
 
 public sealed record BatchFinishAfterCurrentRequest(bool? Enabled);
+
+public sealed record BatchQueueReorderRequest(
+    List<string>? ItemIds,
+    string? Action,
+    string? TargetItemId = null);
 
 public sealed record BatchQueueEnqueueResult(
     string? JobId,
@@ -936,11 +942,147 @@ public sealed class BatchDownloadQueueService
                     try { exec.Cts.Cancel(); } catch { }
                 }
                 _items.Clear();
+                _pendingGenerateVideoIds.Clear();
                 _runnerStatus = "Idle";
                 _finishAfterCurrent = false;
             }
 
             await PersistUnlockedAsync(ct);
+            return BuildStateSnapshotUnlocked();
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    public async Task<BatchDownloadQueueStateDto> ReorderItemsAsync(
+        BatchQueueReorderRequest request,
+        CancellationToken ct = default)
+    {
+        await _stateLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            await EnsureHydratedUnlockedAsync();
+
+            var rawIds = request.ItemIds?
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .ToList() ?? [];
+
+            if (rawIds.Count == 0 || _items.Count <= 1)
+                return BuildStateSnapshotUnlocked();
+
+            var selectedSet = new HashSet<string>(rawIds, StringComparer.OrdinalIgnoreCase);
+            var action = (request.Action ?? string.Empty).Trim().ToLowerInvariant();
+            var changed = false;
+
+            if (action is "move-up" or "up")
+            {
+                for (var i = 1; i < _items.Count; i++)
+                {
+                    if (selectedSet.Contains(_items[i].Id) && !selectedSet.Contains(_items[i - 1].Id))
+                    {
+                        (_items[i - 1], _items[i]) = (_items[i], _items[i - 1]);
+                        changed = true;
+                    }
+                }
+            }
+            else if (action is "move-down" or "down")
+            {
+                for (var i = _items.Count - 2; i >= 0; i--)
+                {
+                    if (selectedSet.Contains(_items[i].Id) && !selectedSet.Contains(_items[i + 1].Id))
+                    {
+                        (_items[i + 1], _items[i]) = (_items[i], _items[i + 1]);
+                        changed = true;
+                    }
+                }
+            }
+            else if (action is "move-top" or "top")
+            {
+                var moving = _items.Where(i => selectedSet.Contains(i.Id)).ToList();
+                var remaining = _items.Where(i => !selectedSet.Contains(i.Id)).ToList();
+                if (moving.Count > 0 && remaining.Count > 0)
+                {
+                    // Place right after any currently Running items so moved items are next up without displacing active downloads.
+                    var insertIdx = 0;
+                    while (insertIdx < remaining.Count && remaining[insertIdx].Status == "Running")
+                        insertIdx++;
+
+                    var next = new List<BatchDownloadQueueItemDto>(_items.Count);
+                    next.AddRange(remaining.Take(insertIdx));
+                    next.AddRange(moving);
+                    next.AddRange(remaining.Skip(insertIdx));
+                    _items = next;
+                    changed = true;
+                }
+            }
+            else if (action is "move-bottom" or "bottom")
+            {
+                var moving = _items.Where(i => selectedSet.Contains(i.Id)).ToList();
+                var remaining = _items.Where(i => !selectedSet.Contains(i.Id)).ToList();
+                if (moving.Count > 0 && remaining.Count > 0)
+                {
+                    var next = new List<BatchDownloadQueueItemDto>(_items.Count);
+                    next.AddRange(remaining);
+                    next.AddRange(moving);
+                    _items = next;
+                    changed = true;
+                }
+            }
+            else if ((action is "move-before" or "move-after") && !string.IsNullOrWhiteSpace(request.TargetItemId))
+            {
+                var targetId = request.TargetItemId.Trim();
+                if (!selectedSet.Contains(targetId))
+                {
+                    var moving = _items.Where(i => selectedSet.Contains(i.Id)).ToList();
+                    var remaining = _items.Where(i => !selectedSet.Contains(i.Id)).ToList();
+                    var targetIdx = remaining.FindIndex(i => string.Equals(i.Id, targetId, StringComparison.OrdinalIgnoreCase));
+                    if (moving.Count > 0 && targetIdx >= 0)
+                    {
+                        var insertIdx = action == "move-after" ? targetIdx + 1 : targetIdx;
+                        var next = new List<BatchDownloadQueueItemDto>(_items.Count);
+                        next.AddRange(remaining.Take(insertIdx));
+                        next.AddRange(moving);
+                        next.AddRange(remaining.Skip(insertIdx));
+                        _items = next;
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed)
+            {
+                var now = DateTimeOffset.UtcNow;
+                for (var i = 0; i < _items.Count; i++)
+                {
+                    if (selectedSet.Contains(_items[i].Id))
+                        _items[i] = _items[i] with { UpdatedAt = now };
+                }
+                await PersistUnlockedAsync(CancellationToken.None);
+            }
+
+            return BuildStateSnapshotUnlocked();
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    public async Task<BatchDownloadQueueStateDto> UpdateGenerateOptionsAsync(
+        BatchGenerateOptionsDto? options,
+        CancellationToken ct = default)
+    {
+        await _stateLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            await EnsureHydratedUnlockedAsync();
+            _pendingGenerateOptions = options is { HasAnyEnabled: true } ? options : null;
+            if (_pendingGenerateOptions == null)
+                _pendingGenerateVideoIds.Clear();
+            await PersistUnlockedAsync(CancellationToken.None);
             return BuildStateSnapshotUnlocked();
         }
         finally
@@ -1542,7 +1684,6 @@ public sealed class BatchDownloadQueueService
                         genIds = [.. _pendingGenerateVideoIds];
                         genOpts = _pendingGenerateOptions;
                         _pendingGenerateVideoIds.Clear();
-                        _pendingGenerateOptions = null;
                     }
                 }
                 await PersistUnlockedAsync(CancellationToken.None);
@@ -2015,6 +2156,7 @@ public sealed class BatchDownloadQueueService
             Page = page,
             PageSize = pageSize,
             TotalPages = totalPages,
+            GenerateOptions = _pendingGenerateOptions,
             Items = list,
             UpdatedAt = _lastUpdatedAt,
             ETag = etag,
