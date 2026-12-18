@@ -360,6 +360,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             {
                 protocolVersion = AccessWire.ProtocolVersion,
                 sessionPush = true,
+                netscapeImport = true,
                 encryptedPersistence = true,
                 structuredCookies = true,
                 partitionedCookies = "browser-only",
@@ -426,6 +427,49 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         })
         .AllowWithoutCovePermission()
         .WithSummary("Push scoped v2 site session");
+
+        group.MapPost("/sessions/v2/import-netscape", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+                return denied;
+
+            const int MaxBodyBytes = 80 * 1024;
+            if (http.Request.ContentLength is > MaxBodyBytes)
+                return Results.Json(new { code = "PAYLOAD_TOO_LARGE" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+
+            using var ms = new MemoryStream();
+            var buf = new byte[8192];
+            int read;
+            while ((read = await http.Request.Body.ReadAsync(buf, ct)) > 0)
+            {
+                if (ms.Length + read > MaxBodyBytes)
+                    return Results.Json(new { code = "PAYLOAD_TOO_LARGE" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+                ms.Write(buf, 0, read);
+            }
+
+            ImportNetscapeCookiesRequest? dto;
+            try
+            {
+                dto = JsonSerializer.Deserialize<ImportNetscapeCookiesRequest>(
+                    Encoding.UTF8.GetString(ms.ToArray()),
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            }
+            catch
+            {
+                return Results.BadRequest(new { code = "INVALID_JSON" });
+            }
+
+            if (dto == null)
+                return Results.BadRequest(new { code = "INVALID_PAYLOAD" });
+
+            var (ok, code, error, result) = await _sessionVault.ImportNetscapeAsync(AccessOwner.DefaultDesktopScope, dto, ct);
+            if (!ok)
+                return Results.BadRequest(new { code = code ?? "IMPORT_FAILED", error });
+
+            return Results.Ok(result);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Import Netscape cookies.txt into encrypted v2 session vault");
 
         group.MapPost("/sessions/v2/{siteKey}/test", async (HttpContext http, string siteKey, CancellationToken ct) =>
         {

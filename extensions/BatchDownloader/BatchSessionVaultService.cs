@@ -47,8 +47,23 @@ public sealed record PushSiteSessionV2Request
     public string SiteKey { get; init; } = string.Empty;
     public string? CapturedOrigin { get; init; }
     public string? UserAgent { get; init; }
+    public int? RetainHours { get; init; }
+    public string? CookiesText { get; init; }
     public List<IncomingSiteCookieV2Dto> Cookies { get; init; } = [];
 }
+
+public sealed record ImportNetscapeCookiesRequest
+{
+    public string CookiesText { get; init; } = string.Empty;
+    public string? SiteKey { get; init; }
+    public string? UserAgent { get; init; }
+    public int? RetainHours { get; init; }
+}
+
+public sealed record ImportNetscapeCookiesResultDto(
+    IReadOnlyList<SiteSessionStatusV2Dto> Imported,
+    int ParsedLines,
+    int IgnoredLines);
 
 public sealed record RedactedSiteSessionDto
 {
@@ -128,7 +143,11 @@ public sealed class BatchSessionVaultService
 {
     private const int MaxCookiesPerPush = 25;
     private const int MaxSerializedCookieBytes = 16 * 1024;
+    private const int MaxNetscapeTextBytes = 64 * 1024;
     private const int MaxUserAgentLength = 512;
+    private const int MinRetainHours = 1;
+    private const int MaxRetainHours = 720;
+    private const int DefaultNetscapeRetainHours = 168;
     private static readonly TimeSpan DefaultRetention = TimeSpan.FromHours(24);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -261,6 +280,167 @@ public sealed class BatchSessionVaultService
         return await PushV2CoreAsync(ownerScope, request, ct);
     }
 
+    public async Task<(bool Ok, string? Code, string? Error, ImportNetscapeCookiesResultDto? Result)> ImportNetscapeAsync(
+        string ownerScope,
+        ImportNetscapeCookiesRequest request,
+        CancellationToken ct = default)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.CookiesText))
+            return (false, "NO_COOKIES_PROVIDED", "Paste or upload a Netscape cookies.txt export.", null);
+
+        if (Encoding.UTF8.GetByteCount(request.CookiesText) > MaxNetscapeTextBytes)
+            return (false, "PAYLOAD_TOO_LARGE", "cookiesText exceeds maximum allowed size (64 KiB).", null);
+
+        var retainHours = request.RetainHours ?? DefaultNetscapeRetainHours;
+        if (retainHours < MinRetainHours || retainHours > MaxRetainHours)
+            return (false, "INVALID_RETENTION", $"retainHours must be between {MinRetainHours} and {MaxRetainHours}.", null);
+
+        var targetSiteKeys = new List<string>();
+        if (!string.IsNullOrWhiteSpace(request.SiteKey))
+        {
+            var singlePolicy = SitePolicyRegistry.TryGetBySiteKey(request.SiteKey.Trim());
+            if (singlePolicy == null)
+                return (false, "UNSUPPORTED_SITE", $"Unsupported siteKey '{request.SiteKey}'.", null);
+            targetSiteKeys.Add(singlePolicy.SiteKey);
+        }
+        else
+        {
+            targetSiteKeys.AddRange(SitePolicyRegistry.SupportedSiteKeys);
+        }
+
+        var now = _clock();
+        var imported = new List<SiteSessionStatusV2Dto>();
+        var totalParsedLines = 0;
+        var totalMatchedCookies = 0;
+        var countedLines = false;
+
+        foreach (var siteKey in targetSiteKeys)
+        {
+            var policy = SitePolicyRegistry.TryGetBySiteKey(siteKey);
+            if (policy == null) continue;
+
+            var (cookies, parsedLines, _) = ParseNetscapeCookiesForPolicy(request.CookiesText, policy, now);
+            if (!countedLines)
+            {
+                totalParsedLines = parsedLines;
+                countedLines = true;
+            }
+            if (cookies.Count == 0) continue;
+
+            totalMatchedCookies += cookies.Count;
+            var pushReq = new PushSiteSessionV2Request
+            {
+                ProtocolVersion = 2,
+                SiteKey = policy.SiteKey,
+                UserAgent = request.UserAgent,
+                RetainHours = retainHours,
+                Cookies = cookies
+            };
+
+            var (ok, code, error, status) = await PushV2CoreAsync(ownerScope, pushReq, ct);
+            if (!ok)
+            {
+                if (!string.IsNullOrWhiteSpace(request.SiteKey))
+                    return (false, code ?? "IMPORT_FAILED", error ?? "Failed to import cookies.", null);
+                continue;
+            }
+            if (status != null)
+                imported.Add(status);
+        }
+
+        if (imported.Count == 0)
+        {
+            var scopeLabel = string.IsNullOrWhiteSpace(request.SiteKey)
+                ? "any supported site"
+                : $"'{request.SiteKey.Trim()}'";
+            return (false, "NO_WANTED_COOKIES",
+                $"No valid non-expired session or consent cookies matched {scopeLabel}.", null);
+        }
+
+        var ignoredLines = Math.Max(0, totalParsedLines - totalMatchedCookies);
+        return (true, null, null, new ImportNetscapeCookiesResultDto(imported, totalParsedLines, ignoredLines));
+    }
+
+    internal static (List<IncomingSiteCookieV2Dto> Cookies, int ParsedLines, int IgnoredLines) ParseNetscapeCookiesForPolicy(
+        string text,
+        SitePolicy policy,
+        DateTimeOffset now)
+    {
+        var deduped = new Dictionary<string, IncomingSiteCookieV2Dto>(StringComparer.Ordinal);
+        var parsedLines = 0;
+
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.Trim('\r', ' ');
+            if (string.IsNullOrEmpty(line))
+                continue;
+
+            var httpOnly = false;
+            if (line.StartsWith("#HttpOnly_", StringComparison.Ordinal))
+            {
+                httpOnly = true;
+                line = line["#HttpOnly_".Length..];
+            }
+            else if (line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            var cols = line.Split('\t');
+            if (cols.Length < 7)
+                continue;
+
+            parsedLines++;
+            var rawDomain = cols[0].Trim();
+            var hostOnly = !rawDomain.StartsWith('.');
+            var rawPath = cols[2].Trim();
+            var secure = cols[3].Trim().Equals("TRUE", StringComparison.OrdinalIgnoreCase);
+            var rawExpiry = cols[4].Trim();
+            var name = cols[5].Trim();
+            var value = cols[6];
+
+            if (string.IsNullOrEmpty(name) || !PolicyMatch.Wanted(policy, name))
+                continue;
+
+            string normalizedDomain;
+            string validatedPath;
+            long? expiresAt = null;
+            try
+            {
+                CookieValidation.ValidateAtom(name, value);
+                normalizedDomain = CookieValidation.ValidateAndNormalizeDomain(rawDomain, hostOnly, policy.AllowedCookieDomains);
+                validatedPath = CookieValidation.ValidatePath(rawPath);
+                if (long.TryParse(rawExpiry, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedExp) && parsedExp > 0)
+                {
+                    var expDto = CookieValidation.ParseExpiry(parsedExp);
+                    if (expDto.HasValue && expDto.Value <= now)
+                        continue;
+                    expiresAt = parsedExp;
+                }
+            }
+            catch (ArgumentException)
+            {
+                continue;
+            }
+
+            var key = $"{normalizedDomain}\t{validatedPath}\t{name}";
+            deduped[key] = new IncomingSiteCookieV2Dto
+            {
+                Name = name,
+                Value = value,
+                Domain = normalizedDomain,
+                Path = validatedPath,
+                HostOnly = hostOnly,
+                Secure = secure,
+                HttpOnly = httpOnly,
+                ExpiresAt = expiresAt
+            };
+        }
+
+        var list = deduped.Values.Take(MaxCookiesPerPush).ToList();
+        return (list, parsedLines, Math.Max(0, parsedLines - list.Count));
+    }
+
     private async Task<(bool Ok, string? Code, string? Error, SiteSessionStatusV2Dto? Status)> PushV2CoreAsync(
         string ownerScope,
         PushSiteSessionV2Request request,
@@ -268,12 +448,29 @@ public sealed class BatchSessionVaultService
     {
         var policy = SitePolicyRegistry.TryGetBySiteKey(request.SiteKey);
         if (policy == null)
-            return (false, "UNSUPPORTED_SITE", "Unsupported siteKey. Only the 8 configured downloader sites are allowed.", null);
+            return (false, "UNSUPPORTED_SITE", "Unsupported siteKey. Only the configured downloader sites are allowed.", null);
 
-        if (request.Cookies == null || request.Cookies.Count == 0)
+        var retention = DefaultRetention;
+        if (request.RetainHours.HasValue)
+        {
+            if (request.RetainHours.Value < MinRetainHours || request.RetainHours.Value > MaxRetainHours)
+                return (false, "INVALID_RETENTION", $"retainHours must be between {MinRetainHours} and {MaxRetainHours}.", null);
+            retention = TimeSpan.FromHours(request.RetainHours.Value);
+        }
+
+        IReadOnlyList<IncomingSiteCookieV2Dto> incomingCookies = request.Cookies ?? [];
+        if (incomingCookies.Count == 0 && !string.IsNullOrWhiteSpace(request.CookiesText))
+        {
+            if (Encoding.UTF8.GetByteCount(request.CookiesText) > MaxNetscapeTextBytes)
+                return (false, "PAYLOAD_TOO_LARGE", "cookiesText exceeds maximum allowed size (64 KiB).", null);
+            var (parsed, _, _) = ParseNetscapeCookiesForPolicy(request.CookiesText, policy, _clock());
+            incomingCookies = parsed;
+        }
+
+        if (incomingCookies.Count == 0)
             return (false, "NO_COOKIES_PROVIDED", "No cookies provided.", null);
 
-        if (request.Cookies.Count > MaxCookiesPerPush)
+        if (incomingCookies.Count > MaxCookiesPerPush)
             return (false, "TOO_MANY_COOKIES", $"Too many cookies (max {MaxCookiesPerPush}).", null);
 
         string? userAgent = null;
@@ -289,7 +486,7 @@ public sealed class BatchSessionVaultService
         var accepted = new List<SiteCookie>();
         var totalBytes = 0;
 
-        foreach (var raw in request.Cookies)
+        foreach (var raw in incomingCookies)
         {
             var name = raw.Name?.Trim() ?? string.Empty;
             var value = raw.Value ?? string.Empty;
@@ -377,7 +574,7 @@ public sealed class BatchSessionVaultService
                 SessionId = Guid.NewGuid().ToString("N")[..12],
                 Revision = nextRev,
                 CapturedAt = now,
-                RetainUntil = now + DefaultRetention,
+                RetainUntil = now + retention,
                 UserAgent = userAgent,
                 VerificationState = "UNVERIFIED",
                 LastValidatedAt = null,
