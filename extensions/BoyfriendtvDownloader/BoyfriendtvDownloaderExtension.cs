@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -27,27 +28,54 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         @"/(?:videos|embed)/(?<id>\d+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex MediaDefinitionsRegex = new(
-        @"(?is)mediaDefinitions\s*[:=]\s*(?<json>\[.*?\])\s*[,;]",
+    private static readonly Regex MediaDefinitionsStartRegex = new(
+        @"(?is)\bmediaDefinitions\s*[:=]\s*(?=\[)",
         RegexOptions.Compiled);
 
-    private static readonly Regex FlashvarsRegex = new(
-        @"(?is)flashvars_\d+\s*=\s*(?<json>\{.*?\});",
+    private static readonly Regex FlashvarsStartRegex = new(
+        @"(?is)\bflashvars_\d+\s*=\s*(?=\{)",
         RegexOptions.Compiled);
 
-    private static readonly Regex PlayerConfigSourcesRegex = new(
-        @"(?is)sources\s*:\s*(?<json>\{[^{}]*\})",
+    private static readonly Regex PlayerConfigSourcesStartRegex = new(
+        @"(?is)\bsources\s*:\s*(?=[\{\[])",
+        RegexOptions.Compiled);
+
+    private static readonly Regex JsonLdScriptRegex = new(
+        @"(?is)<script\b[^>]*type\s*=\s*['""]application/ld\+json['""][^>]*>(?<json>.*?)</script>",
         RegexOptions.Compiled);
 
     private static readonly Regex VideoUrlPropertyRegex = new(
         @"(?is)""videoUrl""\s*:\s*""(?<url>[^""]+)""",
         RegexOptions.Compiled);
 
+    private static readonly Regex PreviewOrTrailerUrlRegex = new(
+        @"(?i)(?:^|[/_.-])(?:preview|trailer|thumb|teaser)(?:[/_.-]|$)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex HlsResolutionRegex = new(
+        @"RESOLUTION\s*=\s*(?<w>\d+)x(?<h>\d+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex HlsBandwidthRegex = new(
+        @"BANDWIDTH\s*=\s*(?<bw>\d+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex HlsNameRegex = new(
+        @"NAME\s*=\s*""(?<name>[^""]+)""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex FfmpegTimeRegex = new(
+        @"time=(?<hours>\d{2}):(?<mins>\d{2}):(?<secs>\d{2}(?:\.\d+)?)",
+        RegexOptions.Compiled);
+
     private static readonly Regex TitleSuffixRegex = new(
         @"\s*(?:\||-)\s*BoyFriendTV(?:\.com)?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ResolvedMediaPage Page, DateTime Expiry)> _pageCache =
+    private const int MaxConcurrentHlsSegments = 6;
+    private static readonly ConcurrentDictionary<string, bool> FfmpegAvailabilityCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ConcurrentDictionary<string, (ResolvedMediaPage Page, DateTime Expiry)> _pageCache =
         new(StringComparer.OrdinalIgnoreCase);
 
     private readonly BoyfriendtvAuthHelper _auth = new();
@@ -123,12 +151,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             ?? throw new InvalidOperationException($"Could not resolve a suitable video stream for {request.Url}");
 
         var isHls = selectedStream.Format.Equals("hls", StringComparison.OrdinalIgnoreCase)
-            || selectedStream.VideoUrl.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)
-            || selectedStream.VideoUrl.Contains("/media=hls", StringComparison.OrdinalIgnoreCase);
-
-        var extension = isHls ? ".mp4" : DownloaderUtilities.EnsureExtensionFromUrl(selectedStream.VideoUrl, ".mp4");
-        var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
-        var localFileName = "downloaded" + extension;
+            || IsHlsUrl(selectedStream.VideoUrl);
 
         var downloadHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -141,25 +164,32 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         if (isHls)
         {
             Directory.CreateDirectory(host.TempDirectory);
-            var destinationPath = Path.Combine(host.TempDirectory, localFileName);
-            localPath = await DownloadHlsWithFfmpegAsync(
+            localPath = await DownloadHlsAsync(
+                client,
                 selectedStream.VideoUrl,
-                destinationPath,
                 pageInfo.PageUrl,
+                request.QualityId,
+                request.MaxHeight,
                 downloadHeaders,
                 host,
                 ct);
         }
         else
         {
+            var directExtension = DownloaderUtilities.EnsureExtensionFromUrl(selectedStream.VideoUrl, ".mp4");
             localPath = await DownloaderUtilities.DownloadToTempFileAsync(
                 client,
                 selectedStream.VideoUrl,
                 host,
-                localFileName,
+                "downloaded" + directExtension,
                 ct,
                 headers: downloadHeaders);
         }
+
+        var finalExtension = Path.GetExtension(localPath);
+        if (string.IsNullOrWhiteSpace(finalExtension))
+            finalExtension = ".mp4";
+        var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + finalExtension;
 
         var codeMatch = VideoIdRegex.Match(request.Url);
         var code = codeMatch.Success ? codeMatch.Groups["id"].Value : null;
@@ -270,12 +300,13 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             html, structured.PerformerNames, structured.TagNames, DownloaderUtilities.CleanHtmlFragment);
 
         var streams = ExtractMediaStreams(html, pageUrl);
-        if (streams.Count == 0)
+        if (!HasProgressiveMp4(streams))
         {
             var fallbackUrl = ExtractFallbackMediaUrl(html, pageUrl);
             if (!string.IsNullOrWhiteSpace(fallbackUrl))
             {
-                streams.Add(new MediaStream(fallbackUrl, "default", "mp4", null, true));
+                var format = IsHlsUrl(fallbackUrl) ? "hls" : "mp4";
+                AddStreamIfNew(streams, new MediaStream(fallbackUrl, "default", format, null, true));
             }
         }
 
@@ -303,59 +334,223 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
     {
         var streams = new List<MediaStream>();
 
-        // 1. Try mediaDefinitions JSON array
-        var mediaDefMatch = MediaDefinitionsRegex.Match(html);
-        if (mediaDefMatch.Success)
+        // 1. Try mediaDefinitions JSON array (balanced brackets handle nested arrays/objects)
+        foreach (Match mediaDefMatch in MediaDefinitionsStartRegex.Matches(html))
         {
-            ParseMediaDefinitionsJson(mediaDefMatch.Groups["json"].Value, pageUrl, streams);
+            var json = ExtractBalancedJson(html, mediaDefMatch.Index + mediaDefMatch.Length);
+            if (!string.IsNullOrEmpty(json))
+                ParseMediaDefinitionsJson(json, pageUrl, streams);
         }
 
         // 2. Try flashvars JSON object
-        if (streams.Count == 0)
+        foreach (Match flashvarsMatch in FlashvarsStartRegex.Matches(html))
         {
-            var flashvarsMatch = FlashvarsRegex.Match(html);
-            if (flashvarsMatch.Success)
+            var json = ExtractBalancedJson(html, flashvarsMatch.Index + flashvarsMatch.Length);
+            if (string.IsNullOrEmpty(json))
+                continue;
+
+            try
             {
-                try
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("mediaDefinitions", out var definitionsElem)
+                    && definitionsElem.ValueKind == JsonValueKind.Array)
                 {
-                    using var doc = JsonDocument.Parse(flashvarsMatch.Groups["json"].Value);
-                    if (doc.RootElement.TryGetProperty("mediaDefinitions", out var definitionsElem)
-                        && definitionsElem.ValueKind == JsonValueKind.Array)
-                    {
-                        ParseMediaDefinitionsArray(definitionsElem, pageUrl, streams);
-                    }
+                    ParseMediaDefinitionsArray(definitionsElem, pageUrl, streams);
                 }
-                catch (JsonException)
-                {
-                    // Ignore malformed flashvars JSON
-                }
+            }
+            catch (JsonException)
+            {
+                // Ignore malformed flashvars JSON
             }
         }
 
-        // 3. Try playerConfig.sources object (e.g. {"hlsAuto": "https://cdn.boyfriend.tv/..."} or {"mp4": ...})
-        if (streams.Count == 0)
+        // 3. Try playerConfig.sources object or array (flat or nested quality maps)
+        foreach (Match sourcesMatch in PlayerConfigSourcesStartRegex.Matches(html))
         {
-            foreach (Match sourcesMatch in PlayerConfigSourcesRegex.Matches(html))
-            {
-                ParsePlayerConfigSourcesJson(sourcesMatch.Groups["json"].Value, pageUrl, streams);
-            }
+            var json = ExtractBalancedJson(html, sourcesMatch.Index + sourcesMatch.Length);
+            if (!string.IsNullOrEmpty(json))
+                ParsePlayerConfigSourcesJson(json, pageUrl, streams);
         }
 
-        // 4. Fallback: videoUrl regex property matches
-        if (streams.Count == 0)
+        // 4. Check JSON-LD VideoObject.contentUrl if we haven't found a progressive MP4 yet
+        if (!HasProgressiveMp4(streams))
+        {
+            ExtractJsonLdContentUrls(html, pageUrl, streams);
+        }
+
+        // 5. Fallback: videoUrl regex property matches (continue scanning if only HLS found so far)
+        if (!HasProgressiveMp4(streams))
         {
             foreach (Match match in VideoUrlPropertyRegex.Matches(html))
             {
                 var raw = match.Groups["url"].Value.Replace(@"\/", "/");
                 var normalized = NormalizeMediaUrl(raw, pageUrl);
-                if (!string.IsNullOrWhiteSpace(normalized) && streams.All(s => s.VideoUrl != normalized))
-                {
-                    streams.Add(new MediaStream(normalized, "default", "mp4", null, true));
-                }
+                if (string.IsNullOrWhiteSpace(normalized) || IsPreviewOrTrailerUrl(normalized))
+                    continue;
+
+                var format = IsHlsUrl(normalized) ? "hls" : "mp4";
+                AddStreamIfNew(streams, new MediaStream(normalized, "default", format, null, true));
             }
         }
 
         return streams;
+    }
+
+    private static bool HasProgressiveMp4(IReadOnlyList<MediaStream> streams)
+        => streams.Any(s => s.Format.Equals("mp4", StringComparison.OrdinalIgnoreCase) && !IsHlsUrl(s.VideoUrl));
+
+    internal static bool IsHlsUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return false;
+
+        return url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)
+            || url.Contains("/media=hls", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPreviewOrTrailerUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+
+        return PreviewOrTrailerUrlRegex.IsMatch(uri.AbsolutePath);
+    }
+
+    private static int? TryParseHeight(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        var trimmed = value.Trim().TrimEnd('p', 'P');
+        return int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+            ? parsed
+            : null;
+    }
+
+    private static void AddStreamIfNew(List<MediaStream> streams, MediaStream candidate)
+    {
+        if (streams.All(s => !string.Equals(s.VideoUrl, candidate.VideoUrl, StringComparison.OrdinalIgnoreCase)))
+            streams.Add(candidate);
+    }
+
+    /// <summary>
+    /// Extracts a balanced JSON object (<c>{...}</c>) or array (<c>[...]</c>) starting at <paramref name="openIndex"/>,
+    /// properly skipping string literals and escaped characters.
+    /// </summary>
+    internal static string? ExtractBalancedJson(string text, int openIndex)
+    {
+        if (openIndex < 0 || openIndex >= text.Length)
+            return null;
+
+        var open = text[openIndex];
+        var close = open switch
+        {
+            '{' => '}',
+            '[' => ']',
+            _ => '\0'
+        };
+        if (close == '\0')
+            return null;
+
+        var depth = 0;
+        var inString = false;
+        var quoteChar = '\0';
+        var escaped = false;
+
+        for (var i = openIndex; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+                if (ch == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+                if (ch == quoteChar)
+                {
+                    inString = false;
+                }
+                continue;
+            }
+
+            if (ch is '"' or '\'')
+            {
+                inString = true;
+                quoteChar = ch;
+                continue;
+            }
+
+            if (ch == open)
+            {
+                depth++;
+            }
+            else if (ch == close)
+            {
+                depth--;
+                if (depth == 0)
+                    return text.Substring(openIndex, i - openIndex + 1);
+            }
+        }
+
+        return null;
+    }
+
+    private static void ExtractJsonLdContentUrls(string html, string pageUrl, List<MediaStream> streams)
+    {
+        foreach (Match match in JsonLdScriptRegex.Matches(html))
+        {
+            var rawJson = match.Groups["json"].Value.Trim();
+            if (string.IsNullOrEmpty(rawJson))
+                continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(rawJson);
+                InspectJsonLdElementForContentUrl(doc.RootElement, pageUrl, streams);
+            }
+            catch (JsonException)
+            {
+                // Ignore malformed JSON-LD
+            }
+        }
+    }
+
+    private static void InspectJsonLdElementForContentUrl(JsonElement element, string pageUrl, List<MediaStream> streams)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+                InspectJsonLdElementForContentUrl(item, pageUrl, streams);
+            return;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+            return;
+
+        if (element.TryGetProperty("@graph", out var graph))
+            InspectJsonLdElementForContentUrl(graph, pageUrl, streams);
+
+        var isVideoObject = element.TryGetProperty("@type", out var typeProp)
+            && typeProp.ValueKind == JsonValueKind.String
+            && string.Equals(typeProp.GetString(), "VideoObject", StringComparison.OrdinalIgnoreCase);
+
+        if (isVideoObject
+            && element.TryGetProperty("contentUrl", out var contentUrlProp)
+            && contentUrlProp.ValueKind == JsonValueKind.String)
+        {
+            var normalized = NormalizeMediaUrl(contentUrlProp.GetString(), pageUrl);
+            if (!string.IsNullOrWhiteSpace(normalized) && !IsPreviewOrTrailerUrl(normalized))
+            {
+                var format = IsHlsUrl(normalized) ? "hls" : "mp4";
+                AddStreamIfNew(streams, new MediaStream(normalized, "default", format, null, false));
+            }
+        }
     }
 
     private static void ParsePlayerConfigSourcesJson(string json, string pageUrl, List<MediaStream> streams)
@@ -363,36 +558,108 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-                return;
-
-            foreach (var prop in doc.RootElement.EnumerateObject())
-            {
-                if (prop.Value.ValueKind != JsonValueKind.String)
-                    continue;
-
-                var normalizedUrl = NormalizeMediaUrl(prop.Value.GetString(), pageUrl);
-                if (string.IsNullOrWhiteSpace(normalizedUrl) || streams.Any(s => s.VideoUrl == normalizedUrl))
-                    continue;
-
-                var key = prop.Name;
-                var isHls = key.Contains("hls", StringComparison.OrdinalIgnoreCase)
-                    || normalizedUrl.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)
-                    || normalizedUrl.Contains("/media=hls", StringComparison.OrdinalIgnoreCase);
-
-                int? height = int.TryParse(key.TrimEnd('p', 'P'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
-                    ? parsed
-                    : null;
-
-                var format = isHls ? "hls" : "mp4";
-                var qualityId = height != null ? height.Value.ToString(CultureInfo.InvariantCulture) : key;
-                streams.Add(new MediaStream(normalizedUrl, qualityId, format, height, key.Equals("hlsAuto", StringComparison.OrdinalIgnoreCase)));
-            }
+            ParsePlayerConfigSourcesElement(doc.RootElement, pageUrl, streams, parentKey: null);
         }
         catch (JsonException)
         {
             // Ignore malformed sources JSON
         }
+    }
+
+    private static void ParsePlayerConfigSourcesElement(
+        JsonElement element,
+        string pageUrl,
+        List<MediaStream> streams,
+        string? parentKey)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                {
+                    string? url = null;
+                    if (item.TryGetProperty("src", out var srcProp) && srcProp.ValueKind == JsonValueKind.String)
+                        url = srcProp.GetString();
+                    else if (item.TryGetProperty("url", out var urlProp) && urlProp.ValueKind == JsonValueKind.String)
+                        url = urlProp.GetString();
+                    else if (item.TryGetProperty("file", out var fileProp) && fileProp.ValueKind == JsonValueKind.String)
+                        url = fileProp.GetString();
+                    else if (item.TryGetProperty("videoUrl", out var vUrlProp) && vUrlProp.ValueKind == JsonValueKind.String)
+                        url = vUrlProp.GetString();
+
+                    if (string.IsNullOrWhiteSpace(url))
+                        continue;
+
+                    var normalizedUrl = NormalizeMediaUrl(url, pageUrl);
+                    if (string.IsNullOrWhiteSpace(normalizedUrl) || IsPreviewOrTrailerUrl(normalizedUrl))
+                        continue;
+
+                    string? label = null;
+                    if (item.TryGetProperty("label", out var labelProp) && labelProp.ValueKind == JsonValueKind.String)
+                        label = labelProp.GetString();
+                    else if (item.TryGetProperty("quality", out var qProp) && qProp.ValueKind == JsonValueKind.String)
+                        label = qProp.GetString();
+                    else if (item.TryGetProperty("res", out var resProp) && resProp.ValueKind == JsonValueKind.Number && resProp.TryGetInt32(out var resNum))
+                        label = resNum.ToString(CultureInfo.InvariantCulture);
+
+                    string? type = item.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String
+                        ? typeProp.GetString()
+                        : null;
+
+                    var isHls = (type != null && (type.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) || type.Contains("hls", StringComparison.OrdinalIgnoreCase)))
+                        || (parentKey != null && parentKey.Contains("hls", StringComparison.OrdinalIgnoreCase))
+                        || IsHlsUrl(normalizedUrl);
+
+                    var height = TryParseHeight(label);
+                    var format = isHls ? "hls" : "mp4";
+                    var qualityId = height != null ? height.Value.ToString(CultureInfo.InvariantCulture) : (label ?? parentKey ?? "default");
+                    AddStreamIfNew(streams, new MediaStream(normalizedUrl, qualityId, format, height, false));
+                }
+                else if (item.ValueKind == JsonValueKind.String)
+                {
+                    AddSourceStringCandidate(parentKey ?? "default", item.GetString(), pageUrl, streams);
+                }
+            }
+            return;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+            return;
+
+        foreach (var prop in element.EnumerateObject())
+        {
+            if (prop.Value.ValueKind == JsonValueKind.String)
+            {
+                var effectiveKey = string.IsNullOrWhiteSpace(parentKey) ? prop.Name : $"{parentKey}:{prop.Name}";
+                AddSourceStringCandidate(prop.Name, prop.Value.GetString(), pageUrl, streams, effectiveKey);
+            }
+            else if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            {
+                ParsePlayerConfigSourcesElement(prop.Value, pageUrl, streams, prop.Name);
+            }
+        }
+    }
+
+    private static void AddSourceStringCandidate(
+        string key,
+        string? rawUrl,
+        string pageUrl,
+        List<MediaStream> streams,
+        string? contextKey = null)
+    {
+        var normalizedUrl = NormalizeMediaUrl(rawUrl, pageUrl);
+        if (string.IsNullOrWhiteSpace(normalizedUrl) || IsPreviewOrTrailerUrl(normalizedUrl))
+            return;
+
+        var hintKey = contextKey ?? key;
+        var isHls = hintKey.Contains("hls", StringComparison.OrdinalIgnoreCase)
+            || IsHlsUrl(normalizedUrl);
+
+        var height = TryParseHeight(key);
+        var format = isHls ? "hls" : "mp4";
+        var qualityId = height != null ? height.Value.ToString(CultureInfo.InvariantCulture) : key;
+        AddStreamIfNew(streams, new MediaStream(normalizedUrl, qualityId, format, height, key.Equals("hlsAuto", StringComparison.OrdinalIgnoreCase)));
     }
 
     private static void ParseMediaDefinitionsJson(string json, string pageUrl, List<MediaStream> streams)
@@ -450,16 +717,16 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                 }
             }
 
-            if (height == null && int.TryParse(quality, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedHeight))
-                height = parsedHeight;
+            if (height == null)
+                height = TryParseHeight(quality);
 
             var isDefault = item.TryGetProperty("defaultQuality", out var defProp)
                 && defProp.ValueKind is JsonValueKind.True;
 
-            var streamFormat = format ?? (normalizedUrl.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ? "hls" : "mp4");
+            var streamFormat = format ?? (IsHlsUrl(normalizedUrl) ? "hls" : "mp4");
             var qualityId = quality ?? (height != null ? $"{height}p" : "default");
 
-            streams.Add(new MediaStream(normalizedUrl, qualityId, streamFormat, height, isDefault));
+            AddStreamIfNew(streams, new MediaStream(normalizedUrl, qualityId, streamFormat, height, isDefault));
         }
     }
 
@@ -488,14 +755,24 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
     internal static string? ExtractFallbackMediaUrl(string html, string pageUrl)
     {
-        var candidate = DownloaderUtilities.ExtractMetaContent(html, "og:video:secure_url")
-            ?? DownloaderUtilities.ExtractMetaContent(html, "og:video:url")
-            ?? DownloaderUtilities.ExtractMetaContent(html, "og:video")
-            ?? DownloaderUtilities.ExtractFirstRawMatch(html, @"(?is)<video[^>]+src\s*=\s*['""]([^'""]+)['""]")
-            ?? DownloaderUtilities.ExtractFirstRawMatch(html, @"(?is)<source[^>]+src\s*=\s*['""]([^'""]+)['""]")
-            ?? DownloaderUtilities.ExtractFirstRawMatch(html, @"(?is)(https?://[^'""<>\s]+\.(?:mp4|m4v)(?:\?[^'""<>\s]*)?)");
+        var candidates = new[]
+        {
+            DownloaderUtilities.ExtractMetaContent(html, "og:video:secure_url"),
+            DownloaderUtilities.ExtractMetaContent(html, "og:video:url"),
+            DownloaderUtilities.ExtractMetaContent(html, "og:video"),
+            DownloaderUtilities.ExtractFirstRawMatch(html, @"(?is)<video[^>]+src\s*=\s*['""]([^'""]+)['""]"),
+            DownloaderUtilities.ExtractFirstRawMatch(html, @"(?is)<source[^>]+src\s*=\s*['""]([^'""]+)['""]"),
+            DownloaderUtilities.ExtractFirstRawMatch(html, @"(?is)(https?://[^'""<>\s]+\.(?:mp4|m4v)(?:\?[^'""<>\s]*)?)")
+        };
 
-        return NormalizeMediaUrl(candidate, pageUrl);
+        foreach (var raw in candidates)
+        {
+            var normalized = NormalizeMediaUrl(raw, pageUrl);
+            if (!string.IsNullOrWhiteSpace(normalized) && !IsPreviewOrTrailerUrl(normalized))
+                return normalized;
+        }
+
+        return null;
     }
 
     internal static MediaStream? SelectStream(IReadOnlyList<MediaStream> streams, string? requestedQualityId, int? maxHeight)
@@ -503,10 +780,16 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         if (streams.Count == 0)
             return null;
 
-        // 1. Exact quality ID match if requested
+        // 1. Exact quality ID match if requested (prefer MP4 if multiple formats share the same qualityId)
         if (!string.IsNullOrWhiteSpace(requestedQualityId))
         {
-            var match = streams.FirstOrDefault(s => string.Equals(s.QualityId, requestedQualityId, StringComparison.OrdinalIgnoreCase));
+            var requestedHeight = TryParseHeight(requestedQualityId);
+            var match = streams
+                .Where(s => string.Equals(s.QualityId, requestedQualityId, StringComparison.OrdinalIgnoreCase)
+                    || (requestedHeight != null && s.Height == requestedHeight))
+                .OrderByDescending(s => s.Format.Equals("mp4", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(s => s.IsDefault)
+                .FirstOrDefault();
             if (match != null)
                 return match;
         }
@@ -525,14 +808,498 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             .OrderByDescending(s => s.Format.Equals("mp4", StringComparison.OrdinalIgnoreCase))
             .ThenByDescending(s => s.Height ?? 0)
             .ThenByDescending(s => s.IsDefault)
-            .FirstOrDefault(s => s.Format.Equals("mp4", StringComparison.OrdinalIgnoreCase))
-            ?? candidates.FirstOrDefault();
+            .FirstOrDefault();
+    }
+
+    private async Task<string> DownloadHlsAsync(
+        HttpClient client,
+        string hlsUrl,
+        string pageUrl,
+        string? requestedQualityId,
+        int? maxHeight,
+        IReadOnlyDictionary<string, string> headers,
+        IDownloaderHost host,
+        CancellationToken ct)
+    {
+        var requestHeaders = BuildCdnHeaders(pageUrl, headers);
+        host.ReportProgress(8.0, "Inspecting BoyfriendTV stream manifest...");
+
+        var activePlaylistUrl = hlsUrl;
+        string playlistText;
+
+        using (var initialReq = CreateCdnRequest(hlsUrl, requestHeaders))
+        using (var initialResp = await client.SendAsync(initialReq, HttpCompletionOption.ResponseHeadersRead, ct))
+        {
+            initialResp.EnsureSuccessStatusCode();
+            var contentType = initialResp.Content.Headers.ContentType?.MediaType;
+            var contentLength = initialResp.Content.Headers.ContentLength;
+            await using var respStream = await initialResp.Content.ReadAsStreamAsync(ct);
+
+            var peekBuffer = new byte[512];
+            var peekRead = await ReadPrefixAsync(respStream, peekBuffer, ct);
+
+            if (IsDirectVideoResponse(contentType, peekBuffer.AsSpan(0, peekRead)))
+            {
+                var mp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
+                await StreamDirectVideoAsync(respStream, peekBuffer, peekRead, contentLength, mp4Path, host, ct);
+                return mp4Path;
+            }
+
+            using var ms = new MemoryStream(Math.Max(peekRead, 4096));
+            if (peekRead > 0)
+                ms.Write(peekBuffer, 0, peekRead);
+            await respStream.CopyToAsync(ms, ct);
+            playlistText = Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        if (playlistText.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
+        {
+            var variants = ParseHlsVariants(playlistText, activePlaylistUrl);
+            var bestVariant = SelectHlsVariant(variants, requestedQualityId, maxHeight);
+            if (bestVariant != null)
+            {
+                activePlaylistUrl = bestVariant.Url;
+                playlistText = await FetchCdnTextAsync(client, activePlaylistUrl, requestHeaders, ct);
+            }
+        }
+
+        var mediaPlaylist = ParseHlsMediaPlaylist(playlistText, activePlaylistUrl);
+        if (mediaPlaylist.SegmentUrls.Count > 0 && !mediaPlaylist.RequiresFfmpegDemux)
+        {
+            var tsPath = Path.Combine(host.TempDirectory, "downloaded.ts");
+            return await DownloadHlsSegmentsConcurrentAsync(
+                client,
+                mediaPlaylist.SegmentUrls,
+                tsPath,
+                requestHeaders,
+                host,
+                ct);
+        }
+
+        var fallbackMp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
+        return await DownloadHlsWithFfmpegAsync(
+            activePlaylistUrl,
+            fallbackMp4Path,
+            pageUrl,
+            mediaPlaylist.TotalDurationSeconds,
+            headers,
+            host,
+            ct);
+    }
+
+    internal static bool IsDirectVideoResponse(string? contentType, ReadOnlySpan<byte> prefix)
+    {
+        if (!string.IsNullOrWhiteSpace(contentType))
+        {
+            if (contentType.Equals("video/mp4", StringComparison.OrdinalIgnoreCase)
+                || contentType.Equals("video/quicktime", StringComparison.OrdinalIgnoreCase)
+                || contentType.Equals("video/x-m4v", StringComparison.OrdinalIgnoreCase)
+                || contentType.Equals("video/webm", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (prefix.Length >= 8)
+        {
+            var looksLikeM3u8 = prefix[0] == (byte)'#'
+                && prefix[1] == (byte)'E'
+                && prefix[2] == (byte)'X'
+                && prefix[3] == (byte)'T';
+            var hasFtyp = prefix[4] == (byte)'f'
+                && prefix[5] == (byte)'t'
+                && prefix[6] == (byte)'y'
+                && prefix[7] == (byte)'p';
+            if (!looksLikeM3u8 && hasFtyp)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<int> ReadPrefixAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), ct);
+            if (read == 0)
+                break;
+            total += read;
+        }
+        return total;
+    }
+
+    private static async Task StreamDirectVideoAsync(
+        Stream source,
+        byte[] prefix,
+        int prefixLength,
+        long? totalBytes,
+        string destinationPath,
+        IDownloaderHost host,
+        CancellationToken ct)
+    {
+        if (File.Exists(destinationPath))
+            File.Delete(destinationPath);
+
+        host.ReportProgress(10.0, "Downloading BoyfriendTV direct video...");
+        await using var output = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        if (prefixLength > 0)
+            await output.WriteAsync(prefix.AsMemory(0, prefixLength), ct);
+
+        var copyBuffer = new byte[81920];
+        long downloaded = prefixLength;
+        var lastReportedPct = 10.0;
+
+        int read;
+        while ((read = await source.ReadAsync(copyBuffer, ct)) > 0)
+        {
+            await output.WriteAsync(copyBuffer.AsMemory(0, read), ct);
+            downloaded += read;
+
+            if (totalBytes is > 0)
+            {
+                var pct = 10.0 + (82.0 * Math.Clamp(downloaded / (double)totalBytes.Value, 0.0, 1.0));
+                if (pct - lastReportedPct >= 1.0)
+                {
+                    lastReportedPct = pct;
+                    host.ReportProgress(pct, $"Downloading BoyfriendTV video ({downloaded / 1048576.0:F1} MB)...");
+                }
+            }
+        }
+    }
+
+    internal static List<HlsVariant> ParseHlsVariants(string masterPlaylist, string baseUrl)
+    {
+        var variants = new List<HlsVariant>();
+        if (string.IsNullOrWhiteSpace(masterPlaylist) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
+            return variants;
+
+        var lines = masterPlaylist.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (!line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            int? height = null;
+            var resMatch = HlsResolutionRegex.Match(line);
+            if (resMatch.Success && int.TryParse(resMatch.Groups["h"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedH))
+                height = parsedH;
+
+            long? bandwidth = null;
+            var bwMatch = HlsBandwidthRegex.Match(line);
+            if (bwMatch.Success && long.TryParse(bwMatch.Groups["bw"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedBw))
+                bandwidth = parsedBw;
+
+            var nameMatch = HlsNameRegex.Match(line);
+            var name = nameMatch.Success ? nameMatch.Groups["name"].Value : null;
+
+            string? uriLine = null;
+            for (var j = i + 1; j < lines.Length; j++)
+            {
+                if (lines[j].StartsWith('#'))
+                    continue;
+                uriLine = lines[j];
+                i = j;
+                break;
+            }
+
+            if (!string.IsNullOrWhiteSpace(uriLine) && Uri.TryCreate(baseUri, uriLine, out var resolved))
+                variants.Add(new HlsVariant(resolved.AbsoluteUri, height, bandwidth, name));
+        }
+
+        return variants;
+    }
+
+    internal static HlsVariant? SelectHlsVariant(IReadOnlyList<HlsVariant> variants, string? requestedQualityId, int? maxHeight)
+    {
+        if (variants.Count == 0)
+            return null;
+
+        if (!string.IsNullOrWhiteSpace(requestedQualityId))
+        {
+            var requestedHeight = TryParseHeight(requestedQualityId);
+            var exact = variants
+                .Where(v => (!string.IsNullOrWhiteSpace(v.Name) && string.Equals(v.Name, requestedQualityId, StringComparison.OrdinalIgnoreCase))
+                    || (requestedHeight != null && v.Height == requestedHeight))
+                .OrderByDescending(v => v.Bandwidth ?? 0)
+                .FirstOrDefault();
+            if (exact != null)
+                return exact;
+        }
+
+        var candidates = variants.AsEnumerable();
+        if (maxHeight is > 0)
+        {
+            var withinLimit = candidates.Where(v => v.Height == null || v.Height <= maxHeight.Value).ToList();
+            if (withinLimit.Count > 0)
+                candidates = withinLimit;
+        }
+
+        return candidates
+            .OrderByDescending(v => v.Height ?? 0)
+            .ThenByDescending(v => v.Bandwidth ?? 0)
+            .FirstOrDefault();
+    }
+
+    internal static ParsedHlsMediaPlaylist ParseHlsMediaPlaylist(string mediaPlaylist, string baseUrl)
+    {
+        var segments = new List<string>();
+        double totalDuration = 0;
+        var hasDuration = false;
+        var requiresFfmpeg = false;
+
+        if (string.IsNullOrWhiteSpace(mediaPlaylist) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
+            return new ParsedHlsMediaPlaylist(segments, null, false);
+
+        var lines = mediaPlaylist.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var line in lines)
+        {
+            if (line.StartsWith('#'))
+            {
+                if (line.StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var durPart = line["#EXTINF:".Length..];
+                    var commaIdx = durPart.IndexOf(',');
+                    if (commaIdx >= 0)
+                        durPart = durPart[..commaIdx];
+                    if (double.TryParse(durPart.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var dur) && dur > 0)
+                    {
+                        totalDuration += dur;
+                        hasDuration = true;
+                    }
+                }
+                else if (line.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase)
+                    && !line.Contains("METHOD=NONE", StringComparison.OrdinalIgnoreCase))
+                {
+                    requiresFfmpeg = true;
+                }
+                else if (line.StartsWith("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase)
+                    || line.StartsWith("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase))
+                {
+                    requiresFfmpeg = true;
+                }
+
+                continue;
+            }
+
+            if (Uri.TryCreate(baseUri, line, out var resolved))
+                segments.Add(resolved.AbsoluteUri);
+        }
+
+        return new ParsedHlsMediaPlaylist(segments, hasDuration ? totalDuration : null, requiresFfmpeg);
+    }
+
+    private async Task<string> DownloadHlsSegmentsConcurrentAsync(
+        HttpClient client,
+        IReadOnlyList<string> segmentUrls,
+        string destinationTsPath,
+        IReadOnlyDictionary<string, string> requestHeaders,
+        IDownloaderHost host,
+        CancellationToken ct)
+    {
+        if (File.Exists(destinationTsPath))
+            File.Delete(destinationTsPath);
+
+        host.ReportProgress(10.0, $"Downloading {segmentUrls.Count} BoyfriendTV HLS segments...");
+
+        var total = segmentUrls.Count;
+        var concurrency = Math.Min(MaxConcurrentHlsSegments, total);
+        var maxWindow = concurrency * 2;
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = linkedCts.Token;
+
+        using var downloadSlots = new SemaphoreSlim(concurrency, concurrency);
+        using var windowSlots = new SemaphoreSlim(maxWindow, maxWindow);
+        using var segmentReady = new SemaphoreSlim(0, maxWindow);
+
+        var completedLock = new object();
+        var completed = new Dictionary<int, byte[]>(maxWindow);
+        Exception? workerError = null;
+
+        await using var output = new FileStream(destinationTsPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true);
+
+        var writerTask = Task.Run(async () =>
+        {
+            var nextIndex = 0;
+            while (nextIndex < total)
+            {
+                await segmentReady.WaitAsync(token);
+
+                while (true)
+                {
+                    byte[]? data = null;
+                    lock (completedLock)
+                    {
+                        if (completed.Remove(nextIndex, out var found))
+                            data = found;
+                    }
+
+                    if (data == null)
+                        break;
+
+                    await output.WriteAsync(data, token);
+                    nextIndex++;
+                    windowSlots.Release();
+
+                    var pct = 10.0 + (82.0 * nextIndex / total);
+                    host.ReportProgress(pct, $"Downloaded HLS segment {nextIndex}/{total}");
+                }
+            }
+        }, token);
+
+        var activeTasks = new List<Task>(maxWindow);
+        try
+        {
+            for (var i = 0; i < total; i++)
+            {
+                await windowSlots.WaitAsync(token);
+                var segIndex = i;
+                var segUrl = segmentUrls[segIndex];
+
+                var segTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await downloadSlots.WaitAsync(token);
+                        byte[] bytes;
+                        try
+                        {
+                            bytes = await DownloadHlsSegmentWithRetryAsync(client, segUrl, requestHeaders, token);
+                        }
+                        finally
+                        {
+                            downloadSlots.Release();
+                        }
+
+                        lock (completedLock)
+                        {
+                            completed[segIndex] = bytes;
+                        }
+                        segmentReady.Release();
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                    {
+                        lock (completedLock)
+                        {
+                            workerError ??= ex;
+                        }
+                        await linkedCts.CancelAsync();
+                        throw;
+                    }
+                }, token);
+
+                activeTasks.Add(segTask);
+                if (activeTasks.Count >= maxWindow)
+                    activeTasks.RemoveAll(t => t.IsCompletedSuccessfully);
+            }
+
+            await Task.WhenAll(activeTasks);
+            await writerTask;
+        }
+        catch
+        {
+            await linkedCts.CancelAsync();
+            try { await Task.WhenAll(activeTasks); } catch { /* surface primary exception */ }
+            try { await writerTask; } catch { /* surface primary exception */ }
+
+            if (workerError != null && !ct.IsCancellationRequested)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(workerError).Throw();
+            throw;
+        }
+
+        return destinationTsPath;
+    }
+
+    private static async Task<byte[]> DownloadHlsSegmentWithRetryAsync(
+        HttpClient client,
+        string segmentUrl,
+        IReadOnlyDictionary<string, string> requestHeaders,
+        CancellationToken ct)
+    {
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= 4; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (attempt > 1)
+            {
+                var delayMs = (250 * (1 << (attempt - 1))) + Random.Shared.Next(50, 200);
+                await Task.Delay(delayMs, ct);
+            }
+
+            try
+            {
+                using var req = CreateCdnRequest(segmentUrl, requestHeaders);
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
+                resp.EnsureSuccessStatusCode();
+                return await resp.Content.ReadAsByteArrayAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (attempt < 4)
+            {
+                lastError = ex;
+            }
+        }
+
+        throw new InvalidOperationException($"Failed to download BoyfriendTV HLS segment {segmentUrl}: {lastError?.Message}", lastError);
+    }
+
+    private Dictionary<string, string> BuildCdnHeaders(string pageUrl, IReadOnlyDictionary<string, string> headers)
+    {
+        var userAgent = BoyfriendtvAuthHelper.GetConfiguredUserAgent(
+            _configuration,
+            SafeExtensionId,
+            SafeExtensionName,
+            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
+                ? pushedUa
+                : DownloaderUtilities.DefaultUserAgent);
+
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["User-Agent"] = userAgent,
+            ["Origin"] = BoyfriendtvAuthHelper.GetOrigin(pageUrl),
+            ["Referer"] = pageUrl
+        };
+
+        foreach (var (k, v) in headers)
+        {
+            if (!result.ContainsKey(k))
+                result[k] = v;
+        }
+
+        return result;
+    }
+
+    private static HttpRequestMessage CreateCdnRequest(string url, IReadOnlyDictionary<string, string> headers)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        foreach (var (k, v) in headers)
+            req.Headers.TryAddWithoutValidation(k, v);
+        return req;
+    }
+
+    private static async Task<string> FetchCdnTextAsync(
+        HttpClient client,
+        string url,
+        IReadOnlyDictionary<string, string> headers,
+        CancellationToken ct)
+    {
+        using var req = CreateCdnRequest(url, headers);
+        using var resp = await client.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+        return await resp.Content.ReadAsStringAsync(ct);
     }
 
     private async Task<string> DownloadHlsWithFfmpegAsync(
         string hlsUrl,
         string outputMp4Path,
         string pageUrl,
+        double? totalDurationSeconds,
         IReadOnlyDictionary<string, string> headers,
         IDownloaderHost host,
         CancellationToken ct)
@@ -550,26 +1317,10 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
         host.ReportProgress(12.0, "Streaming and remuxing BoyfriendTV HLS via FFmpeg...");
 
-        var userAgent = BoyfriendtvAuthHelper.GetConfiguredUserAgent(
-            _configuration,
-            SafeExtensionId,
-            SafeExtensionName,
-            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
-                ? pushedUa
-                : DownloaderUtilities.DefaultUserAgent);
-
-        var origin = BoyfriendtvAuthHelper.GetOrigin(pageUrl);
+        var cdnHeaders = BuildCdnHeaders(pageUrl, headers);
         var headerSb = new StringBuilder();
-        headerSb.Append($"User-Agent: {userAgent}\r\n");
-        headerSb.Append($"Origin: {origin}\r\n");
-        headerSb.Append($"Referer: {pageUrl}\r\n");
-        foreach (var (k, v) in headers)
-        {
-            if (!string.Equals(k, "User-Agent", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(k, "Origin", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(k, "Referer", StringComparison.OrdinalIgnoreCase))
-                headerSb.Append($"{k}: {v}\r\n");
-        }
+        foreach (var (k, v) in cdnHeaders)
+            headerSb.Append($"{k}: {v}\r\n");
 
         var psi = new ProcessStartInfo
         {
@@ -580,11 +1331,17 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             RedirectStandardOutput = false
         };
 
+        psi.ArgumentList.Add("-nostdin");
         psi.ArgumentList.Add("-y");
         psi.ArgumentList.Add("-loglevel");
-        psi.ArgumentList.Add("info");
+        psi.ArgumentList.Add("warning");
+        psi.ArgumentList.Add("-stats");
         psi.ArgumentList.Add("-headers");
         psi.ArgumentList.Add(headerSb.ToString());
+        psi.ArgumentList.Add("-http_persistent");
+        psi.ArgumentList.Add("1");
+        psi.ArgumentList.Add("-multiple_requests");
+        psi.ArgumentList.Add("1");
         psi.ArgumentList.Add("-reconnect");
         psi.ArgumentList.Add("1");
         psi.ArgumentList.Add("-reconnect_at_eof");
@@ -594,9 +1351,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         psi.ArgumentList.Add("-reconnect_delay_max");
         psi.ArgumentList.Add("5");
         psi.ArgumentList.Add("-analyzeduration");
-        psi.ArgumentList.Add("20000000");
+        psi.ArgumentList.Add("5000000");
         psi.ArgumentList.Add("-probesize");
-        psi.ArgumentList.Add("20000000");
+        psi.ArgumentList.Add("5000000");
         psi.ArgumentList.Add("-i");
         psi.ArgumentList.Add(hlsUrl);
         psi.ArgumentList.Add("-map");
@@ -627,8 +1384,24 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                     lastStderrLines.Dequeue();
                 lastStderrLines.Enqueue(line);
 
-                if (line.Contains("time=", StringComparison.Ordinal))
-                    host.ReportProgress(50.0, "Remuxing BoyfriendTV HLS stream...");
+                var timeMatch = FfmpegTimeRegex.Match(line);
+                if (timeMatch.Success)
+                {
+                    var h = double.Parse(timeMatch.Groups["hours"].Value, CultureInfo.InvariantCulture);
+                    var m = double.Parse(timeMatch.Groups["mins"].Value, CultureInfo.InvariantCulture);
+                    var s = double.Parse(timeMatch.Groups["secs"].Value, CultureInfo.InvariantCulture);
+                    var currentSecs = (h * 3600) + (m * 60) + s;
+
+                    if (totalDurationSeconds is > 0)
+                    {
+                        var fraction = Math.Clamp(currentSecs / totalDurationSeconds.Value, 0.0, 1.0);
+                        host.ReportProgress(12.0 + (80.0 * fraction), $"Remuxing BoyfriendTV HLS ({currentSecs:F0}s / {totalDurationSeconds.Value:F0}s)...");
+                    }
+                    else
+                    {
+                        host.ReportProgress(50.0, $"Remuxing BoyfriendTV HLS ({currentSecs:F0}s processed)...");
+                    }
+                }
             }
         }, ct);
 
@@ -663,6 +1436,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
     private static bool IsFfmpegAvailable(string ffmpegBinary)
     {
+        if (FfmpegAvailabilityCache.TryGetValue(ffmpegBinary, out var cached) && cached)
+            return true;
+
         try
         {
             using var proc = Process.Start(new ProcessStartInfo
@@ -676,7 +1452,10 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             });
             if (proc == null) return false;
             proc.WaitForExit(3000);
-            return proc.ExitCode == 0;
+            var available = proc.ExitCode == 0;
+            if (available)
+                FfmpegAvailabilityCache[ffmpegBinary] = true;
+            return available;
         }
         catch
         {
@@ -708,6 +1487,17 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         string Format,
         int? Height,
         bool IsDefault);
+
+    internal sealed record HlsVariant(
+        string Url,
+        int? Height,
+        long? Bandwidth,
+        string? Name);
+
+    internal sealed record ParsedHlsMediaPlaylist(
+        List<string> SegmentUrls,
+        double? TotalDurationSeconds,
+        bool RequiresFfmpegDemux);
 
     internal sealed record ResolvedMediaPage(
         string PageUrl,

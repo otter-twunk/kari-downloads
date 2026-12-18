@@ -690,6 +690,206 @@ public sealed class BoyfriendtvDownloaderTests : IDisposable
         Assert.Equal(1, pageHits);
     }
 
+    [Fact]
+    public void ExtractMediaStreams_ParsesNestedPlayerConfigSources_AndPrefersMp4OverHls()
+    {
+        const string html = """
+            <script>
+                var playerConfig = {
+                    sources: {
+                        "hlsAuto": "https:\/\/cdn.boyfriend.tv\/key=abc\/media=hls4A\/_TPL_.mp4",
+                        "mp4": {
+                            "720p": "https:\/\/cdn.boyfriend.tv\/media\/video_720p.mp4",
+                            "1080p": "https:\/\/cdn.boyfriend.tv\/media\/video_1080p.mp4"
+                        }
+                    }
+                };
+            </script>
+            """;
+
+        var streams = BoyfriendtvDownloaderExtension.ExtractMediaStreams(html, CanonicalVideoPageUrl);
+        var selected = BoyfriendtvDownloaderExtension.SelectStream(streams, requestedQualityId: null, maxHeight: null);
+
+        Assert.NotNull(selected);
+        Assert.Equal("mp4", selected.Format);
+        Assert.Equal(1080, selected.Height);
+        Assert.Equal("https://cdn.boyfriend.tv/media/video_1080p.mp4", selected.VideoUrl);
+    }
+
+    [Fact]
+    public void ExtractMediaStreams_ContinuesToJsonLdContentUrl_WhenPlayerConfigOnlyHasHls()
+    {
+        const string html = """
+            <html>
+            <head>
+                <script type="application/ld+json">
+                {
+                    "@context": "https://schema.org",
+                    "@type": "VideoObject",
+                    "name": "Direct MP4 Fallback",
+                    "contentUrl": "https://cdn.boyfriend.tv/media/full_720p.mp4"
+                }
+                </script>
+            </head>
+            <body>
+                <script>
+                    var playerConfig = {
+                        sources: {"hlsAuto": "https:\/\/cdn.boyfriend.tv\/key=abc\/media=hls4A\/_TPL_.mp4"}
+                    };
+                </script>
+            </body>
+            </html>
+            """;
+
+        var streams = BoyfriendtvDownloaderExtension.ExtractMediaStreams(html, CanonicalVideoPageUrl);
+        var selected = BoyfriendtvDownloaderExtension.SelectStream(streams, requestedQualityId: null, maxHeight: null);
+
+        Assert.NotNull(selected);
+        Assert.Equal("mp4", selected.Format);
+        Assert.Equal("https://cdn.boyfriend.tv/media/full_720p.mp4", selected.VideoUrl);
+    }
+
+    [Fact]
+    public void SelectStream_SortsHlsOnlyStreamsByHighestResolution_AndParsesHeightSuffix()
+    {
+        const string html = """
+            <script>
+                var mediaDefinitions = [
+                    {"format": "hls", "quality": "480p", "videoUrl": "https://cdn.boyfriend.tv/480.m3u8"},
+                    {"format": "hls", "quality": "1080p", "videoUrl": "https://cdn.boyfriend.tv/1080.m3u8"},
+                    {"format": "hls", "quality": "720p", "videoUrl": "https://cdn.boyfriend.tv/720.m3u8"}
+                ];
+            </script>
+            """;
+
+        var streams = BoyfriendtvDownloaderExtension.ExtractMediaStreams(html, CanonicalVideoPageUrl);
+
+        var best = BoyfriendtvDownloaderExtension.SelectStream(streams, requestedQualityId: null, maxHeight: null);
+        Assert.NotNull(best);
+        Assert.Equal(1080, best.Height);
+        Assert.Equal("https://cdn.boyfriend.tv/1080.m3u8", best.VideoUrl);
+
+        var capped = BoyfriendtvDownloaderExtension.SelectStream(streams, requestedQualityId: null, maxHeight: 720);
+        Assert.NotNull(capped);
+        Assert.Equal(720, capped.Height);
+        Assert.Equal("https://cdn.boyfriend.tv/720.m3u8", capped.VideoUrl);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_DetectsDirectMp4PayloadOnHlsPatternUrl_WithoutHlsParsing()
+    {
+        const string hlsLikeMp4Url = "https://cdn.boyfriend.tv/key=abc/media=hls4A/2026-11/_TPL_.mp4";
+        const string html = """
+            <html>
+            <head><title>Direct MP4 Behind HLS URL | BoyFriendTV</title></head>
+            <body>
+                <script>
+                    var playerConfig = {
+                        sources: {"hlsAuto": "https:\/\/cdn.boyfriend.tv\/key=abc\/media=hls4A\/2026-11\/_TPL_.mp4"}
+                    };
+                </script>
+            </body>
+            </html>
+            """;
+        byte[] mp4Bytes = [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D];
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(CanonicalVideoPageUrl, html)
+            .MapBytes(hlsLikeMp4Url, mp4Bytes, "video/mp4");
+
+        var extension = new BoyfriendtvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                CanonicalVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv", "cdn.boyfriend.tv"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("Direct MP4 Behind HLS URL.mp4", result.OriginalFilename);
+        var fullPath = Path.Combine(harness.TempDirectory, result.LocalPath);
+        Assert.True(File.Exists(fullPath));
+        Assert.Equal(mp4Bytes, await File.ReadAllBytesAsync(fullPath));
+    }
+
+    [Fact]
+    public async Task DownloadAsync_DownloadsHlsMasterVariantSegmentsConcurrentlyInOrder()
+    {
+        const string masterUrl = "https://cdn.boyfriend.tv/key=abc/media=hls4A/master.m3u8";
+        const string variant720Url = "https://cdn.boyfriend.tv/key=abc/media=hls4A/720p/index.m3u8";
+        const string variant1080Url = "https://cdn.boyfriend.tv/key=abc/media=hls4A/1080p/index.m3u8";
+        const string html = """
+            <html>
+            <head><title>Concurrent HLS Test | BoyFriendTV</title></head>
+            <body>
+                <script>
+                    var playerConfig = {
+                        sources: {"hlsAuto": "https:\/\/cdn.boyfriend.tv\/key=abc\/media=hls4A\/master.m3u8"}
+                    };
+                </script>
+            </body>
+            </html>
+            """;
+
+        const string masterM3u8 = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+            720p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080
+            1080p/index.m3u8
+            """;
+
+        const string media720M3u8 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:4
+            #EXTINF:4.0,
+            seg0.ts
+            #EXTINF:4.0,
+            seg1.ts
+            #EXTINF:4.0,
+            seg2.ts
+            #EXT-X-ENDLIST
+            """;
+
+        var seg0 = new byte[] { 0x47, 0x00, 0x01, 0x01 };
+        var seg1 = new byte[] { 0x47, 0x00, 0x02, 0x02 };
+        var seg2 = new byte[] { 0x47, 0x00, 0x03, 0x03 };
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(CanonicalVideoPageUrl, html)
+            .MapHtml(masterUrl, masterM3u8)
+            .MapHtml(variant720Url, media720M3u8)
+            .MapHtml(variant1080Url, "#EXTM3U\n#EXTINF:4.0,\nwrong.ts\n#EXT-X-ENDLIST")
+            .MapBytes("https://cdn.boyfriend.tv/key=abc/media=hls4A/720p/seg0.ts", seg0, "video/mp2t")
+            .MapBytes("https://cdn.boyfriend.tv/key=abc/media=hls4A/720p/seg1.ts", seg1, "video/mp2t")
+            .MapBytes("https://cdn.boyfriend.tv/key=abc/media=hls4A/720p/seg2.ts", seg2, "video/mp2t");
+
+        var extension = new BoyfriendtvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                CanonicalVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv", "cdn.boyfriend.tv"]))
+            {
+                MaxHeight = 720
+            },
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        var fullPath = Path.Combine(harness.TempDirectory, result.LocalPath);
+        Assert.True(File.Exists(fullPath));
+        var actual = await File.ReadAllBytesAsync(fullPath);
+        Assert.Equal([.. seg0, .. seg1, .. seg2], actual);
+    }
+
     private sealed class StubLoginProvider(Cove.Plugins.DownloaderSiteLogin login) : Cove.Plugins.IDownloaderSiteLoginProvider
     {
         public Cove.Plugins.DownloaderSiteLogin? FindForUrl(string url) => login;
