@@ -65,7 +65,7 @@ public sealed class BatchDownloaderTests
 
         Assert.Equal("karinauts.tools.batch-downloader", root.GetProperty("id").GetString());
         Assert.Equal("Batch URL Downloader", root.GetProperty("name").GetString());
-        Assert.Equal("0.1.16", root.GetProperty("version").GetString());
+        Assert.Equal("0.1.17", root.GetProperty("version").GetString());
         Assert.Equal("BatchDownloader.dll", root.GetProperty("entryDll").GetString());
         Assert.Equal("dist/bundle.js", root.GetProperty("jsBundle").GetString());
         Assert.Equal("dist/bundle.css", root.GetProperty("cssBundle").GetString());
@@ -411,6 +411,145 @@ public sealed class BatchDownloaderTests
         Assert.NotEqual(full.ETag, afterSkip.ETag);
     }
 
+    [Fact]
+    public async Task QueueHydration_TransientStoreFailure_DoesNotLockEmptyOrWipePersistedQueue()
+    {
+        var backingStore = new FlakyExtensionStore();
+        var downloaderService = new ControlledDownloaderService();
+
+        var first = new BatchDownloadQueueService();
+        first.AttachStore(backingStore);
+        await first.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://example.test/keep-1", "https://example.test/keep-2"], AutoStart = false },
+            downloaderService, null, null, CancellationToken.None);
+
+        // Simulate restart where the very first DB read fails transiently
+        backingStore.FailNextGet = true;
+        var restarted = new BatchDownloadQueueService();
+        restarted.AttachStore(backingStore);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.GetStateAsync());
+
+        // Subsequent read must retry hydration and recover both persisted items
+        var recovered = await restarted.GetStateAsync();
+        Assert.Equal(2, recovered.TotalCount);
+        Assert.Contains(recovered.Items, i => i.Url == "https://example.test/keep-1");
+        Assert.Contains(recovered.Items, i => i.Url == "https://example.test/keep-2");
+
+        // Adding a new URL must append rather than overwrite with an empty list
+        var enqueued = await restarted.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://example.test/keep-3"], AutoStart = false },
+            downloaderService, null, null, CancellationToken.None);
+        Assert.Equal(3, enqueued.Queue.TotalCount);
+    }
+
+    [Fact]
+    public async Task QueueEnqueue_OneUrlMatchThrowsAndCallerCancels_StillPersistsOtherUrls()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new ControlledDownloaderService
+        {
+            OnMatch = (url, ct) =>
+            {
+                if (url.Contains("broken", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Provider check failed");
+                return null;
+            }
+        };
+
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+
+        var res = await queueService.EnqueueAsync(
+            new BatchQueueApiRequest
+            {
+                Urls = ["https://example.test/good-1", "https://example.test/broken-1", "https://example.test/good-2"],
+                AutoStart = false
+            },
+            downloaderService, null, null, canceledCts.Token);
+
+        Assert.Equal(2, res.QueuedCount);
+        Assert.Equal(1, res.SkippedCount);
+
+        // Reload in a fresh service instance to prove persistence actually landed in IExtensionStore
+        var reloaded = new BatchDownloadQueueService();
+        reloaded.AttachStore(store);
+        var state = await reloaded.GetStateAsync();
+        Assert.Equal(2, state.TotalCount);
+        Assert.Contains(state.Items, i => i.Url == "https://example.test/good-1");
+        Assert.Contains(state.Items, i => i.Url == "https://example.test/good-2");
+    }
+
+    [Fact]
+    public async Task SavedLinks_TransientStoreFailureAndCallerCancel_PreservesAndPersistsAllUrls()
+    {
+        var store = new FlakyExtensionStore();
+        var downloaderService = new ControlledDownloaderService
+        {
+            OnMatch = (_, _) => throw new InvalidOperationException("Transient matcher error")
+        };
+
+        var first = new SavedLinksService();
+        first.AttachStore(store);
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+
+        var addRes = await first.AddAsync(
+            new SavedLinksAddRequest
+            {
+                Urls = ["https://example.test/saved-a", "https://example.test/saved-b"],
+                FetchMetadata = false,
+            },
+            downloaderService, null, canceledCts.Token);
+
+        Assert.Equal(2, addRes.AddedCount);
+
+        // Restart with a transient DB read failure on first query
+        store.FailNextGet = true;
+        var restarted = new SavedLinksService();
+        restarted.AttachStore(store);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.QueryAsync(new SavedLinksQuery()));
+
+        var page = await restarted.QueryAsync(new SavedLinksQuery { Status = "all" });
+        Assert.Equal(2, page.TotalCount);
+    }
+
+    [Fact]
+    public async Task StagingService_PersistsAndRestoresAcrossRestarts_AndResetsInspecting()
+    {
+        var store = new FlakyExtensionStore();
+        var first = new BatchStagingService();
+        first.AttachStore(store);
+
+        await first.SaveAsync(new BatchStagingStateDto
+        {
+            InputText = "https://example.test/staged-1\nhttps://example.test/staged-2",
+            Items =
+            [
+                new BatchStagedItemDto { Id = "1", RawUrl = "https://example.test/staged-1", NormalizedUrl = "https://example.test/staged-1", Status = "inspecting" },
+                new BatchStagedItemDto { Id = "2", RawUrl = "https://example.test/staged-2", NormalizedUrl = "https://example.test/staged-2", Status = "matched" },
+            ],
+            DefaultEntity = "Video",
+        });
+
+        store.FailNextGet = true;
+        var restarted = new BatchStagingService();
+        restarted.AttachStore(store);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.GetAsync());
+
+        var restored = await restarted.GetAsync();
+        Assert.Equal(2, restored.Items.Count);
+        Assert.Equal("pending", restored.Items[0].Status);
+        Assert.Equal("matched", restored.Items[1].Status);
+        Assert.Contains("https://example.test/staged-1", restored.InputText);
+    }
+
     private static int GetHttpStatusCode(Microsoft.AspNetCore.Http.IResult result)
     {
         var prop = result.GetType().GetProperty("StatusCode");
@@ -425,11 +564,19 @@ public sealed class BatchDownloaderTests
 
     private sealed class ControlledDownloaderService : IDownloaderService
     {
+        public Func<string, CancellationToken, IReadOnlyList<DownloaderMatchDto>?>? OnMatch { get; set; }
         public Func<DownloaderImportRequest, CancellationToken, Task<DownloaderImportResult?>>? OnDownload { get; set; }
         public Func<DownloaderImportRequest, Cove.Core.Interfaces.IJobProgress?, CancellationToken, Task<DownloaderImportResult?>>? OnDownloadWithProgress { get; set; }
 
         public Task<IReadOnlyList<DownloaderMatchDto>> MatchUrlAsync(string url, CancellationToken ct)
         {
+            if (OnMatch != null)
+            {
+                var custom = OnMatch(url, ct);
+                if (custom != null)
+                    return Task.FromResult(custom);
+            }
+
             IReadOnlyList<DownloaderMatchDto> matches =
             [
                 new DownloaderMatchDto(
@@ -477,6 +624,37 @@ public sealed class BatchDownloaderTests
 
         public Task<string?> GetAsync(string key, CancellationToken ct = default) =>
             Task.FromResult(_data.TryGetValue(key, out var val) ? val : null);
+
+        public Task SetAsync(string key, string value, CancellationToken ct = default)
+        {
+            _data[key] = value;
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteAsync(string key, CancellationToken ct = default)
+        {
+            _data.Remove(key);
+            return Task.CompletedTask;
+        }
+
+        public Task<Dictionary<string, string>> GetAllAsync(CancellationToken ct = default) =>
+            Task.FromResult(new Dictionary<string, string>(_data));
+    }
+
+    private sealed class FlakyExtensionStore : IExtensionStore
+    {
+        private readonly Dictionary<string, string> _data = new(StringComparer.Ordinal);
+        public bool FailNextGet { get; set; }
+
+        public Task<string?> GetAsync(string key, CancellationToken ct = default)
+        {
+            if (FailNextGet)
+            {
+                FailNextGet = false;
+                throw new InvalidOperationException("Simulated transient store read failure");
+            }
+            return Task.FromResult(_data.TryGetValue(key, out var val) ? val : null);
+        }
 
         public Task SetAsync(string key, string value, CancellationToken ct = default)
         {

@@ -244,6 +244,26 @@ public sealed class SavedLinksService : IDisposable
         _loaded = false;
     }
 
+    public async Task TryWarmHydrateAsync(CancellationToken ct = default)
+    {
+        if (_store == null)
+            return;
+
+        await _stateLock.WaitAsync(ct);
+        try
+        {
+            await EnsureLoadedUnlockedAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // Leave _loaded = false so the next call retries once DB is ready.
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
     public async Task<SavedLinksPageDto> QueryAsync(SavedLinksQuery query, CancellationToken ct = default)
     {
         await _stateLock.WaitAsync(ct);
@@ -404,10 +424,10 @@ public sealed class SavedLinksService : IDisposable
 
         // Snapshot existing URLs to skip unnecessary network work on duplicates
         Dictionary<string, SavedLinkItemDto> existingByUrl;
-        await _stateLock.WaitAsync(ct);
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureLoadedUnlockedAsync(ct);
+            await EnsureLoadedUnlockedAsync(CancellationToken.None);
             existingByUrl = _items
                 .GroupBy(i => CanonicalDedupeKey(i.Url), StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
@@ -417,7 +437,17 @@ public sealed class SavedLinksService : IDisposable
             _stateLock.Release();
         }
 
-        var scrapers = await TryGetScrapersAsync(sp, ct);
+        IReadOnlyList<ScraperSummaryDto>? scrapers;
+        try
+        {
+            using var scraperCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            scrapers = await TryGetScrapersAsync(sp, scraperCts.Token);
+        }
+        catch
+        {
+            scrapers = null;
+        }
+
         var toInspect = new List<SavedLinkInputItem>();
         var duplicates = new List<SavedLinkItemDto>();
         var seenInBatch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -445,10 +475,40 @@ public sealed class SavedLinksService : IDisposable
         using var sem = new SemaphoreSlim(4, 4);
         var tasks = toInspect.Select(async (input, idx) =>
         {
-            await sem.WaitAsync(ct);
+            await sem.WaitAsync(CancellationToken.None);
             try
             {
-                prepared[idx] = await BuildItemAsync(input, request, downloaderService, scrapers, addedBy, ct);
+                using var itemCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                prepared[idx] = await BuildItemAsync(input, request, downloaderService, scrapers, addedBy, itemCts.Token);
+            }
+            catch
+            {
+                // Guarantee submitted URLs are still saved even if matching or metadata inspection fails/times out.
+                var fallbackUrl = input.Url!;
+                var domain = Uri.TryCreate(fallbackUrl, UriKind.Absolute, out var uri) ? uri.Host : string.Empty;
+                var now = DateTimeOffset.UtcNow;
+                prepared[idx] = new SavedLinkItemDto
+                {
+                    Url = fallbackUrl,
+                    RawUrl = fallbackUrl,
+                    Domain = domain,
+                    Title = !string.IsNullOrWhiteSpace(input.Title) ? input.Title!.Trim() : fallbackUrl,
+                    EntityType = !string.IsNullOrWhiteSpace(input.EntityType) ? input.EntityType!.Trim() : "Link",
+                    DownloaderSupport = "Unknown",
+                    ScraperSupport = "Unknown",
+                    Status = "Saved",
+                    Priority = NormalizePriority(input.Priority ?? request.Priority),
+                    Tags = CleanTags((request.Tags ?? []).Concat(input.Tags ?? [])),
+                    Notes = NullIfBlank(input.Notes ?? request.Notes),
+                    StudioId = input.StudioId ?? request.StudioId,
+                    GroupId = input.GroupId ?? request.GroupId,
+                    TagIds = (input.TagIds ?? request.TagIds)?.Where(id => id > 0).Distinct().ToList(),
+                    PerformerIds = (input.PerformerIds ?? request.PerformerIds)?.Where(id => id > 0).Distinct().ToList(),
+                    SourceOrigin = NullIfBlank(request.SourceOrigin) ?? "Manual",
+                    AddedBy = addedBy,
+                    AddedAt = now,
+                    UpdatedAt = now,
+                };
             }
             finally
             {
@@ -459,10 +519,10 @@ public sealed class SavedLinksService : IDisposable
 
         var added = new List<SavedLinkItemDto>();
         int totalCount;
-        await _stateLock.WaitAsync(ct);
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureLoadedUnlockedAsync(ct);
+            await EnsureLoadedUnlockedAsync(CancellationToken.None);
             foreach (var item in prepared)
             {
                 if (item == null) continue;
@@ -478,7 +538,7 @@ public sealed class SavedLinksService : IDisposable
             }
 
             if (added.Count > 0)
-                await PersistUnlockedAsync(ct);
+                await PersistUnlockedAsync(CancellationToken.None);
             totalCount = _items.Count;
         }
         finally
@@ -1293,29 +1353,44 @@ public sealed class SavedLinksService : IDisposable
     private static string? NullIfBlank(string? s)
         => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
-    private async Task EnsureLoadedUnlockedAsync(CancellationToken ct)
+    private async Task EnsureLoadedUnlockedAsync(CancellationToken ct = default)
     {
         if (_loaded)
             return;
-        _loaded = true;
         if (_store == null)
             return;
 
+        // Always use CancellationToken.None so an aborted HTTP request or transient DB error
+        // cannot lock _loaded = true with an empty in-memory list and wipe persisted saved links.
+        var raw = await _store.GetAsync(StoreKey, CancellationToken.None);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            _loaded = true;
+            return;
+        }
+
         try
         {
-            var raw = await _store.GetAsync(StoreKey, ct);
-            if (string.IsNullOrWhiteSpace(raw))
-                return;
             var persisted = JsonSerializer.Deserialize<SavedLinksPersistedState>(raw, JsonOpts);
             if (persisted?.Items != null)
             {
                 _items.Clear();
                 _items.AddRange(persisted.Items);
             }
+            _loaded = true;
         }
-        catch
+        catch (JsonException)
         {
-            // Keep empty in-memory list if persisted JSON is corrupted
+            try
+            {
+                var backupKey = $"{StoreKey}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+                await _store.SetAsync(backupKey, raw, CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort backup
+            }
+            _loaded = true;
         }
     }
 
@@ -1330,6 +1405,6 @@ public sealed class SavedLinksService : IDisposable
             UpdatedAt = DateTimeOffset.UtcNow,
         };
         var json = JsonSerializer.Serialize(snapshot, JsonOpts);
-        await _store.SetAsync(StoreKey, json, ct);
+        await _store.SetAsync(StoreKey, json, CancellationToken.None);
     }
 }

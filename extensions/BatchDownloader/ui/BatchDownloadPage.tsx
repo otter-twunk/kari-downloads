@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from "@cove/runtime/react";
+import React, { useState, useMemo, useEffect, useCallback, useRef } from "@cove/runtime/react";
 import { extensionFetch } from "@cove/runtime/api";
 import {
   Download,
@@ -29,6 +29,64 @@ import { QueueTab } from "./QueueTab";
 import { SaveForLaterTab } from "./SaveForLaterTab";
 
 const LOCAL_CACHE_KEY = "cove.batchDownloader.queue.v1";
+const STAGING_CACHE_KEY = "cove.batchDownloader.staging.v1";
+
+interface PersistedStagingState {
+  inputText: string;
+  dismissedUrls: string[];
+  items: ParsedUrlItem[];
+  defaultEntity: DownloadEntityType;
+  autoApplyMetadata: boolean;
+  allowDuplicates: boolean;
+  updatedAt?: string;
+}
+
+const EMPTY_STAGING: PersistedStagingState = {
+  inputText: "",
+  dismissedUrls: [],
+  items: [],
+  defaultEntity: "auto",
+  autoApplyMetadata: true,
+  allowDuplicates: false,
+};
+
+function sanitizeStagedItems(rawItems: unknown): ParsedUrlItem[] {
+  if (!Array.isArray(rawItems)) return [];
+  return rawItems
+    .filter((i): i is ParsedUrlItem => Boolean(i && typeof i === "object" && typeof (i as ParsedUrlItem).rawUrl === "string"))
+    .map((i) => ({
+      ...i,
+      status: i.status === "inspecting" ? "pending" : i.status,
+    }));
+}
+
+function loadCachedStaging(): PersistedStagingState {
+  try {
+    const raw = window.localStorage.getItem(STAGING_CACHE_KEY);
+    if (!raw) return EMPTY_STAGING;
+    const parsed = JSON.parse(raw) as Partial<PersistedStagingState>;
+    if (!parsed || typeof parsed !== "object") return EMPTY_STAGING;
+    return {
+      inputText: typeof parsed.inputText === "string" ? parsed.inputText : "",
+      dismissedUrls: Array.isArray(parsed.dismissedUrls) ? parsed.dismissedUrls.filter((u): u is string => typeof u === "string") : [],
+      items: sanitizeStagedItems(parsed.items),
+      defaultEntity: (parsed.defaultEntity as DownloadEntityType) || "auto",
+      autoApplyMetadata: typeof parsed.autoApplyMetadata === "boolean" ? parsed.autoApplyMetadata : true,
+      allowDuplicates: typeof parsed.allowDuplicates === "boolean" ? parsed.allowDuplicates : false,
+      updatedAt: parsed.updatedAt,
+    };
+  } catch {
+    return EMPTY_STAGING;
+  }
+}
+
+function saveCachedStaging(state: PersistedStagingState): void {
+  try {
+    window.localStorage.setItem(STAGING_CACHE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const EMPTY_QUEUE: PersistentQueueState = {
   runnerStatus: "Idle",
@@ -62,13 +120,22 @@ export function BatchDownloadPage() {
   const [savedRefreshSignal, setSavedRefreshSignal] = useState<number>(0);
   const [isSavingForLater, setIsSavingForLater] = useState<boolean>(false);
 
-  // Staging state
-  const [inputText, setInputText] = useState("");
-  const [dismissedUrls, setDismissedUrls] = useState<Set<string>>(new Set());
-  const [defaultEntity, setDefaultEntity] = useState<DownloadEntityType>("auto");
-  const [autoApplyMetadata, setAutoApplyMetadata] = useState(true);
-  const [allowDuplicates, setAllowDuplicates] = useState(false);
+  const initialStaging = useMemo(() => loadCachedStaging(), []);
+  const stagingHydratedRef = useRef(false);
+  const stagingDirtyRef = useRef(false);
+
+  // Staging state (persisted in localStorage + server staging.v1)
+  const [inputText, setInputTextState] = useState(initialStaging.inputText);
+  const [dismissedUrls, setDismissedUrls] = useState<Set<string>>(() => new Set(initialStaging.dismissedUrls));
+  const [defaultEntity, setDefaultEntity] = useState<DownloadEntityType>(initialStaging.defaultEntity);
+  const [autoApplyMetadata, setAutoApplyMetadata] = useState(initialStaging.autoApplyMetadata);
+  const [allowDuplicates, setAllowDuplicates] = useState(initialStaging.allowDuplicates);
   const [showAdvancedGen, setShowAdvancedGen] = useState(false);
+
+  const setInputText = useCallback((next: string) => {
+    stagingDirtyRef.current = true;
+    setInputTextState(next);
+  }, []);
 
   // Metadata Tagging State
   const [selectedTags, setSelectedTags] = useState<EntityReferenceOption[]>([]);
@@ -84,7 +151,7 @@ export function BatchDownloadPage() {
   const [genMd5, setGenMd5] = useState(false);
 
   // Staging Items table
-  const [items, setItems] = useState<ParsedUrlItem[]>([]);
+  const [items, setItems] = useState<ParsedUrlItem[]>(initialStaging.items);
   const [isInspecting, setIsInspecting] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -152,21 +219,99 @@ export function BatchDownloadPage() {
     }
   }, []);
 
+  const persistStagingToServer = useCallback(async (payload: PersistedStagingState) => {
+    saveCachedStaging(payload);
+    try {
+      await extensionFetch("/api/ext/batch-downloader/staging", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // localStorage already saved; next edit or reload will re-sync
+    }
+  }, []);
+
+  const fetchStagingState = useCallback(async () => {
+    try {
+      const res = await extensionFetch("/api/ext/batch-downloader/staging");
+      if (!res.ok) {
+        stagingHydratedRef.current = true;
+        return;
+      }
+      const data = (await res.json()) as Partial<PersistedStagingState>;
+      if (!stagingDirtyRef.current) {
+        const serverItems = sanitizeStagedItems(data?.items);
+        const serverText = typeof data?.inputText === "string" ? data.inputText : "";
+        const serverHasContent = serverItems.length > 0 || serverText.trim().length > 0;
+        const localHasContent = initialStaging.items.length > 0 || initialStaging.inputText.trim().length > 0;
+
+        if (serverHasContent) {
+          setInputTextState(serverText);
+          setDismissedUrls(new Set(Array.isArray(data?.dismissedUrls) ? data.dismissedUrls : []));
+          setItems(serverItems);
+          if (data?.defaultEntity) setDefaultEntity(data.defaultEntity);
+          if (typeof data?.autoApplyMetadata === "boolean") setAutoApplyMetadata(data.autoApplyMetadata);
+          if (typeof data?.allowDuplicates === "boolean") setAllowDuplicates(data.allowDuplicates);
+          saveCachedStaging({
+            inputText: serverText,
+            dismissedUrls: Array.isArray(data?.dismissedUrls) ? data.dismissedUrls : [],
+            items: serverItems,
+            defaultEntity: (data?.defaultEntity as DownloadEntityType) || "auto",
+            autoApplyMetadata: typeof data?.autoApplyMetadata === "boolean" ? data.autoApplyMetadata : true,
+            allowDuplicates: typeof data?.allowDuplicates === "boolean" ? data.allowDuplicates : false,
+            updatedAt: data?.updatedAt,
+          });
+        } else if (localHasContent) {
+          // Local cache has staged URLs not yet synced to server: push them up instead of losing them.
+          void persistStagingToServer(initialStaging);
+        }
+      }
+    } catch {
+      // Keep localStorage state on transient network error
+    } finally {
+      stagingHydratedRef.current = true;
+    }
+  }, [initialStaging, persistStagingToServer]);
+
   useEffect(() => {
     void fetchQueueState();
     void fetchSessions();
     void fetchSavedSummaryCount();
-  }, [fetchQueueState, fetchSessions, fetchSavedSummaryCount]);
+    void fetchStagingState();
+  }, [fetchQueueState, fetchSessions, fetchSavedSummaryCount, fetchStagingState]);
 
   useEffect(() => {
-    if (queueState.runnerStatus !== "Running" && queueState.runningCount === 0) {
+    const payload: PersistedStagingState = {
+      inputText,
+      dismissedUrls: Array.from(dismissedUrls),
+      items: items.map((i) => (i.status === "inspecting" ? { ...i, status: "pending" } : i)),
+      defaultEntity,
+      autoApplyMetadata,
+      allowDuplicates,
+    };
+    saveCachedStaging(payload);
+
+    if (!stagingHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void persistStagingToServer(payload);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [inputText, dismissedUrls, items, defaultEntity, autoApplyMetadata, allowDuplicates, persistStagingToServer]);
+
+  useEffect(() => {
+    if (
+      queueState.runnerStatus !== "Running" &&
+      queueState.runnerStatus !== "WaitingForAccess" &&
+      queueState.runningCount === 0
+    ) {
       return;
     }
 
     const interval = window.setInterval(() => {
       void fetchQueueState();
       void fetchSessions();
-    }, 1500);
+    }, queueState.runnerStatus === "WaitingForAccess" ? 3000 : 1500);
 
     return () => window.clearInterval(interval);
   }, [fetchQueueState, fetchSessions, queueState.runnerStatus, queueState.runningCount]);
@@ -382,8 +527,21 @@ export function BatchDownloadPage() {
       if (res.ok) {
         if (removeAfterSave) {
           const savedSet = new Set(itemsToSave.map((i) => i.rawUrl));
-          setDismissedUrls((prev) => new Set([...prev, ...savedSet]));
-          setItems((prev) => prev.filter((i) => !savedSet.has(i.rawUrl)));
+          const remainingItems = items.filter((i) => !savedSet.has(i.rawUrl));
+          const nextText = remainingItems.map((i) => i.rawUrl).join("\n");
+          const nextDismissed = remainingItems.length === 0 ? new Set<string>() : new Set([...dismissedUrls, ...savedSet]);
+          stagingDirtyRef.current = true;
+          setDismissedUrls(nextDismissed);
+          setItems(remainingItems);
+          setInputTextState(nextText);
+          void persistStagingToServer({
+            inputText: nextText,
+            dismissedUrls: Array.from(nextDismissed),
+            items: remainingItems,
+            defaultEntity,
+            autoApplyMetadata,
+            allowDuplicates,
+          });
         }
         setSavedRefreshSignal((s) => s + 1);
         void fetchSavedSummaryCount();
@@ -493,9 +651,49 @@ export function BatchDownloadPage() {
       });
 
       if ((result.queuedCount ?? 0) > 0) {
-        setInputText("");
-        setDismissedUrls(new Set());
-        setItems([]);
+        const queuedUrls = new Set<string>(
+          Array.isArray(result.queued)
+            ? result.queued
+                .map((q: any) => (typeof q?.url === "string" ? q.url.toLowerCase() : ""))
+                .filter(Boolean)
+            : []
+        );
+        const skippedUrls = new Set<string>(
+          Array.isArray(result.skipped)
+            ? result.skipped
+                .map((s: any) => (typeof s?.url === "string" ? s.url.toLowerCase() : ""))
+                .filter(Boolean)
+            : []
+        );
+        const eligibleRawSet = new Set(eligibleItems.map((i) => i.rawUrl));
+
+        // Only remove items that were actually accepted into the queue; preserve any skipped,
+        // unsupported, errored, or duplicate items so no URL is ever silently lost.
+        const remainingItems = items.filter((item) => {
+          if (!eligibleRawSet.has(item.rawUrl)) return true;
+          const rawLower = item.rawUrl.toLowerCase();
+          const normLower = (item.normalizedUrl || "").toLowerCase();
+          if (skippedUrls.has(rawLower) || (normLower && skippedUrls.has(normLower))) return true;
+          if (queuedUrls.size > 0 && !queuedUrls.has(rawLower) && (!normLower || !queuedUrls.has(normLower))) {
+            return true;
+          }
+          return false;
+        });
+
+        const nextText = remainingItems.map((i) => i.rawUrl).join("\n");
+        const nextDismissed = remainingItems.length === 0 ? new Set<string>() : dismissedUrls;
+        stagingDirtyRef.current = true;
+        setInputTextState(nextText);
+        setDismissedUrls(nextDismissed);
+        setItems(remainingItems);
+        void persistStagingToServer({
+          inputText: nextText,
+          dismissedUrls: Array.from(nextDismissed),
+          items: remainingItems,
+          defaultEntity,
+          autoApplyMetadata,
+          allowDuplicates,
+        });
       }
     } catch (err: any) {
       alert(`Error adding to download queue: ${err.message}`);

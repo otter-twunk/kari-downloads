@@ -232,15 +232,87 @@ public sealed class BatchDownloadQueueService
         _repairQueue.AttachStore(store);
     }
 
+    public async Task TryWarmHydrateAsync(CancellationToken ct = default)
+    {
+        if (_store == null)
+            return;
+
+        await _stateLock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync();
+        }
+        catch
+        {
+            // Leave _hydrated = false so the next request retries hydration once DB is ready.
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    public async Task ShutdownAsync()
+    {
+        _wakeupTimer?.Dispose();
+        _wakeupTimer = null;
+
+        await _stateLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            foreach (var exec in _activeExecutions.Values)
+            {
+                exec.Reason = ItemCancelReason.Pause;
+                try { exec.Cts.Cancel(); } catch { }
+            }
+
+            if (!_hydrated)
+                return;
+
+            var hadRunning = false;
+            for (var i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].Status == "Running")
+                {
+                    hadRunning = true;
+                    _items[i] = _items[i] with
+                    {
+                        Status = "Pending",
+                        Progress = 0,
+                        StatusMessage = "Paused — ready to resume",
+                        UpdatedAt = DateTimeOffset.UtcNow,
+                    };
+                }
+            }
+
+            if (hadRunning || (_runnerStatus == "Running" && HasPendingUnlocked()))
+            {
+                _runnerStatus = "Paused";
+                _finishAfterCurrent = false;
+            }
+
+            await PersistUnlockedAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // Best-effort flush during host shutdown/reload
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
     public Task<BatchDownloadQueueStateDto> GetStateAsync(CancellationToken ct = default)
         => GetStateAsync(query: null, ct);
 
     public async Task<BatchDownloadQueueStateDto> GetStateAsync(BatchQueueQuery? query, CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             return BuildStateSnapshotUnlocked(query);
         }
         finally
@@ -254,10 +326,11 @@ public sealed class BatchDownloadQueueService
         string? actorFilter,
         CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             IEnumerable<BatchDownloadQueueItemDto> seq = _items;
             if (!string.IsNullOrWhiteSpace(actorFilter))
                 seq = seq.Where(i => string.Equals(i.AddedBy, actorFilter, StringComparison.OrdinalIgnoreCase));
@@ -309,7 +382,7 @@ public sealed class BatchDownloadQueueService
 
             var tasks = inputs.Select(async (input, idx) =>
             {
-                await sem.WaitAsync(ct);
+                await sem.WaitAsync(CancellationToken.None);
                 try
                 {
                     var rawUrl = input.RawUrl ?? input.Url ?? string.Empty;
@@ -329,21 +402,30 @@ public sealed class BatchDownloadQueueService
 
                     if (string.IsNullOrWhiteSpace(downloaderId))
                     {
-                        var matches = await HostPacer.RunAsync(cleanedUrl, () => downloaderService.MatchUrlAsync(cleanedUrl, ct), ct);
-                        var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
-                        if (best == null)
+                        try
                         {
-                            skipByIdx[idx] = new { url = cleanedUrl, reason = "No compatible downloader matched this URL." };
+                            using var matchCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                            var matches = await HostPacer.RunAsync(cleanedUrl, () => downloaderService.MatchUrlAsync(cleanedUrl, matchCts.Token), matchCts.Token);
+                            var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
+                            if (best == null)
+                            {
+                                skipByIdx[idx] = new { url = cleanedUrl, reason = "No compatible downloader matched this URL." };
+                                return;
+                            }
+                            downloaderId = best.DownloaderId;
+                            downloaderName = best.DownloaderName;
+                            effectiveUrl = string.IsNullOrWhiteSpace(best.NormalizedUrl) ? cleanedUrl : best.NormalizedUrl;
+                            sourceUrl ??= best.SourceUrl;
+                            if (string.IsNullOrWhiteSpace(input.Label) && !string.IsNullOrWhiteSpace(best.Label))
+                                label = best.Label;
+                            if (string.IsNullOrWhiteSpace(entityStr) || string.Equals(entityStr, "auto", StringComparison.OrdinalIgnoreCase))
+                                entityStr = best.SupportedEntity;
+                        }
+                        catch (Exception ex)
+                        {
+                            skipByIdx[idx] = new { url = cleanedUrl, reason = $"Downloader match failed: {ex.Message}" };
                             return;
                         }
-                        downloaderId = best.DownloaderId;
-                        downloaderName = best.DownloaderName;
-                        effectiveUrl = string.IsNullOrWhiteSpace(best.NormalizedUrl) ? cleanedUrl : best.NormalizedUrl;
-                        sourceUrl ??= best.SourceUrl;
-                        if (string.IsNullOrWhiteSpace(input.Label) && !string.IsNullOrWhiteSpace(best.Label))
-                            label = best.Label;
-                        if (string.IsNullOrWhiteSpace(entityStr) || string.Equals(entityStr, "auto", StringComparison.OrdinalIgnoreCase))
-                            entityStr = best.SupportedEntity;
                     }
 
                     if (!Enum.TryParse<DownloaderEntity>(entityStr, true, out var parsedEntity))
@@ -405,15 +487,21 @@ public sealed class BatchDownloadQueueService
         {
             var urls = BatchDownloaderExtension.ExtractUrls(request.RawText, request.Urls);
             var matchedByIndex = new Cove.Core.DTOs.DownloaderMatchDto?[urls.Count];
+            var matchErrorsByIndex = new string?[urls.Count];
             using (var matchSemaphore = new SemaphoreSlim(4, 4))
             {
                 var matchTasks = urls.Select(async (url, index) =>
                 {
-                    await matchSemaphore.WaitAsync(ct);
+                    await matchSemaphore.WaitAsync(CancellationToken.None);
                     try
                     {
-                        var matches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, ct), ct);
+                        using var matchCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                        var matches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, matchCts.Token), matchCts.Token);
                         matchedByIndex[index] = BatchDownloaderExtension.SelectPreferredMatch(matches);
+                    }
+                    catch (Exception ex)
+                    {
+                        matchErrorsByIndex[index] = ex.Message;
                     }
                     finally
                     {
@@ -429,7 +517,10 @@ public sealed class BatchDownloadQueueService
                 var match = matchedByIndex[idx];
                 if (match == null)
                 {
-                    skippedItems.Add(new { url, reason = "No compatible downloader matched this URL." });
+                    var reason = !string.IsNullOrWhiteSpace(matchErrorsByIndex[idx])
+                        ? $"Downloader match failed: {matchErrorsByIndex[idx]}"
+                        : "No compatible downloader matched this URL.";
+                    skippedItems.Add(new { url, reason });
                     continue;
                 }
 
@@ -479,10 +570,11 @@ public sealed class BatchDownloadQueueService
         BatchDownloadQueueStateDto snapshot;
         var shouldStartRunner = false;
 
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             if (request.Generate is { HasAnyEnabled: true })
                 _pendingGenerateOptions = request.Generate;
 
@@ -529,7 +621,7 @@ public sealed class BatchDownloadQueueService
                 shouldStartRunner = true;
             }
 
-            await PersistUnlockedAsync(ct);
+            await PersistUnlockedAsync(CancellationToken.None);
             snapshot = BuildStateSnapshotUnlocked();
         }
         finally
@@ -539,8 +631,8 @@ public sealed class BatchDownloadQueueService
 
         if (shouldStartRunner && scopeFactory != null && jobService != null)
         {
-            await StartBackgroundWorkerLoopAsync(scopeFactory, jobService, ct);
-            snapshot = await GetStateAsync(ct);
+            await StartBackgroundWorkerLoopAsync(scopeFactory, jobService, CancellationToken.None);
+            snapshot = await GetStateAsync(CancellationToken.None);
         }
 
         return new BatchQueueEnqueueResult(
@@ -554,10 +646,11 @@ public sealed class BatchDownloadQueueService
 
     public async Task<BatchDownloadQueueStateDto> PauseAsync(CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             _runnerStatus = "Paused";
             _finishAfterCurrent = false;
 
@@ -597,10 +690,11 @@ public sealed class BatchDownloadQueueService
         var shouldStart = false;
         BatchDownloadQueueStateDto snapshot;
 
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             _finishAfterCurrent = false;
 
             if (HasPendingUnlocked())
@@ -634,10 +728,11 @@ public sealed class BatchDownloadQueueService
         bool? enabled,
         CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             var nextVal = enabled ?? !_finishAfterCurrent;
 
             if (_runnerStatus != "Running" && _activeExecutions.Count == 0)
@@ -663,10 +758,11 @@ public sealed class BatchDownloadQueueService
 
     public async Task<(bool Found, BatchDownloadQueueStateDto State)> TrySkipItemAsync(string itemId, CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             var exists = _items.Any(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
             if (!exists)
                 return (false, BuildStateSnapshotUnlocked());
@@ -682,10 +778,11 @@ public sealed class BatchDownloadQueueService
 
     public async Task<BatchDownloadQueueStateDto> SkipCurrentAsync(CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             var runningIds = _items.Where(i => i.Status == "Running").Select(i => i.Id).ToList();
             if (runningIds.Count > 0)
             {
@@ -727,10 +824,11 @@ public sealed class BatchDownloadQueueService
         var found = string.IsNullOrWhiteSpace(itemId);
         BatchDownloadQueueStateDto snapshot;
 
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             if (!string.IsNullOrWhiteSpace(itemId))
                 found = _items.Any(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
 
@@ -788,10 +886,11 @@ public sealed class BatchDownloadQueueService
 
     public async Task<(bool Found, BatchDownloadQueueStateDto State)> TryRemoveItemAsync(string itemId, CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             var exists = _items.Any(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
             if (!exists)
                 return (false, BuildStateSnapshotUnlocked());
@@ -820,10 +919,11 @@ public sealed class BatchDownloadQueueService
 
     public async Task<BatchDownloadQueueStateDto> ClearAsync(bool onlyFinished, CancellationToken ct = default)
     {
-        await _stateLock.WaitAsync(ct);
+        // Once URLs are submitted, never allow an HTTP client disconnect to abort persistence.
+        await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
-            await EnsureHydratedUnlockedAsync(ct);
+            await EnsureHydratedUnlockedAsync();
             if (onlyFinished)
             {
                 _items.RemoveAll(i => i.Status is "Completed" or "Skipped" or "Failed");
@@ -892,7 +992,7 @@ public sealed class BatchDownloadQueueService
                 },
                 exclusive: false);
 
-            await _stateLock.WaitAsync(ct);
+            await _stateLock.WaitAsync(CancellationToken.None);
             try
             {
                 _activeJobId = jobId;
@@ -1802,6 +1902,7 @@ public sealed class BatchDownloadQueueService
             var idx = _items.FindIndex(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
             if (idx >= 0 && _items[idx].Status == "Running")
             {
+                var entityChanged = entityId.HasValue && _items[idx].EntityId != entityId;
                 _items[idx] = _items[idx] with
                 {
                     Progress = normalized,
@@ -1809,8 +1910,15 @@ public sealed class BatchDownloadQueueService
                     EntityId = entityId ?? _items[idx].EntityId,
                     UpdatedAt = DateTimeOffset.UtcNow,
                 };
-                _stateVersion++;
-                _lastUpdatedAt = DateTimeOffset.UtcNow;
+                if (entityChanged)
+                {
+                    await PersistUnlockedAsync(CancellationToken.None);
+                }
+                else
+                {
+                    _stateVersion++;
+                    _lastUpdatedAt = DateTimeOffset.UtcNow;
+                }
             }
         }
         finally
@@ -1913,48 +2021,65 @@ public sealed class BatchDownloadQueueService
         };
     }
 
-    private async Task EnsureHydratedUnlockedAsync(CancellationToken ct)
+    private async Task EnsureHydratedUnlockedAsync(CancellationToken ct = default)
     {
         if (_hydrated) return;
-        _hydrated = true;
-
         if (_store == null) return;
 
-        var raw = await _store.GetAsync(StoreKey, ct);
-        if (string.IsNullOrWhiteSpace(raw)) return;
+        // Always use CancellationToken.None for store reads so an aborted HTTP request
+        // cannot poison hydration or cause a subsequent write to overwrite persisted state.
+        var raw = await _store.GetAsync(StoreKey, CancellationToken.None);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            _hydrated = true;
+            return;
+        }
 
         try
         {
             var persisted = JsonSerializer.Deserialize<BatchDownloadQueuePersistedState>(raw, JsonOpts);
-            if (persisted?.Items == null) return;
-
-            var hadRunning = false;
-            _items = persisted.Items.Select(item =>
+            if (persisted?.Items != null)
             {
-                if (string.Equals(item.Status, "Running", StringComparison.OrdinalIgnoreCase))
+                var hadRunning = false;
+                _items = persisted.Items.Select(item =>
                 {
-                    hadRunning = true;
-                    return item with
+                    if (string.Equals(item.Status, "Running", StringComparison.OrdinalIgnoreCase))
                     {
-                        Status = "Pending",
-                        Progress = 0,
-                        StatusMessage = "Paused — ready to resume",
-                    };
-                }
-                return item;
-            }).ToList();
+                        hadRunning = true;
+                        return item with
+                        {
+                            Status = "Pending",
+                            Progress = 0,
+                            StatusMessage = "Paused — ready to resume",
+                        };
+                    }
+                    return item;
+                }).ToList();
 
-            var hasPending = HasPendingUnlocked();
-            _runnerStatus = (hadRunning || string.Equals(persisted.RunnerStatus, "Paused", StringComparison.OrdinalIgnoreCase) || string.Equals(persisted.RunnerStatus, "Running", StringComparison.OrdinalIgnoreCase)) && hasPending
-                ? "Paused"
-                : "Idle";
-            _finishAfterCurrent = false;
-            _pendingGenerateOptions = persisted.PendingGenerateOptions;
-            _pendingGenerateVideoIds = persisted.PendingGenerateVideoIds ?? [];
+                var hasPending = HasPendingUnlocked();
+                _runnerStatus = (hadRunning || string.Equals(persisted.RunnerStatus, "Paused", StringComparison.OrdinalIgnoreCase) || string.Equals(persisted.RunnerStatus, "Running", StringComparison.OrdinalIgnoreCase)) && hasPending
+                    ? "Paused"
+                    : "Idle";
+                _finishAfterCurrent = false;
+                _pendingGenerateOptions = persisted.PendingGenerateOptions;
+                _pendingGenerateVideoIds = persisted.PendingGenerateVideoIds ?? [];
+            }
+
+            _hydrated = true;
         }
-        catch
+        catch (JsonException)
         {
-            // Ignore malformed JSON in store
+            // Back up unreadable payload before allowing future writes so history is never silently lost.
+            try
+            {
+                var backupKey = $"{StoreKey}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+                await _store.SetAsync(backupKey, raw, CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort backup
+            }
+            _hydrated = true;
         }
     }
 
@@ -2002,7 +2127,7 @@ public sealed class BatchDownloadQueueService
             UpdatedAt = now,
         };
         var json = JsonSerializer.Serialize(payload, JsonOpts);
-        await _store.SetAsync(StoreKey, json, ct);
+        await _store.SetAsync(StoreKey, json, CancellationToken.None);
     }
 
     internal Cove.Core.Interfaces.IJobProgress CreateItemJobProgress(

@@ -185,27 +185,40 @@ public sealed class MetadataRepairQueue
         }
     }
 
-    private async Task EnsureHydratedUnlockedAsync(CancellationToken ct)
+    private async Task EnsureHydratedUnlockedAsync(CancellationToken ct = default)
     {
         if (_hydrated || _store == null)
             return;
-        _hydrated = true;
+
+        var raw = await _store.GetAsync(StoreKey, CancellationToken.None);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            _hydrated = true;
+            return;
+        }
 
         try
         {
-            var raw = await _store.GetAsync(StoreKey, ct);
-            if (string.IsNullOrWhiteSpace(raw))
-                return;
             var loaded = JsonSerializer.Deserialize<List<MetadataRepairJobDto>>(raw, JsonOpts);
             if (loaded != null)
             {
                 _jobs.Clear();
                 _jobs.AddRange(loaded);
             }
+            _hydrated = true;
         }
-        catch
+        catch (JsonException)
         {
-            // Ignore corrupt repair queue
+            try
+            {
+                var backupKey = $"{StoreKey}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+                await _store.SetAsync(backupKey, raw, CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort backup
+            }
+            _hydrated = true;
         }
     }
 
@@ -216,6 +229,6 @@ public sealed class MetadataRepairQueue
 
         // Keep up to 200 most recent entries so store stays bounded.
         var trimmed = _jobs.Count > 200 ? _jobs.Skip(_jobs.Count - 200).ToList() : _jobs;
-        await _store.SetAsync(StoreKey, JsonSerializer.Serialize(trimmed, JsonOpts), ct);
+        await _store.SetAsync(StoreKey, JsonSerializer.Serialize(trimmed, JsonOpts), CancellationToken.None);
     }
 }

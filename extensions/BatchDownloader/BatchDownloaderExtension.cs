@@ -123,6 +123,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     private readonly LoopbackCoveApiClient _loopbackClient = new();
     private readonly BatchDownloadQueueService _queueService;
     private readonly SavedLinksService _savedLinks;
+    private readonly BatchStagingService _stagingService = new();
     private readonly KariDownloadsBridgeHub _bridgeHub;
     private IExtensionServiceExchange? _exchange;
     private IExtensionServiceScopeFactory? _scopeFactory;
@@ -145,6 +146,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     public BatchDownloadQueueService QueueService => _queueService;
     public BatchSessionVaultService SessionVault => _sessionVault;
     public SavedLinksService SavedLinks => _savedLinks;
+    public BatchStagingService StagingService => _stagingService;
 
     public void SetStore(IExtensionStore store)
     {
@@ -152,6 +154,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         _queueService.AttachStore(store);
         _sessionVault.AttachStore(store);
         _savedLinks.AttachStore(store);
+        _stagingService.AttachStore(store);
     }
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
@@ -166,10 +169,11 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         services.AddSingleton(_queueService);
         services.AddSingleton(_sessionVault);
         services.AddSingleton(_savedLinks);
+        services.AddSingleton(_stagingService);
         services.AddSingleton(_loopbackClient);
     }
 
-    public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
+    public override async Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _scopeFactory = services.GetService<IExtensionServiceScopeFactory>();
         _exchange = services.GetService<IExtensionServiceExchange>();
@@ -177,12 +181,17 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             _sessionVault.AttachProtection(_store, ProtectedSessionStore.CreateDefaultProtector(services));
         _exchange?.Publish(Id, _bridgeHub.AsDelegate());
         KariDownloads.Shared.KariDownloadsBridge.AttachServices(services);
-        return Task.CompletedTask;
+
+        // Eagerly warm-hydrate persistent lists on startup (failures leave _hydrated = false for retry).
+        await _queueService.TryWarmHydrateAsync(ct);
+        await _savedLinks.TryWarmHydrateAsync(ct);
+        await _stagingService.TryWarmHydrateAsync(ct);
     }
 
     public override async Task ShutdownAsync(CancellationToken ct = default)
     {
         _exchange?.WithdrawAll(Id);
+        await _queueService.ShutdownAsync();
         if (_scopeFactory != null)
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
@@ -233,6 +242,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     "queue-changes",
                     "queue-filtering",
                     "queue-retention",
+                    "staging-persistence",
                     "saved-links",
                     "x-archive-companion",
                     "sessions-v2",
@@ -284,7 +294,22 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 {
                     var xInfo = LinkMetadataFetcher.ParseXStatusUrl(url);
                     var matchUrl = xInfo.IsXStatus ? xInfo.CanonicalUrl : url;
-                    var urlMatches = await HostPacer.RunAsync(matchUrl, () => downloaderService.MatchUrlAsync(matchUrl, ct), ct);
+                    IReadOnlyList<Cove.Core.DTOs.DownloaderMatchDto> urlMatches;
+                    string? matchError = null;
+                    try
+                    {
+                        urlMatches = await HostPacer.RunAsync(matchUrl, () => downloaderService.MatchUrlAsync(matchUrl, ct), ct);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        urlMatches = [];
+                        matchError = ex.Message;
+                    }
+
                     var best = SelectPreferredMatch(urlMatches);
                     var isCompanion = xInfo.IsXStatus
                         || string.Equals(best?.DownloaderId, "karinauts.downloaders.xcom.video", StringComparison.OrdinalIgnoreCase)
@@ -300,7 +325,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                         normalizedUrl = best?.NormalizedUrl ?? matchUrl,
                         label = best?.Label ?? url,
                         sourceUrl = best?.SourceUrl,
-                        qualityOptions = best?.QualityOptions
+                        qualityOptions = best?.QualityOptions,
+                        error = matchError
                     };
                 }
                 finally
@@ -537,6 +563,40 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Clear finished or all items from the download queue")
         .WithDescription("Removes completed, skipped, and failed items (or all items when onlyFinished=false) from the persistent download queue.");
+
+        // --- Persistent Paste & Stage list endpoints ---
+        group.MapGet("/staging", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
+            var state = await _stagingService.GetAsync(ct);
+            return Results.Ok(state);
+        })
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
+        .WithSummary("Get persistent Paste & Stage URL list");
+
+        group.MapPut("/staging", async (HttpContext http, [FromBody] BatchStagingStateDto request, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var saved = await _stagingService.SaveAsync(request, ct);
+            return Results.Ok(saved);
+        })
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
+        .WithSummary("Persist Paste & Stage URL list");
+
+        group.MapDelete("/staging", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var cleared = await _stagingService.ClearAsync(ct);
+            return Results.Ok(cleared);
+        })
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
+        .WithSummary("Clear persistent Paste & Stage URL list");
 
         // --- Persistent Save for Later endpoints ---
         group.MapGet("/saved", async (
