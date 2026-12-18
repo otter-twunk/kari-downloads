@@ -71,4 +71,4 @@ npm run verify
 - **Release Tags & Rolling Distribution**: Each extension in [`extensions/catalog.json`](./extensions/catalog.json) has its own `tagPrefix` (e.g., `mysite-downloader/v0.1.0`). Pushing a matching tag triggers [`.gitea/workflows/build.yml`](./.gitea/workflows/build.yml) to build and publish that extension's versioned `.zip` archive to Gitea Releases, while also maintaining:
   - **Static Rolling-Release URLs**: `<repo-url>/releases/download/latest/<extensionId>-latest.zip`
   - **Repo-Wide Feed**: `<repo-url>/releases/download/latest/latest-manifest.json`
-  These rolling endpoints enable one-click installs and automated updates via `ExtensionUpdater` without overriding Cove's official registry base URL.
+  - **Local Cache Sync for `ExtensionUpdater`**: Because `ExtensionUpdater` reads from the local package cache (`C:\Users\harls\Server\cove-data\extension-packages`) by default, run `& 'C:\Users\harls\Server\cove-stack\scripts\Sync-ExtensionPackages.ps1' -SourceId 'kari-downloads-gitea'` once the Gitea Actions build finishes so the new version appears immediately on refresh.

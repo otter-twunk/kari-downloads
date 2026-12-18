@@ -161,4 +161,16 @@ kari-downloads/
   - Alongside versioned releases, `.gitea/workflows/build.yml` maintains a rolling `latest` release providing:
     - **Per-extension static ZIP URL**: `<repo-url>/releases/download/latest/<extensionId>-latest.zip`
     - **Repo-wide static manifest feed URL**: `<repo-url>/releases/download/latest/latest-manifest.json`
-  - In-app updaters (such as `ExtensionUpdater`) query `latest-manifest.json`, compare versions against installed extensions (`GET /api/extensions`), and trigger one-click installs/updates without requiring replacement of Cove's primary `ExtensionRegistryBaseUrl`.
+- **End-to-End Release & Local Cache Sync Steps** (after Kari approves releasing):
+  1. Bump `version` in `extensions/<Name>/extension.json` (at least a patch bump `0.0.1`) and run `npm run verify`.
+  2. Commit and push to `origin/main`, then create and push the release tag `<tagPrefix>v<version>` (e.g., `just-the-gays-tv-downloader/v0.1.12`).
+  3. Monitor the Gitea Actions run until `Build and Release Extensions` succeeds:
+     ```powershell
+     gt run list -R gitea-admin/kari-downloads --no-input
+     ```
+     (Tag pushes automatically update both the versioned release and the rolling `latest` release + `latest-manifest.json`; manual `workflow_dispatch` on `build.yml` is only needed to republish rolling `latest` without a new tag.)
+  4. **Sync the local Cove extension package cache** so Cove's in-app `ExtensionUpdater` (which reads from `C:\Users\harls\Server\cove-data\extension-packages` by default) immediately sees the new version:
+     ```powershell
+     & 'C:\Users\harls\Server\cove-stack\scripts\Sync-ExtensionPackages.ps1' -SourceId 'kari-downloads-gitea'
+     ```
+  5. In Cove, click **Refresh / Check All** in **Extension Updater** and apply the update (or run `Update-CoveExtensions.ps1 -Apply`).
