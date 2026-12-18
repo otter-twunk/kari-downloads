@@ -300,7 +300,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             html, structured.PerformerNames, structured.TagNames, DownloaderUtilities.CleanHtmlFragment);
 
         var streams = ExtractMediaStreams(html, pageUrl);
-        if (!HasProgressiveMp4(streams))
+        if (streams.Count == 0)
         {
             var fallbackUrl = ExtractFallbackMediaUrl(html, pageUrl);
             if (!string.IsNullOrWhiteSpace(fallbackUrl))
@@ -372,14 +372,15 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                 ParsePlayerConfigSourcesJson(json, pageUrl, streams);
         }
 
-        // 4. Check JSON-LD VideoObject.contentUrl if we haven't found a progressive MP4 yet
-        if (!HasProgressiveMp4(streams))
+        // 4. Only check JSON-LD VideoObject.contentUrl and raw videoUrl regex when no authoritative
+        //    player config (mediaDefinitions / flashvars / playerConfig.sources) produced a stream.
+        //    Live boyfriend.tv pages often have stale/404 contentUrl or hover-preview MP4s alongside hlsAuto.
+        if (streams.Count == 0)
         {
             ExtractJsonLdContentUrls(html, pageUrl, streams);
         }
 
-        // 5. Fallback: videoUrl regex property matches (continue scanning if only HLS found so far)
-        if (!HasProgressiveMp4(streams))
+        if (streams.Count == 0)
         {
             foreach (Match match in VideoUrlPropertyRegex.Matches(html))
             {
@@ -395,9 +396,6 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
         return streams;
     }
-
-    private static bool HasProgressiveMp4(IReadOnlyList<MediaStream> streams)
-        => streams.Any(s => s.Format.Equals("mp4", StringComparison.OrdinalIgnoreCase) && !IsHlsUrl(s.VideoUrl));
 
     internal static bool IsHlsUrl(string? url)
     {
@@ -825,55 +823,80 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         host.ReportProgress(8.0, "Inspecting BoyfriendTV stream manifest...");
 
         var activePlaylistUrl = hlsUrl;
-        string playlistText;
+        double? totalDurationSeconds = null;
 
-        using (var initialReq = CreateCdnRequest(hlsUrl, requestHeaders))
-        using (var initialResp = await client.SendAsync(initialReq, HttpCompletionOption.ResponseHeadersRead, ct))
+        try
         {
-            initialResp.EnsureSuccessStatusCode();
-            var contentType = initialResp.Content.Headers.ContentType?.MediaType;
-            var contentLength = initialResp.Content.Headers.ContentLength;
-            await using var respStream = await initialResp.Content.ReadAsStreamAsync(ct);
+            string playlistText;
 
-            var peekBuffer = new byte[512];
-            var peekRead = await ReadPrefixAsync(respStream, peekBuffer, ct);
-
-            if (IsDirectVideoResponse(contentType, peekBuffer.AsSpan(0, peekRead)))
+            using (var initialReq = CreateCdnRequest(hlsUrl, requestHeaders))
+            using (var initialResp = await client.SendAsync(initialReq, HttpCompletionOption.ResponseHeadersRead, ct))
             {
-                var mp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
-                await StreamDirectVideoAsync(respStream, peekBuffer, peekRead, contentLength, mp4Path, host, ct);
-                return mp4Path;
+                initialResp.EnsureSuccessStatusCode();
+                if (initialResp.RequestMessage?.RequestUri is { IsAbsoluteUri: true } finalUri)
+                    activePlaylistUrl = finalUri.AbsoluteUri;
+
+                var contentType = initialResp.Content.Headers.ContentType?.MediaType;
+                var contentLength = initialResp.Content.Headers.ContentLength;
+                await using var respStream = await initialResp.Content.ReadAsStreamAsync(ct);
+
+                var peekBuffer = new byte[512];
+                var peekRead = await ReadPrefixAsync(respStream, peekBuffer, ct);
+
+                if (IsDirectVideoResponse(contentType, peekBuffer.AsSpan(0, peekRead)))
+                {
+                    var mp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
+                    await StreamDirectVideoAsync(respStream, peekBuffer, peekRead, contentLength, mp4Path, host, ct);
+                    return mp4Path;
+                }
+
+                using var ms = new MemoryStream(Math.Max(peekRead, 4096));
+                if (peekRead > 0)
+                    ms.Write(peekBuffer, 0, peekRead);
+                await respStream.CopyToAsync(ms, ct);
+                playlistText = Encoding.UTF8.GetString(ms.ToArray());
             }
 
-            using var ms = new MemoryStream(Math.Max(peekRead, 4096));
-            if (peekRead > 0)
-                ms.Write(peekBuffer, 0, peekRead);
-            await respStream.CopyToAsync(ms, ct);
-            playlistText = Encoding.UTF8.GetString(ms.ToArray());
-        }
-
-        if (playlistText.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
-        {
-            var variants = ParseHlsVariants(playlistText, activePlaylistUrl);
-            var bestVariant = SelectHlsVariant(variants, requestedQualityId, maxHeight);
-            if (bestVariant != null)
+            if (playlistText.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
             {
-                activePlaylistUrl = bestVariant.Url;
-                playlistText = await FetchCdnTextAsync(client, activePlaylistUrl, requestHeaders, ct);
+                var variants = ParseHlsVariants(playlistText, activePlaylistUrl);
+                var bestVariant = SelectHlsVariant(variants, requestedQualityId, maxHeight);
+                if (bestVariant != null)
+                {
+                    var (variantText, variantFinalUrl) = await FetchCdnTextAsync(client, bestVariant.Url, requestHeaders, ct);
+                    activePlaylistUrl = variantFinalUrl;
+                    playlistText = variantText;
+                }
+            }
+
+            var mediaPlaylist = ParseHlsMediaPlaylist(playlistText, activePlaylistUrl);
+            totalDurationSeconds = mediaPlaylist.TotalDurationSeconds;
+
+            if (mediaPlaylist.SegmentUrls.Count > 0 && !mediaPlaylist.RequiresFfmpegDemux)
+            {
+                var tsPath = Path.Combine(host.TempDirectory, "downloaded.ts");
+                return await DownloadHlsSegmentsConcurrentAsync(
+                    client,
+                    mediaPlaylist.SegmentUrls,
+                    tsPath,
+                    requestHeaders,
+                    host,
+                    ct);
             }
         }
-
-        var mediaPlaylist = ParseHlsMediaPlaylist(playlistText, activePlaylistUrl);
-        if (mediaPlaylist.SegmentUrls.Count > 0 && !mediaPlaylist.RequiresFfmpegDemux)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            var tsPath = Path.Combine(host.TempDirectory, "downloaded.ts");
-            return await DownloadHlsSegmentsConcurrentAsync(
-                client,
-                mediaPlaylist.SegmentUrls,
-                tsPath,
-                requestHeaders,
-                host,
-                ct);
+            throw;
+        }
+        catch (Exception)
+        {
+            // Fall back to FFmpeg when the CDN redirects to an unlisted host, rejects HttpClient
+            // headers/TLS, or uses playlist features that require FFmpeg's native HLS demuxer.
+            var ffmpegBinary = ResolveFfmpegPath(_configuration);
+            if (!IsFfmpegAvailable(ffmpegBinary))
+                throw;
+
+            activePlaylistUrl = hlsUrl;
         }
 
         var fallbackMp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
@@ -881,7 +904,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             activePlaylistUrl,
             fallbackMp4Path,
             pageUrl,
-            mediaPlaylist.TotalDurationSeconds,
+            totalDurationSeconds,
             headers,
             host,
             ct);
@@ -1283,7 +1306,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         return req;
     }
 
-    private static async Task<string> FetchCdnTextAsync(
+    private static async Task<(string Text, string FinalUrl)> FetchCdnTextAsync(
         HttpClient client,
         string url,
         IReadOnlyDictionary<string, string> headers,
@@ -1292,7 +1315,11 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         using var req = CreateCdnRequest(url, headers);
         using var resp = await client.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsStringAsync(ct);
+        var finalUrl = resp.RequestMessage?.RequestUri is { IsAbsoluteUri: true } uri
+            ? uri.AbsoluteUri
+            : url;
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        return (text, finalUrl);
     }
 
     private async Task<string> DownloadHlsWithFfmpegAsync(
