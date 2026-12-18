@@ -1000,7 +1000,7 @@ public sealed class SavedLinksService : IDisposable
         {
             try
             {
-                var matches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, ct), ct);
+                var matches = await DedicatedDownloaderMatcher.MatchUrlAsync(url, downloaderService, ct);
                 var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
                 if (best != null)
                 {
@@ -1114,7 +1114,7 @@ public sealed class SavedLinksService : IDisposable
         {
             try
             {
-                var matches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, ct), ct);
+                var matches = await DedicatedDownloaderMatcher.MatchUrlAsync(url, downloaderService, ct);
                 var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
                 if (best != null)
                 {

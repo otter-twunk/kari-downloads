@@ -177,6 +177,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     {
         _scopeFactory = services.GetService<IExtensionServiceScopeFactory>();
         _exchange = services.GetService<IExtensionServiceExchange>();
+        DedicatedDownloaderMatcher.AttachExtensionManager(services.GetService<ExtensionManager>());
         if (_store != null)
             _sessionVault.AttachProtection(_store, ProtectedSessionStore.CreateDefaultProtector(services));
         _exchange?.Publish(Id, _bridgeHub.AsDelegate());
@@ -190,6 +191,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
     public override async Task ShutdownAsync(CancellationToken ct = default)
     {
+        DedicatedDownloaderMatcher.AttachExtensionManager(null);
         _exchange?.WithdrawAll(Id);
         await _queueService.ShutdownAsync();
         if (_scopeFactory != null)
@@ -298,7 +300,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     string? matchError = null;
                     try
                     {
-                        urlMatches = await HostPacer.RunAsync(matchUrl, () => downloaderService.MatchUrlAsync(matchUrl, ct), ct);
+                        urlMatches = await DedicatedDownloaderMatcher.MatchUrlAsync(matchUrl, downloaderService, ct);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {

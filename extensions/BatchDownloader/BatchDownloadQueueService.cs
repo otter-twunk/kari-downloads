@@ -405,7 +405,7 @@ public sealed class BatchDownloadQueueService
                         try
                         {
                             using var matchCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-                            var matches = await HostPacer.RunAsync(cleanedUrl, () => downloaderService.MatchUrlAsync(cleanedUrl, matchCts.Token), matchCts.Token);
+                            var matches = await DedicatedDownloaderMatcher.MatchUrlAsync(cleanedUrl, downloaderService, matchCts.Token);
                             var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
                             if (best == null)
                             {
@@ -496,7 +496,7 @@ public sealed class BatchDownloadQueueService
                     try
                     {
                         using var matchCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-                        var matches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, matchCts.Token), matchCts.Token);
+                        var matches = await DedicatedDownloaderMatcher.MatchUrlAsync(url, downloaderService, matchCts.Token);
                         matchedByIndex[index] = BatchDownloaderExtension.SelectPreferredMatch(matches);
                     }
                     catch (Exception ex)

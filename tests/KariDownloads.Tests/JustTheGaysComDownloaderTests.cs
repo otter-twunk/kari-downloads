@@ -33,6 +33,39 @@ public sealed class JustTheGaysComDownloaderTests
     }
 
     [Fact]
+    public async Task MatchAsync_MatchesFromUrlWithoutHttpRequests()
+    {
+        // Map a throwing handler via an empty FakeDownloaderHost: any HTTP call would fail or 404,
+        // and we also verify a custom throwing IHttpClientFactory is never invoked.
+        var httpCalls = 0;
+        var services = new ServiceCollection();
+        services.AddSingleton<IHttpClientFactory>(new ThrowingHttpClientFactory(() => httpCalls++));
+        using var sp = services.BuildServiceProvider();
+
+        var extension = new JustTheGaysComDownloaderExtension();
+        await extension.InitializeAsync(sp);
+
+        var match = await extension.MatchAsync(
+            "https://justthegays.com/video/237864-evan-ginger-is-always-horny-after-the-gym-a-naked-solo/",
+            CancellationToken.None);
+
+        Assert.Equal(0, httpCalls);
+        Assert.NotNull(match);
+        Assert.Equal(JustTheGaysComDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
+        Assert.Equal("https://justthegays.com/video/237864-evan-ginger-is-always-horny-after-the-gym-a-naked-solo/", match.NormalizedUrl);
+        Assert.Equal("Evan Ginger Is Always Horny After The Gym A Naked Solo", match.Label);
+    }
+
+    private sealed class ThrowingHttpClientFactory(Action onCreate) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name)
+        {
+            onCreate();
+            throw new InvalidOperationException("MatchAsync must not make HTTP requests.");
+        }
+    }
+
+    [Fact]
     public async Task JustTheGaysCom_VideoSceneHtml_DownloadsDirectMp4AndExtractsMetadata()
     {
         const string pageUrl = "https://justthegays.com/video/15307-danny-senpai-and-trent-benz-fuck-outside-102622/";
@@ -82,7 +115,7 @@ public sealed class JustTheGaysComDownloaderTests
 
         var match = await extension.MatchAsync(pageUrl, CancellationToken.None);
         Assert.NotNull(match);
-        Assert.Equal("Danny Senpai and Trent Benz fuck outside", match.Label);
+        Assert.Equal("Danny Senpai And Trent Benz Fuck Outside", match.Label);
 
         var result = await extension.DownloadAsync(
             new DownloaderRequest(

@@ -95,14 +95,36 @@ public sealed class JustTheGaysComDownloaderExtension : CoveExtensionBase, IDown
             return null;
 
         var normalizedUrl = NormalizeSupportedUrl(url);
-        var pageInfo = await TryInspectPageAsync(normalizedUrl, host: null, ct);
+
+        // Return cached page info if already inspected; otherwise match purely from URL structure
+        // without hitting justthegays.com (which is slow and sits behind a Sucuri rate-limiting firewall).
+        // Full page inspection and metadata extraction happen during DownloadAsync.
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync("justthegays.com", ct);
+        if (_pageCache.TryGetValue($"{normalizedUrl}|{revision}", out var cached) && cached.Expiry > DateTime.UtcNow)
+        {
+            return new DownloaderUrlMatch(
+                PrimaryDescriptor.Id,
+                cached.Page.PageUrl,
+                QualityOptions: null,
+                Label: cached.Page.Title,
+                SourceUrl: string.Equals(url, cached.Page.PageUrl, StringComparison.OrdinalIgnoreCase) ? null : url);
+        }
 
         return new DownloaderUrlMatch(
             PrimaryDescriptor.Id,
-            pageInfo?.PageUrl ?? normalizedUrl,
+            normalizedUrl,
             QualityOptions: null,
-            Label: pageInfo?.Title ?? DownloaderUtilities.DeriveTitleFromUrl(normalizedUrl, "JustTheGays.com Video"),
-            SourceUrl: string.Equals(url, pageInfo?.PageUrl ?? normalizedUrl, StringComparison.OrdinalIgnoreCase) ? null : url);
+            Label: DeriveMatchLabel(normalizedUrl),
+            SourceUrl: string.Equals(url, normalizedUrl, StringComparison.OrdinalIgnoreCase) ? null : url);
+    }
+
+    internal static string DeriveMatchLabel(string url)
+    {
+        var terms = ExtractSearchTermsFromUrl(url);
+        if (!string.IsNullOrWhiteSpace(terms))
+            return CultureInfo.InvariantCulture.TextInfo.ToTitleCase(terms);
+
+        return DownloaderUtilities.DeriveTitleFromUrl(url, "JustTheGays.com Video");
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

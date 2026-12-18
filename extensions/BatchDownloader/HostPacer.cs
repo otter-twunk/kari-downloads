@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace BatchDownloader;
 
@@ -36,6 +37,40 @@ internal static class HostPacer
                 await Delay(wait, ct);
             slot.NextStart = Clock() + SameHostInterval;
             return await action();
+        }
+        finally
+        {
+            slot.Lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="action"/> under the per-host lock and only advances the cooldown timer
+    /// when <paramref name="shouldPaceAfter"/> returns true (e.g., when a network fetch occurred
+    /// rather than an instant local URL-pattern match).
+    /// </summary>
+    public static async Task<T> RunConditionalAsync<T>(
+        string url,
+        Func<Task<T>> action,
+        Func<T, TimeSpan, bool> shouldPaceAfter,
+        CancellationToken ct)
+    {
+        var slot = Slots.GetOrAdd(HostKey(url), _ => new HostSlot());
+        await slot.Lock.WaitAsync(ct);
+        try
+        {
+            var wait = slot.NextStart - Clock();
+            if (wait > TimeSpan.Zero)
+                await Delay(wait, ct);
+
+            var sw = Stopwatch.StartNew();
+            var result = await action();
+            sw.Stop();
+
+            if (shouldPaceAfter(result, sw.Elapsed))
+                slot.NextStart = Clock() + SameHostInterval;
+
+            return result;
         }
         finally
         {
