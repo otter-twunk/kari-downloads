@@ -969,6 +969,38 @@ public sealed class AccessHardeningTests : IDisposable
         Assert.DoesNotContain("ScraperUtilities.FetchHtmlAsync", scaffolder, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task SessionVault_RateLimitedBarrier_DoesNotRequireUserAction_AndExpiresToReady()
+    {
+        var now = new DateTimeOffset(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+        var vault = new BatchSessionVaultService(protector: null, () => now);
+        var retryAt = now.AddMinutes(10);
+
+        var reportType = typeof(BatchSessionVaultService).Assembly.GetType("KariDownloads.Shared.BridgedBarrierReport", throwOnError: true)!;
+        var report = Activator.CreateInstance(reportType, "boyfriend.tv", "RATE_LIMITED", "Rate limited", (DateTimeOffset?)retryAt)!;
+        var reportMethod = typeof(BatchSessionVaultService).GetMethod("ReportBarrierAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+        await (Task)reportMethod.Invoke(vault, [report, CancellationToken.None])!;
+
+        var active = await vault.ListStatusV2Async();
+        var item = Assert.Single(active, s => s.SiteKey == "boyfriend.tv");
+        Assert.Equal("RATE_LIMITED", item.BarrierState);
+        Assert.Equal(retryAt, item.BarrierRetryAt);
+        Assert.False(item.RequiresUserAction);
+
+        // Once RetryAt passes, status reports READY instead of stale RATE_LIMITED.
+        now = retryAt.AddSeconds(1);
+        var expired = await vault.ListStatusV2Async();
+        var afterExpiry = Assert.Single(expired, s => s.SiteKey == "boyfriend.tv");
+        Assert.Equal("READY", afterExpiry.BarrierState);
+        Assert.Null(afterExpiry.BarrierRetryAt);
+
+        // Explicit clear on successful download also resets RATE_LIMITED immediately.
+        now = new DateTimeOffset(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+        await vault.ClearRateLimitBarrierAsync("https://www.boyfriendtv.com/videos/1426460/selector/");
+        var cleared = await vault.ListStatusV2Async();
+        Assert.Equal("READY", Assert.Single(cleared, s => s.SiteKey == "boyfriend.tv").BarrierState);
+    }
+
     #endregion
 
     #region Helpers

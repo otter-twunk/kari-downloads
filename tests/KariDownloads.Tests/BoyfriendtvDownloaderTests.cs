@@ -5,8 +5,33 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace KariDownloads.Tests;
 
-public sealed class BoyfriendtvDownloaderTests
+[Collection("SiteRequestGate")]
+public sealed class BoyfriendtvDownloaderTests : IDisposable
 {
+    private static readonly Type DownloaderGateType =
+        typeof(BoyfriendtvDownloaderExtension).Assembly.GetType("KariDownloads.Shared.SiteRequestGate", throwOnError: true)!;
+    private static readonly Type DownloaderBridgeType =
+        typeof(BoyfriendtvDownloaderExtension).Assembly.GetType("KariDownloads.Shared.KariDownloadsBridge", throwOnError: true)!;
+
+    public BoyfriendtvDownloaderTests()
+    {
+        ResetDownloaderGate();
+    }
+
+    public void Dispose()
+    {
+        ResetDownloaderGate(restoreDefaults: true);
+    }
+
+    private static void ResetDownloaderGate(bool restoreDefaults = false)
+    {
+        DownloaderBridgeType.GetMethod("DetachExchangeForTests", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!.Invoke(null, null);
+        DownloaderGateType.GetMethod("ResetForTests", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!.Invoke(null, null);
+        DownloaderGateType.GetField("Clock", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!
+            .SetValue(null, (Func<DateTimeOffset>)(() => DateTimeOffset.UtcNow));
+        DownloaderGateType.GetField("Delay", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!
+            .SetValue(null, restoreDefaults ? (Func<TimeSpan, CancellationToken, Task>)Task.Delay : (Func<TimeSpan, CancellationToken, Task>)((_, _) => Task.CompletedTask));
+    }
     private const string SampleVideoPageUrl = "https://www.boyfriendtv.com/videos/1426460/selector/";
     private const string CanonicalVideoPageUrl = "https://www.boyfriend.tv/videos/1426460/selector/";
     private const string Stream1080Url = "https://cdn.boyfriendtv.com/media/stream_1080p.mp4";
@@ -556,6 +581,110 @@ public sealed class BoyfriendtvDownloaderTests
 
         Assert.Equal(["Jason Crew"], result.Performers);
         Assert.Equal(["Anal"], result.Tags);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_WhenRateLimited429_BlocksHostGate_AndSkipsSubsequentMatchNetworkCalls()
+    {
+        var hitCount = 0;
+        using var harness = new FakeDownloaderHost();
+        harness.MapResponse(CanonicalVideoPageUrl, _ =>
+        {
+            hitCount++;
+            var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("Too Many Requests")
+            };
+            resp.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(10));
+            return resp;
+        });
+
+        var extension = new BoyfriendtvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var firstEx = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                SampleVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv", "boyfriendtv.com"])),
+            harness,
+            CancellationToken.None));
+
+        Assert.Equal(1, hitCount);
+        Assert.Equal("RATE_LIMITED", firstEx.Data["KariAccessCode"]?.ToString());
+
+        // Subsequent DownloadAsync fails fast on the host gate without touching the network.
+        var secondEx = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                SampleVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv", "boyfriendtv.com"])),
+            harness,
+            CancellationToken.None));
+
+        Assert.Equal(1, hitCount);
+        Assert.Equal("HOST_GATE_BLOCKED", secondEx.Data["KariAccessCode"]?.ToString());
+
+        // Subsequent MatchAsync skips network inspection while the host gate is blocked.
+        var match = await extension.MatchAsync(SampleVideoPageUrl, CancellationToken.None);
+        Assert.NotNull(match);
+        Assert.Equal(1, hitCount);
+    }
+
+    [Fact]
+    public async Task DownloadAndScrape_ShareHtmlCacheAcrossExtensions_WithSingleNetworkHit()
+    {
+        var pageHits = 0;
+        using var harness = new FakeDownloaderHost()
+            .MapBytes(Stream1080Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+        harness.MapResponse(CanonicalVideoPageUrl, _ =>
+        {
+            pageHits++;
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(RealisticPageHtml)
+            };
+        });
+
+        var exchange = new ExtensionServiceExchange();
+        var hub = new KariDownloads.Shared.KariDownloadsBridgeHub();
+        exchange.Publish("karinauts.tools.batch-downloader", hub.AsDelegate());
+
+        var services = new ServiceCollection()
+            .AddSingleton(harness.HttpClients)
+            .AddSingleton<IExtensionServiceExchange>(exchange)
+            .BuildServiceProvider();
+
+        var downloader = new BoyfriendtvDownloaderExtension();
+        await downloader.InitializeAsync(services);
+
+        var scraper = new BoyfriendtvScraper.BoyfriendtvScraperExtension();
+        await scraper.InitializeAsync(services);
+
+        var dlResult = await downloader.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                SampleVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv", "boyfriendtv.com", "cdn.boyfriendtv.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(dlResult);
+        Assert.Equal(1, pageHits);
+
+        var scraped = await scraper.ScrapeVideoAsync(
+            new ScraperRequest<Cove.Core.DTOs.VideoScrapeInput>(
+                BoyfriendtvScraper.BoyfriendtvScraperExtension.VideoScraperId,
+                new Cove.Core.DTOs.VideoScrapeInput { Url = SampleVideoPageUrl },
+                new ScraperPermissions(["boyfriend.tv", "boyfriendtv.com"])),
+            CancellationToken.None);
+
+        Assert.NotNull(scraped);
+        Assert.Equal("Handsome Twink First Audition", scraped.Title);
+        Assert.Equal(1, pageHits);
     }
 
     private sealed class StubLoginProvider(Cove.Plugins.DownloaderSiteLogin login) : Cove.Plugins.IDownloaderSiteLoginProvider

@@ -396,7 +396,9 @@ internal static class AccessClassifier
         || body.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsConsentWall(string body)
-        => body.Contains("rta-section", StringComparison.OrdinalIgnoreCase)
+        => body.Contains("cb-rta-locked", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("class=\"rta-section\"", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("class='rta-section'", StringComparison.OrdinalIgnoreCase)
         || body.Contains("rta_terms_accepted", StringComparison.OrdinalIgnoreCase)
         || body.Contains("agegate", StringComparison.OrdinalIgnoreCase);
 

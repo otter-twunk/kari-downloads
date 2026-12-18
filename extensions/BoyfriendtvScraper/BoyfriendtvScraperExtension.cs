@@ -423,29 +423,15 @@ public sealed class BoyfriendtvScraperExtension : CoveExtensionBase, IScraperPro
             SafeExtensionName,
             ct);
 
-        var userAgent = BoyfriendtvAuthHelper.GetConfiguredUserAgent(
+        return await BoyfriendtvAuthHelper.FetchPageHtmlAsync(
+            client,
+            url,
+            headers,
             _configuration,
             SafeExtensionId,
             SafeExtensionName,
-            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
-                ? pushedUa
-                : ScraperUtilities.DefaultUserAgent);
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.UserAgent.TryParseAdd(userAgent);
-        request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-        foreach (var (key, value) in headers)
-        {
-            if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
-                request.Headers.TryAddWithoutValidation(key, value);
-        }
-
-        using var response = await client.SendAsync(request, ct);
-        var html = await response.Content.ReadAsStringAsync(ct);
-
-        await BoyfriendtvAuthHelper.ThrowIfBlockedOrAgeGatedAsync(response, html, url, ct);
-        response.EnsureSuccessStatusCode();
-        return html;
+            ScraperUtilities.DefaultUserAgent,
+            ct);
     }
 
     private static bool TryFindPersonElement(JsonElement root, out JsonElement personElem)

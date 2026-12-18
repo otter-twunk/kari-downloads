@@ -196,6 +196,9 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
     internal async Task<ResolvedMediaPage?> TryInspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
+        if (SiteRequestGate.IsBlocked("https://boyfriend.tv/"))
+            return null;
+
         try
         {
             var client = CreateHttpClient(host);
@@ -242,28 +245,15 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         if (_pageCache.TryGetValue(cacheKey, out var entry) && entry.Expiry > DateTime.UtcNow)
             return entry.Page;
 
-        var userAgent = BoyfriendtvAuthHelper.GetConfiguredUserAgent(
+        var html = await BoyfriendtvAuthHelper.FetchPageHtmlAsync(
+            client,
+            url,
+            headers,
             _configuration,
             SafeExtensionId,
             SafeExtensionName,
-            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
-                ? pushedUa
-                : DownloaderUtilities.DefaultUserAgent);
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.UserAgent.TryParseAdd(userAgent);
-        request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-        foreach (var (key, value) in headers)
-        {
-            if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
-                request.Headers.TryAddWithoutValidation(key, value);
-        }
-
-        using var response = await client.SendAsync(request, ct);
-        var html = await response.Content.ReadAsStringAsync(ct);
-
-        await BoyfriendtvAuthHelper.ThrowIfBlockedOrAgeGatedAsync(response, html, url, ct);
-        response.EnsureSuccessStatusCode();
+            DownloaderUtilities.DefaultUserAgent,
+            ct);
 
         var parsed = ParsePage(html, url);
         _pageCache[cacheKey] = (parsed, DateTime.UtcNow.AddMinutes(5));

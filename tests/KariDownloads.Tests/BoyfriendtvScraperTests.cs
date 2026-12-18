@@ -6,8 +6,33 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace KariDownloads.Tests;
 
-public sealed class BoyfriendtvScraperTests
+[Collection("SiteRequestGate")]
+public sealed class BoyfriendtvScraperTests : IDisposable
 {
+    private static readonly Type ScraperGateType =
+        typeof(BoyfriendtvScraperExtension).Assembly.GetType("KariDownloads.Shared.SiteRequestGate", throwOnError: true)!;
+    private static readonly Type ScraperBridgeType =
+        typeof(BoyfriendtvScraperExtension).Assembly.GetType("KariDownloads.Shared.KariDownloadsBridge", throwOnError: true)!;
+
+    public BoyfriendtvScraperTests()
+    {
+        ResetScraperGate();
+    }
+
+    public void Dispose()
+    {
+        ResetScraperGate(restoreDefaults: true);
+    }
+
+    private static void ResetScraperGate(bool restoreDefaults = false)
+    {
+        ScraperBridgeType.GetMethod("DetachExchangeForTests", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!.Invoke(null, null);
+        ScraperGateType.GetMethod("ResetForTests", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!.Invoke(null, null);
+        ScraperGateType.GetField("Clock", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!
+            .SetValue(null, (Func<DateTimeOffset>)(() => DateTimeOffset.UtcNow));
+        ScraperGateType.GetField("Delay", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!
+            .SetValue(null, restoreDefaults ? (Func<TimeSpan, CancellationToken, Task>)Task.Delay : (Func<TimeSpan, CancellationToken, Task>)((_, _) => Task.CompletedTask));
+    }
     private const string VideoUrl = "https://www.boyfriendtv.com/videos/1426460/handsome-twink-audition/";
     private const string PerformerUrl = "https://www.boyfriendtv.com/pornstars/scott-demarco-2077/";
     private const string CanonicalVideoUrl = "https://www.boyfriend.tv/videos/1426460/handsome-twink-audition/";

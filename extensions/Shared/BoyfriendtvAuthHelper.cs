@@ -15,6 +15,7 @@ namespace KariDownloads.Shared;
 internal sealed class BoyfriendtvAuthHelper
 {
     public static readonly string[] SupportedDomains = ["boyfriend.tv", "boyfriendtv.com"];
+    public static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
 
     private static readonly Regex FormRegex = new(
         @"(?is)<form\b(?<attrs>[^>]*)>(?<body>.*?)</form>",
@@ -107,6 +108,101 @@ internal sealed class BoyfriendtvAuthHelper
         return "https://www.boyfriend.tv";
     }
 
+    public static async Task<string> FetchPageHtmlAsync(
+        HttpClient client,
+        string url,
+        IReadOnlyDictionary<string, string> headers,
+        IConfiguration? configuration,
+        string extensionId,
+        string extensionName,
+        string defaultUserAgent,
+        CancellationToken ct)
+    {
+        url = CanonicalizePageUrl(url);
+        const string hostKey = "boyfriend.tv";
+        var minIntervalMs = (long)Math.Max(0, SiteRequestInterval.TotalMilliseconds);
+
+        var userAgent = GetConfiguredUserAgent(
+            configuration,
+            extensionId,
+            extensionName,
+            headers.TryGetValue("User-Agent", out var pushedUa) && !string.IsNullOrWhiteSpace(pushedUa)
+                ? pushedUa
+                : defaultUserAgent);
+
+        var revision = await KariDownloadsBridge.GetSiteRevisionAsync(hostKey, ct);
+        var cookieHash = KariDownloadsBridge.ComputeCookieHash(headers);
+        var cacheKey = $"boyfriend.tv|{KariDownloadsBridge.StripFragment(url)}|{revision}|{cookieHash}|{userAgent}";
+
+        var cachedHtml = await KariDownloadsBridge.TryGetCachedHtmlAsync(cacheKey, SiteRequestGate.Clock(), ct);
+        if (!string.IsNullOrEmpty(cachedHtml))
+            return cachedHtml;
+
+        var acquire = await KariDownloadsBridge.AcquireHostGateAsync(hostKey, minIntervalMs, SiteRequestGate.Clock(), ct);
+        if (!acquire.Allowed)
+        {
+            var blockedUntil = acquire.BlockedUntil ?? SiteRequestGate.Clock() + SiteRequestGate.DefaultBlock;
+            var failure = new AccessFailure(hostKey, hostKey, AccessKind.RateLimited, "HOST_GATE_BLOCKED", blockedUntil);
+            var msg = string.IsNullOrWhiteSpace(acquire.BlockReason)
+                ? AccessWire.FormatUserMessage(failure)
+                : acquire.BlockReason!;
+            throw AccessWire.ToCompatibleException(failure, msg);
+        }
+
+        DateTimeOffset? blockedUntilToRelease = null;
+        string? blockReasonToRelease = null;
+        try
+        {
+            if (acquire.WaitMs > 0)
+                await SiteRequestGate.Delay(TimeSpan.FromMilliseconds(acquire.WaitMs), ct);
+
+            cachedHtml = await KariDownloadsBridge.TryGetCachedHtmlAsync(cacheKey, SiteRequestGate.Clock(), ct);
+            if (!string.IsNullOrEmpty(cachedHtml))
+                return cachedHtml;
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.UserAgent.TryParseAdd(userAgent);
+            request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
+            foreach (var (key, value) in headers)
+            {
+                if (!string.Equals(key, "User-Agent", StringComparison.OrdinalIgnoreCase))
+                    request.Headers.TryAddWithoutValidation(key, value);
+            }
+
+            using var response = await client.SendAsync(request, ct);
+            var html = await response.Content.ReadAsStringAsync(ct);
+
+            try
+            {
+                await ThrowIfBlockedOrAgeGatedAsync(response, html, url, ct);
+            }
+            catch (Exception ex) when (AccessWire.TryRead(ex, out var failure) && failure != null)
+            {
+                if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired)
+                {
+                    blockedUntilToRelease = failure.RetryAt ?? SiteRequestGate.Clock() + SiteRequestGate.DefaultBlock;
+                    blockReasonToRelease = ex.Message;
+                }
+                throw;
+            }
+
+            response.EnsureSuccessStatusCode();
+            await KariDownloadsBridge.StoreCachedHtmlAsync(cacheKey, html, SiteRequestGate.Clock(), ct);
+            return html;
+        }
+        finally
+        {
+            await KariDownloadsBridge.ReleaseHostGateAsync(
+                hostKey,
+                acquire.LeaseId,
+                minIntervalMs,
+                SiteRequestGate.Clock(),
+                blockedUntilToRelease,
+                blockReasonToRelease,
+                CancellationToken.None);
+        }
+    }
+
     public static async Task ThrowIfBlockedOrAgeGatedAsync(HttpResponseMessage response, string html, string url, CancellationToken ct)
     {
         var statusCode = response.StatusCode;
@@ -115,7 +211,7 @@ internal sealed class BoyfriendtvAuthHelper
 
         if (statusCode == HttpStatusCode.TooManyRequests)
         {
-            var retryAt = AccessClassifier.ResolveRetryAt(response, DateTimeOffset.UtcNow);
+            var retryAt = AccessClassifier.ResolveRetryAt(response, SiteRequestGate.Clock());
             var failure = new AccessFailure(siteKey, host, AccessKind.RateLimited, "RATE_LIMITED", retryAt, (int)statusCode);
             var msg = AccessWire.FormatUserMessage(failure);
             await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.RateLimited, msg, retryAt, ct);

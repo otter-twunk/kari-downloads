@@ -1261,10 +1261,18 @@ public sealed class BatchDownloadQueueService
                         _stateLock.Release();
                     }
 
-                    if (completedForSync != null && _savedLinks != null)
+                    if (completedForSync != null)
                     {
-                        try { await _savedLinks.OnQueueItemCompletedAsync(completedForSync, CancellationToken.None); }
-                        catch { /* best-effort saved-link sync */ }
+                        if (_sessionVault != null)
+                        {
+                            try { await _sessionVault.ClearRateLimitBarrierAsync(completedForSync.Url, CancellationToken.None); }
+                            catch { /* best-effort barrier clear */ }
+                        }
+                        if (_savedLinks != null)
+                        {
+                            try { await _savedLinks.OnQueueItemCompletedAsync(completedForSync, CancellationToken.None); }
+                            catch { /* best-effort saved-link sync */ }
+                        }
                     }
                 }
                 catch (OperationCanceledException)
@@ -1561,6 +1569,10 @@ public sealed class BatchDownloadQueueService
 
     private static string? TryGetHostKey(string? url)
     {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(url);
+        if (!string.IsNullOrWhiteSpace(normalized))
+            return normalized;
+
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
             return null;
         var host = uri.IdnHost;

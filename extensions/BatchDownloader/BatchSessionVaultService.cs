@@ -1045,13 +1045,43 @@ public sealed class BatchSessionVaultService
                     Revision = 0,
                     CapturedAt = now,
                     RetainUntil = now,
-                    VerificationState = "REQUIRES_USER",
+                    VerificationState = report.State is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+                        ? "REQUIRES_USER"
+                        : "UNVERIFIED",
                     BarrierState = report.State,
                     BarrierMessage = report.Message,
                     BarrierRetryAt = report.RetryAt
                 };
             }
             await PersistUnlockedAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    internal async Task ClearRateLimitBarrierAsync(string hostOrSiteKey, CancellationToken ct = default)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(hostOrSiteKey);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return;
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            if (_sessions.TryGetValue(normalized, out var existing) &&
+                string.Equals(existing.BarrierState, "RATE_LIMITED", StringComparison.OrdinalIgnoreCase))
+            {
+                _sessions[normalized] = existing with
+                {
+                    BarrierState = "READY",
+                    BarrierMessage = null,
+                    BarrierRetryAt = null
+                };
+                await PersistUnlockedAsync(CancellationToken.None);
+            }
         }
         finally
         {
@@ -1087,6 +1117,8 @@ public sealed class BatchSessionVaultService
             ? (nextExp != default && nextExp < s.RetainUntil ? nextExp : s.RetainUntil)
             : null;
 
+        var expiredRateLimit = s.BarrierState == "RATE_LIMITED" && s.BarrierRetryAt.HasValue && s.BarrierRetryAt.Value <= now;
+
         return new RedactedSiteSessionDto
         {
             SiteKey = s.SiteKey,
@@ -1096,9 +1128,9 @@ public sealed class BatchSessionVaultService
             CapturedAt = s.CapturedAt,
             ExpiresAt = expiresAt,
             IsExpired = s.RetainUntil <= now || usable.Count == 0,
-            BarrierState = s.BarrierState,
-            BarrierMessage = s.BarrierMessage,
-            BarrierRetryAt = s.BarrierRetryAt
+            BarrierState = expiredRateLimit ? "READY" : s.BarrierState,
+            BarrierMessage = expiredRateLimit ? null : s.BarrierMessage,
+            BarrierRetryAt = expiredRateLimit ? null : s.BarrierRetryAt
         };
     }
 
@@ -1109,7 +1141,9 @@ public sealed class BatchSessionVaultService
         var names = usable.Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
         var nextCookieExp = usable.Where(c => c.ExpiresAt.HasValue).Select(c => c.ExpiresAt!.Value).OrderBy(x => x).FirstOrDefault();
         var rateLimited = s.BarrierState == "RATE_LIMITED" && s.BarrierRetryAt.HasValue && s.BarrierRetryAt.Value > now;
-        var requiresUser = s.BarrierState is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+        var expiredRateLimit = s.BarrierState == "RATE_LIMITED" && s.BarrierRetryAt.HasValue && s.BarrierRetryAt.Value <= now;
+        var effectiveBarrierState = expiredRateLimit ? "READY" : s.BarrierState;
+        var requiresUser = effectiveBarrierState is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
             || s.VerificationState == "REQUIRES_USER";
 
         return new SiteSessionStatusV2Dto
@@ -1125,9 +1159,9 @@ public sealed class BatchSessionVaultService
             VerificationState = s.VerificationState,
             LastValidatedAt = s.LastValidatedAt,
             NextCookieExpiry = nextCookieExp == default ? null : nextCookieExp,
-            BarrierState = s.BarrierState,
-            BarrierMessage = s.BarrierMessage,
-            BarrierRetryAt = s.BarrierRetryAt,
+            BarrierState = effectiveBarrierState,
+            BarrierMessage = expiredRateLimit ? null : s.BarrierMessage,
+            BarrierRetryAt = expiredRateLimit ? null : s.BarrierRetryAt,
             CanProbe = !rateLimited && usable.Count > 0 && s.RetainUntil > now,
             RequiresUserAction = requiresUser,
             StoreState = _protectedStore.StoreState

@@ -68,7 +68,7 @@ internal static class SitePolicyRegistry
             SiteKey: "boyfriend.tv",
             PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                "boyfriend.tv", "www.boyfriend.tv", "boyfriendtv.com", "www.boyfriendtv.com"
+                "www.boyfriend.tv", "boyfriend.tv", "boyfriendtv.com", "www.boyfriendtv.com"
             },
             AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
@@ -83,7 +83,7 @@ internal static class SitePolicyRegistry
                 "PHPSESSID", "age_verified", "rta_terms_accepted", "remember_me", "kt_member", "kt_ips", "kt_tcookie"
             },
             CookiePrefixes: ["kt_"],
-            PageInterval: TimeSpan.FromMilliseconds(350),
+            PageInterval: TimeSpan.FromSeconds(2.5),
             MediaConcurrency: 2),
 
         new(
