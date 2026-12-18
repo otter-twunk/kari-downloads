@@ -262,4 +262,66 @@ public sealed class XcomDownloaderTests
             Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"), [], default));
         Assert.Contains("install yt-dlp", error.Message);
     }
+
+    [Fact]
+    public async Task ForwardingAdapterRoutesStatusToXArchiveWithLabelAndIdempotencyKey()
+    {
+        string? capturedBody = null;
+        string? capturedAuth = null;
+        string? capturedIdempotency = null;
+        using var host = new FakeDownloaderHost().MapResponse("http://127.0.0.1:8099/api/intake/batches", req =>
+        {
+            capturedAuth = req.Headers.Authorization?.ToString();
+            capturedIdempotency = req.Headers.TryGetValues("Idempotency-Key", out var vals) ? vals.FirstOrDefault() : null;
+            capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+            return new HttpResponseMessage(System.Net.HttpStatusCode.Created)
+            {
+                Content = new StringContent("""{"batchId":"batch-xcom-99"}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        using var services = new ServiceCollection()
+            .AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["forwardToXArchive"] = "true",
+                ["xArchiveUrl"] = "http://127.0.0.1:8099",
+                ["xArchiveToken"] = "test-secret-token"
+            }).Build())
+            .BuildServiceProvider();
+
+        var extension = new XcomDownloaderExtension();
+        await extension.InitializeAsync(services);
+
+        var match = await extension.MatchAsync(Page, default);
+        Assert.NotNull(match);
+        Assert.Contains("Forward to x-archive", match.Label);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(Request(), host, default));
+        Assert.Contains("batch-xcom-99", ex.Message);
+        Assert.Equal("Bearer test-secret-token", capturedAuth);
+        Assert.Equal("cove-xcom-123456789", capturedIdempotency);
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        Assert.Equal("cove-xcom-adapter", doc.RootElement.GetProperty("label").GetString());
+        Assert.Equal(Page, doc.RootElement.GetProperty("urls")[0].GetString());
+        Assert.Empty(Directory.GetFileSystemEntries(host.TempDirectory));
+    }
+
+    [Fact]
+    public async Task ForwardingAdapterRejectsNonLoopbackXArchiveUrl()
+    {
+        using var host = new FakeDownloaderHost();
+        using var services = new ServiceCollection()
+            .AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["forwardToXArchive"] = "true",
+                ["xArchiveUrl"] = "https://evil.example:8099"
+            }).Build())
+            .BuildServiceProvider();
+
+        var extension = new XcomDownloaderExtension();
+        await extension.InitializeAsync(services);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => extension.DownloadAsync(Request(), host, default));
+        Assert.Contains("loopback", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
 }

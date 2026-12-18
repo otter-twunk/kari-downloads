@@ -1,8 +1,8 @@
 {
   "id": "karinauts.downloaders.xcom",
   "name": "X / Twitter Downloader",
-  "version": "0.1.5",
-  "description": "Resolves public X/Twitter videos with yt-dlp and downloads progressive MP4s, with an opt-in public photo/gallery fallback.",
+  "version": "0.2.0",
+  "description": "Thin forwarding adapter routing X/Twitter status URLs to the canonical x-archive companion service (/api/intake/batches), with optional local yt-dlp fallback.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
   "categories": [
@@ -24,7 +24,9 @@
       "api.x.com",
       "api.twitter.com",
       "cdn.syndication.twimg.com",
-      "amp.twimg.com"
+      "amp.twimg.com",
+      "127.0.0.1",
+      "localhost"
     ],
     "scraperRuntime": [],
     "downloaderRuntime": [
@@ -37,7 +39,9 @@
       "api.x.com",
       "api.twitter.com",
       "cdn.syndication.twimg.com",
-      "amp.twimg.com"
+      "amp.twimg.com",
+      "127.0.0.1",
+      "localhost"
     ],
     "process": [
       "yt-dlp"
@@ -64,6 +68,24 @@
     }
   ],
   "settings": [
+    {
+      "type": "BOOLEAN",
+      "name": "forwardToXArchive",
+      "displayName": "Forward to x-archive (recommended)",
+      "description": "When enabled (default), forwards X/Twitter status URLs to the loopback x-archive companion service (/api/intake/batches) for canonical archiving and CoveLibrarian handoff. Disable to use legacy local yt-dlp resolution."
+    },
+    {
+      "type": "STRING",
+      "name": "xArchiveUrl",
+      "displayName": "x-archive loopback URL",
+      "description": "Loopback base URL for the x-archive companion service (default: http://127.0.0.1:8099). Non-loopback hosts are rejected."
+    },
+    {
+      "type": "STRING",
+      "name": "xArchiveToken",
+      "displayName": "x-archive API token (optional)",
+      "description": "Bearer token for x-archive /api/intake/batches. Falls back to X_ARCHIVE_ADMIN_TOKEN or COVE_LIBRARIAN_X_ARCHIVE_TOKEN environment variables when blank."
+    },
     {
       "type": "STRING",
       "name": "cookiesFile",
