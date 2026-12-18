@@ -226,6 +226,13 @@ internal sealed class LoopbackCoveApiClient : IDisposable
         }
     }
 
+    public async Task<List<ScraperSummaryDto>?> ListScrapersAsync(IServiceProvider sp, CancellationToken ct)
+    {
+        var baseUri = ResolveLoopbackBaseUri(sp);
+        return await SendJsonAsync<List<ScraperSummaryDto>>(
+            sp, baseUri, HttpMethod.Get, "/api/system/scrapers", payload: null, ct);
+    }
+
     internal static ScraperSummaryDto? ResolveBestUrlScraper(string url, IReadOnlyList<ScraperSummaryDto> scrapers)
     {
         if (string.IsNullOrWhiteSpace(url))

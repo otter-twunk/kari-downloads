@@ -65,6 +65,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     private readonly BatchSessionVaultService _sessionVault = new();
     private readonly LoopbackCoveApiClient _loopbackClient = new();
     private readonly BatchDownloadQueueService _queueService;
+    private readonly SavedLinksService _savedLinks;
     private readonly KariDownloadsBridgeHub _bridgeHub;
     private IExtensionServiceExchange? _exchange;
     private IExtensionServiceScopeFactory? _scopeFactory;
@@ -73,6 +74,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     public BatchDownloaderExtension()
     {
         _queueService = new BatchDownloadQueueService(_loopbackClient);
+        _savedLinks = new SavedLinksService(null, _loopbackClient);
+        _queueService.AttachSavedLinks(_savedLinks);
         _bridgeHub = new KariDownloadsBridgeHub(
             sessionLookup: (siteKey, ct) => _sessionVault.GetForBridgeAsync(siteKey, ct),
             barrierReporter: (report, ct) => _sessionVault.ReportBarrierAsync(report, ct),
@@ -83,18 +86,21 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
     public BatchDownloadQueueService QueueService => _queueService;
     public BatchSessionVaultService SessionVault => _sessionVault;
+    public SavedLinksService SavedLinks => _savedLinks;
 
     public void SetStore(IExtensionStore store)
     {
         _store = store;
         _queueService.AttachStore(store);
         _sessionVault.AttachStore(store);
+        _savedLinks.AttachStore(store);
     }
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
         services.AddSingleton(_queueService);
         services.AddSingleton(_sessionVault);
+        services.AddSingleton(_savedLinks);
         services.AddSingleton(_loopbackClient);
     }
 
@@ -118,6 +124,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             await _loopbackClient.RevokeActiveTokenAsync(scope.ServiceProvider);
         }
         _loopbackClient.Dispose();
+        _savedLinks.Dispose();
     }
 
     public override UIManifest GetUIManifest()
@@ -154,16 +161,22 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 await semaphore.WaitAsync(ct);
                 try
                 {
-                    var urlMatches = await HostPacer.RunAsync(url, () => downloaderService.MatchUrlAsync(url, ct), ct);
+                    var xInfo = LinkMetadataFetcher.ParseXStatusUrl(url);
+                    var matchUrl = xInfo.IsXStatus ? xInfo.CanonicalUrl : url;
+                    var urlMatches = await HostPacer.RunAsync(matchUrl, () => downloaderService.MatchUrlAsync(matchUrl, ct), ct);
                     var best = SelectPreferredMatch(urlMatches);
+                    var isCompanion = xInfo.IsXStatus
+                        || string.Equals(best?.DownloaderId, "karinauts.downloaders.xcom.video", StringComparison.OrdinalIgnoreCase)
+                        || LinkMetadataFetcher.IsSyntheticCompanionLabel(best?.Label);
                     results[index] = new
                     {
                         url,
                         matched = best != null,
                         downloaderId = best?.DownloaderId,
                         downloaderName = best?.DownloaderName,
+                        companionTarget = isCompanion ? "x-archive" : null,
                         supportedEntity = best?.SupportedEntity,
-                        normalizedUrl = best?.NormalizedUrl ?? url,
+                        normalizedUrl = best?.NormalizedUrl ?? matchUrl,
                         label = best?.Label ?? url,
                         sourceUrl = best?.SourceUrl,
                         qualityOptions = best?.QualityOptions
@@ -321,6 +334,118 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         .AllowWithoutCovePermission()
         .WithSummary("Clear finished or all items from the download queue")
         .WithDescription("Removes completed, skipped, and failed items (or all items when onlyFinished=false) from the persistent download queue.");
+
+        // --- Persistent Save for Later endpoints ---
+        group.MapGet("/saved", async (
+            [FromQuery] string? q,
+            [FromQuery] string? status,
+            [FromQuery] string? support,
+            [FromQuery] string? domain,
+            [FromQuery] string? entityType,
+            [FromQuery] string? tag,
+            [FromQuery] string? priority,
+            [FromQuery] string? sort,
+            [FromQuery] string? dir,
+            [FromQuery] int? page,
+            [FromQuery] int? pageSize,
+            CancellationToken ct) =>
+        {
+            var result = await _savedLinks.QueryAsync(new SavedLinksQuery
+            {
+                Q = q,
+                Status = status,
+                Support = support,
+                Domain = domain,
+                EntityType = entityType,
+                Tag = tag,
+                Priority = priority,
+                Sort = sort,
+                Dir = dir,
+                Page = page ?? 1,
+                PageSize = pageSize ?? 50,
+            }, ct);
+            return Results.Ok(result);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Query persistent Save for Later links")
+        .WithDescription("Returns filtered, sorted, paginated Save for Later items along with status, support, domain, and tag facets.");
+
+        group.MapPost("/saved", async (
+            [FromBody] SavedLinksAddRequest request,
+            IDownloaderService downloaderService,
+            HttpContext http,
+            CancellationToken ct) =>
+        {
+            var result = await _savedLinks.AddAsync(request, downloaderService, http.RequestServices, ct);
+            return Results.Ok(result);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Save one or more links for later")
+        .WithDescription("Persists supported or unsupported HTTP/HTTPS links with automatic downloader/scraper/companion detection and best-effort page metadata.");
+
+        group.MapPatch("/saved/{id}", async (
+            string id,
+            [FromBody] SavedLinkUpdateRequest request,
+            CancellationToken ct) =>
+        {
+            var updated = await _savedLinks.UpdateAsync(id, request, ct);
+            return updated != null ? Results.Ok(updated) : Results.NotFound(new { error = "Saved link not found." });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Update a saved link's metadata, tags, notes, or status");
+
+        group.MapDelete("/saved/{id}", async (string id, CancellationToken ct) =>
+        {
+            var removed = await _savedLinks.DeleteAsync(id, ct);
+            return removed ? Results.Ok(new { removed = true, id }) : Results.NotFound(new { error = "Saved link not found." });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Delete a saved link");
+
+        group.MapPost("/saved/bulk", async ([FromBody] SavedLinksBulkRequest request, CancellationToken ct) =>
+        {
+            var affected = await _savedLinks.BulkAsync(request, ct);
+            return Results.Ok(new { affected });
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Perform a bulk action on saved links (archive, unarchive, delete, addTag, removeTag, setPriority)");
+
+        group.MapPost("/saved/enqueue", async (
+            [FromBody] SavedLinksEnqueueRequest request,
+            IDownloaderService downloaderService,
+            IExtensionServiceScopeFactory scopeFactory,
+            IJobService jobService,
+            CancellationToken ct) =>
+        {
+            var result = await _savedLinks.EnqueueAsync(request, _queueService, downloaderService, scopeFactory, jobService, ct);
+            return Results.Accepted(value: result);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Re-add saved links to the persistent download queue or x-archive companion");
+
+        group.MapPost("/saved/recheck", async (
+            [FromBody] SavedLinksRecheckRequest? request,
+            IDownloaderService downloaderService,
+            HttpContext http,
+            CancellationToken ct) =>
+        {
+            var result = await _savedLinks.RecheckAsync(
+                request ?? new SavedLinksRecheckRequest(),
+                downloaderService,
+                http.RequestServices,
+                ct);
+            return Results.Ok(result);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Re-check downloader, scraper, and companion support for saved links");
+
+        group.MapGet("/saved/export", async ([FromQuery] string? format, CancellationToken ct) =>
+        {
+            var (contentType, fileName, content) = await _savedLinks.ExportAsync(format, ct);
+            return Results.File(Encoding.UTF8.GetBytes(content), contentType, fileName);
+        })
+        .AllowWithoutCovePermission()
+        .WithSummary("Export Save for Later links as JSON or plain-text URLs");
 
         group.MapGet("/sessions", async (CancellationToken ct) =>
         {

@@ -81,6 +81,10 @@ public sealed class BatchQueueItemInput
     public string? Entity { get; set; }
     public int? EntityId { get; set; }
     public string? QualityId { get; set; }
+    public int? StudioId { get; set; }
+    public int? GroupId { get; set; }
+    public List<int>? TagIds { get; set; }
+    public List<int>? PerformerIds { get; set; }
 }
 
 public sealed record BatchFinishAfterCurrentRequest(bool? Enabled);
@@ -96,6 +100,31 @@ public sealed record BatchQueueEnqueueResult(
 public sealed class BatchDownloadQueueService
 {
     private const string StoreKey = "queue.v1";
+    private const string XcomVideoDownloaderId = "karinauts.downloaders.xcom.video";
+    private static readonly System.Text.RegularExpressions.Regex CompanionForwardRegex = new(
+        @"Forwarded to x-archive(?:\s*\(batch\s+([^\)]+)\))?",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private SavedLinksService? _savedLinks;
+
+    public void AttachSavedLinks(SavedLinksService savedLinks) => _savedLinks = savedLinks;
+
+    internal static bool IsCompanionForwardItem(BatchDownloadQueueItemDto item)
+        => string.Equals(item.DownloaderId, XcomVideoDownloaderId, StringComparison.OrdinalIgnoreCase)
+            && (LinkMetadataFetcher.IsSyntheticCompanionLabel(item.Label)
+                || LinkMetadataFetcher.ParseXStatusUrl(item.Url).IsXStatus);
+
+    internal static bool TryParseCompanionForwardMessage(string? message, out string? batchId)
+    {
+        batchId = null;
+        if (string.IsNullOrWhiteSpace(message))
+            return false;
+        var match = CompanionForwardRegex.Match(message);
+        if (!match.Success)
+            return false;
+        batchId = match.Groups[1].Success ? match.Groups[1].Value.Trim() : null;
+        return true;
+    }
 
     public BatchDownloadQueueService() : this(null, null) { }
     internal BatchDownloadQueueService(LoopbackCoveApiClient? loopbackClient, MetadataRepairQueue? repairQueue = null)
@@ -242,10 +271,10 @@ public sealed class BatchDownloadQueueService
                         Entity = parsedEntity.ToString(),
                         EntityId = input.EntityId,
                         QualityId = qualityId,
-                        StudioId = request.StudioId,
-                        GroupId = request.GroupId,
-                        TagIds = request.TagIds?.Where(id => id > 0).Distinct().ToList(),
-                        PerformerIds = request.PerformerIds?.Where(id => id > 0).Distinct().ToList(),
+                        StudioId = input.StudioId ?? request.StudioId,
+                        GroupId = input.GroupId ?? request.GroupId,
+                        TagIds = (input.TagIds ?? request.TagIds)?.Where(id => id > 0).Distinct().ToList(),
+                        PerformerIds = (input.PerformerIds ?? request.PerformerIds)?.Where(id => id > 0).Distinct().ToList(),
                         AutoApplyMetadata = request.AutoApplyMetadata ?? true,
                         AllowDuplicates = request.AllowDuplicates ?? false,
                         CreateMissingTags = request.CreateMissingTags ?? true,
@@ -880,7 +909,8 @@ public sealed class BatchDownloadQueueService
                         || (nextItem.TagIds is { Count: > 0 })
                         || (nextItem.PerformerIds is { Count: > 0 });
 
-                    if (hasMetadata && !entityId.HasValue)
+                    var isCompanionForward = IsCompanionForwardItem(nextItem);
+                    if (hasMetadata && !entityId.HasValue && !isCompanionForward)
                     {
                         var videoRepo = sp.GetService<IVideoRepository>();
                         var galleryRepo = sp.GetService<IGalleryRepository>();
@@ -957,6 +987,7 @@ public sealed class BatchDownloadQueueService
                             execution.Cts.Token);
                     }
 
+                    BatchDownloadQueueItemDto? completedForSync = null;
                     await _stateLock.WaitAsync(CancellationToken.None);
                     try
                     {
@@ -1002,12 +1033,14 @@ public sealed class BatchDownloadQueueService
                                     EntityId = finalEntityId,
                                     ImportedEntityId = finalEntityId,
                                     Status = "Completed",
+                                    Stage = "Completed",
                                     Progress = 100,
                                     StatusMessage = string.IsNullOrWhiteSpace(metadataNote)
                                         ? baseMsg
                                         : $"{baseMsg} ({metadataNote})",
                                     CompletedAt = DateTimeOffset.UtcNow,
                                 };
+                                completedForSync = _items[idx];
                             }
                             await PersistUnlockedAsync(CancellationToken.None);
                         }
@@ -1015,6 +1048,12 @@ public sealed class BatchDownloadQueueService
                     finally
                     {
                         _stateLock.Release();
+                    }
+
+                    if (completedForSync != null && _savedLinks != null)
+                    {
+                        try { await _savedLinks.OnQueueItemCompletedAsync(completedForSync, CancellationToken.None); }
+                        catch { /* best-effort saved-link sync */ }
                     }
                 }
                 catch (OperationCanceledException)
@@ -1067,6 +1106,8 @@ public sealed class BatchDownloadQueueService
                 catch (Exception ex)
                 {
                     var isBarrier = IsBarrierException(ex);
+                    var isCompanionHandoff = TryParseCompanionForwardMessage(ex.Message, out var companionBatchId);
+                    BatchDownloadQueueItemDto? forwardedForSync = null;
                     AccessWire.TryRead(ex, out var accessFailure);
                     await _stateLock.WaitAsync(CancellationToken.None);
                     try
@@ -1074,7 +1115,21 @@ public sealed class BatchDownloadQueueService
                         var idx = _items.FindIndex(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
                         if (idx >= 0)
                         {
-                            if (isBarrier)
+                            if (isCompanionHandoff)
+                            {
+                                _items[idx] = _items[idx] with
+                                {
+                                    Status = "Completed",
+                                    Stage = "ForwardedToCompanion",
+                                    Progress = 100,
+                                    StatusMessage = string.IsNullOrWhiteSpace(companionBatchId)
+                                        ? "Forwarded to x-archive companion"
+                                        : $"Forwarded to x-archive (batch {companionBatchId})",
+                                    CompletedAt = DateTimeOffset.UtcNow,
+                                };
+                                forwardedForSync = _items[idx];
+                            }
+                            else if (isBarrier)
                             {
                                 var blockedHost = TryGetHostKey(_items[idx].Url);
                                 var retryAt = accessFailure?.RetryAt;
@@ -1127,6 +1182,12 @@ public sealed class BatchDownloadQueueService
                     finally
                     {
                         _stateLock.Release();
+                    }
+
+                    if (forwardedForSync != null && _savedLinks != null)
+                    {
+                        try { await _savedLinks.OnQueueItemForwardedAsync(forwardedForSync, companionBatchId, CancellationToken.None); }
+                        catch { /* best-effort saved-link sync */ }
                     }
                 }
                 finally
