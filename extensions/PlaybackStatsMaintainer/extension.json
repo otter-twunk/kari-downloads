@@ -1,0 +1,19 @@
+{
+  "id": "karinauts.tools.playback-stats-maintainer",
+  "name": "Playback Stats Maintainer",
+  "version": "0.1.0",
+  "description": "Temporary workaround for upstream Cove playback stats bug: finalizes idle playback sessions and maintains ViewCount and CompleteCount.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "tools"
+  ],
+  "minCoveVersion": "1.8.0",
+  "entryDll": "PlaybackStatsMaintainer.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [],
+    "scraperRuntime": [],
+    "downloaderRuntime": []
+  }
+}

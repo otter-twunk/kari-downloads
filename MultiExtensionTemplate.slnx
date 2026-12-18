@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/extensions/">
+    <Project Path="extensions/PlaybackStatsMaintainer/PlaybackStatsMaintainer.csproj" />
     <Project Path="extensions/TnaflixScraper/TnaflixScraper.csproj" />
     <Project Path="extensions/TnaflixDownloader/TnaflixDownloader.csproj" />
     <Project Path="extensions/AllbonerScraper/AllbonerScraper.csproj" />

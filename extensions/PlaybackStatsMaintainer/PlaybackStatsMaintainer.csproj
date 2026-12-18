@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>PlaybackStatsMaintainer</AssemblyName>
+    <RootNamespace>PlaybackStatsMaintainer</RootNamespace>
+  </PropertyGroup>
+
+  
+
+</Project>

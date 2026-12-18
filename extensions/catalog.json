@@ -198,6 +198,12 @@
       "id": "karinauts.scrapers.tnaflix",
       "path": "extensions/TnaflixScraper",
       "tagPrefix": "tnaflix-scraper/"
+    },
+    {
+      "name": "PlaybackStatsMaintainer",
+      "id": "karinauts.tools.playback-stats-maintainer",
+      "path": "extensions/PlaybackStatsMaintainer",
+      "tagPrefix": "playback-stats-maintainer/"
     }
   ]
 }
