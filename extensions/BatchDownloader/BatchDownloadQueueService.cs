@@ -37,8 +37,13 @@ public sealed record BatchDownloadQueueItemDto
     public string Status { get; init; } = "Pending"; // "Pending" | "Running" | "Completed" | "Skipped" | "Failed"
     public string Stage { get; init; } = "Pending";  // "Pending" | "WaitingForAccess" | "Downloading" | "Completed" | "Failed" | "Skipped"
     public string? AccessCode { get; init; }
+    public string? ErrorCode { get; init; }          // "UNSUPPORTED" | "DUPLICATE" | "HTTP_4XX" | "HTTP_5XX" | "GEO_BLOCKED" | "REMOVED" | "ACCESS_REQUIRED" | "RATE_LIMITED" | "IMPORT_FAILED"
     public DateTimeOffset? RetryAt { get; init; }
     public double Progress { get; init; }
+    public long? BytesDownloaded { get; init; }
+    public long? BytesTotal { get; init; }
+    public double? EtaSeconds { get; init; }
+    public string? ThumbnailUrl { get; init; }
     public string? StatusMessage { get; init; }
     public int? ImportedEntityId { get; init; }
     public string? AddedBy { get; init; }
@@ -89,6 +94,9 @@ public sealed record BatchQueueChangesDto
     public int CompletedCount { get; init; }
     public int SkippedCount { get; init; }
     public int FailedCount { get; init; }
+    public int RetentionDays { get; init; } = 30;
+    public DateTimeOffset OldestAvailableSince { get; init; }
+    public bool Resync { get; init; }
     public IReadOnlyList<BatchDownloadQueueItemDto> Changed { get; init; } = [];
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
 
@@ -102,6 +110,7 @@ public sealed record BatchDownloadQueuePersistedState
     public bool FinishAfterCurrent { get; init; }
     public BatchGenerateOptionsDto? PendingGenerateOptions { get; init; }
     public List<int>? PendingGenerateVideoIds { get; init; }
+    public DateTimeOffset? ChangeHistoryFloor { get; init; }
     public List<BatchDownloadQueueItemDto> Items { get; init; } = [];
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
 }
@@ -121,7 +130,43 @@ public sealed class BatchQueueItemInput
     public int? GroupId { get; set; }
     public List<int>? TagIds { get; set; }
     public List<int>? PerformerIds { get; set; }
+    public string? ThumbnailUrl { get; set; }
 }
+
+public sealed class BatchQueueItemUpdateRequest
+{
+    public string? Label { get; set; }
+    public string? Entity { get; set; }
+    public string? QualityId { get; set; }
+    public bool ClearQualityId { get; set; }
+    public int? StudioId { get; set; }
+    public bool ClearStudioId { get; set; }
+    public int? GroupId { get; set; }
+    public bool ClearGroupId { get; set; }
+    public List<int>? TagIds { get; set; }
+    public List<int>? PerformerIds { get; set; }
+    public bool? AutoApplyMetadata { get; set; }
+    public bool? AllowDuplicates { get; set; }
+}
+
+public sealed record BatchSkippedItemDto(
+    string Url,
+    string Reason,
+    string Code,
+    string? Id = null);
+
+public sealed record BatchQueueReorderResult(
+    int StatusCode,
+    string? Code,
+    string? Error,
+    IReadOnlyList<string>? MissingIds,
+    BatchDownloadQueueStateDto? State);
+
+public sealed record BatchQueueItemPatchResult(
+    int StatusCode,
+    string? Code,
+    string? Error,
+    BatchDownloadQueueItemDto? Item);
 
 public sealed record BatchFinishAfterCurrentRequest(bool? Enabled);
 
@@ -135,8 +180,9 @@ public sealed record BatchQueueEnqueueResult(
     int QueuedCount,
     int SkippedCount,
     IReadOnlyList<BatchDownloadQueueItemDto> Queued,
-    IReadOnlyList<object> Skipped,
-    BatchDownloadQueueStateDto Queue);
+    IReadOnlyList<BatchSkippedItemDto> Skipped,
+    BatchDownloadQueueStateDto Queue,
+    bool DryRun = false);
 
 public sealed class BatchDownloadQueueService
 {
@@ -150,8 +196,133 @@ public sealed class BatchDownloadQueueService
     private BatchSessionVaultService? _sessionVault;
     private long _stateVersion = 1;
     private DateTimeOffset _lastUpdatedAt = DateTimeOffset.UtcNow;
+    private DateTimeOffset? _changeHistoryFloor;
     private int _maxFinishedItems = 500;
     private int _finishedRetentionDays = 30;
+    private readonly Dictionary<string, DateTimeOffset> _itemStartedAt = new(StringComparer.OrdinalIgnoreCase);
+
+    public int FinishedRetentionDays => _finishedRetentionDays;
+
+    private static readonly System.Text.RegularExpressions.Regex BytePairRegex = new(
+        @"(?<done>\d+(?:[,\.]\d+)*)\s*(?<doneUnit>GiB|GB|MiB|MB|KiB|KB|B)\s*(?:/|of)\s*~?\s*(?<total>\d+(?:[,\.]\d+)*)\s*(?<totalUnit>GiB|GB|MiB|MB|KiB|KB|B)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex PercentOfTotalRegex = new(
+        @"(?<pct>\d+(?:\.\d+)?)%\s+of\s+~?\s*(?<total>\d+(?:[,\.]\d+)*)\s*(?<totalUnit>GiB|GB|MiB|MB|KiB|KB|B)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex EtaRegex = new(
+        @"ETA\s+(?:(?<h>\d{1,2}):)?(?<m>\d{1,2}):(?<s>\d{2})",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    internal static (long? BytesDownloaded, long? BytesTotal, double? EtaSeconds) ParseTransferProgress(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return (null, null, null);
+
+        long? done = null;
+        long? total = null;
+        double? eta = null;
+
+        var pair = BytePairRegex.Match(message);
+        if (pair.Success)
+        {
+            done = ParseBytesValue(pair.Groups["done"].Value, pair.Groups["doneUnit"].Value);
+            total = ParseBytesValue(pair.Groups["total"].Value, pair.Groups["totalUnit"].Value);
+        }
+        else
+        {
+            var pctMatch = PercentOfTotalRegex.Match(message);
+            if (pctMatch.Success &&
+                double.TryParse(pctMatch.Groups["pct"].Value, CultureInfo.InvariantCulture, out var pct))
+            {
+                total = ParseBytesValue(pctMatch.Groups["total"].Value, pctMatch.Groups["totalUnit"].Value);
+                if (total.HasValue && total.Value > 0)
+                    done = (long)Math.Round(total.Value * Math.Clamp(pct, 0, 100) / 100.0);
+            }
+        }
+
+        var etaMatch = EtaRegex.Match(message);
+        if (etaMatch.Success)
+        {
+            var h = etaMatch.Groups["h"].Success && int.TryParse(etaMatch.Groups["h"].Value, out var hv) ? hv : 0;
+            var m = int.TryParse(etaMatch.Groups["m"].Value, out var mv) ? mv : 0;
+            var s = int.TryParse(etaMatch.Groups["s"].Value, out var sv) ? sv : 0;
+            eta = (h * 3600) + (m * 60) + s;
+        }
+
+        return (done, total, eta);
+    }
+
+    private static long? ParseBytesValue(string rawNumber, string unit)
+    {
+        var normalized = rawNumber.Replace(",", string.Empty, StringComparison.Ordinal);
+        if (!double.TryParse(normalized, CultureInfo.InvariantCulture, out var val) || val < 0)
+            return null;
+
+        var multiplier = unit.ToUpperInvariant() switch
+        {
+            "B" => 1.0,
+            "KB" or "KIB" => 1024.0,
+            "MB" or "MIB" => 1024.0 * 1024.0,
+            "GB" or "GIB" => 1024.0 * 1024.0 * 1024.0,
+            _ => 1.0,
+        };
+        return (long)Math.Round(val * multiplier);
+    }
+
+    internal static string ClassifyErrorCode(Exception ex, AccessFailure? accessFailure = null)
+    {
+        if (accessFailure != null)
+        {
+            if (accessFailure.Kind == AccessKind.RateLimited)
+                return "RATE_LIMITED";
+            if (accessFailure.Kind is AccessKind.ChallengeRequired or AccessKind.LoginRequired or AccessKind.AgeConfirmationRequired)
+                return "ACCESS_REQUIRED";
+            var code = (accessFailure.Code ?? string.Empty).ToUpperInvariant();
+            if (code.Contains("GEO", StringComparison.Ordinal))
+                return "GEO_BLOCKED";
+            if (code.Contains("NOT_FOUND", StringComparison.Ordinal) || code.Contains("REMOVED", StringComparison.Ordinal))
+                return "REMOVED";
+            if (code.Contains("RATE", StringComparison.Ordinal))
+                return "RATE_LIMITED";
+            return "ACCESS_REQUIRED";
+        }
+
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is HttpRequestException httpEx && httpEx.StatusCode.HasValue)
+            {
+                var status = (int)httpEx.StatusCode.Value;
+                if (status == 429) return "RATE_LIMITED";
+                if (status is 401 or 403) return "ACCESS_REQUIRED";
+                if (status is 404 or 410) return "REMOVED";
+                if (status == 451) return "GEO_BLOCKED";
+                if (status is >= 400 and < 500) return "HTTP_4XX";
+                if (status is >= 500 and < 600) return "HTTP_5XX";
+            }
+        }
+
+        var msg = (ex.ToString() ?? string.Empty).ToLowerInvariant();
+        if (msg.Contains("rate limit", StringComparison.Ordinal) || msg.Contains("too many requests", StringComparison.Ordinal) || msg.Contains("http 429", StringComparison.Ordinal) || msg.Contains("status 429", StringComparison.Ordinal))
+            return "RATE_LIMITED";
+        if (msg.Contains("geo-block", StringComparison.Ordinal) || msg.Contains("geo block", StringComparison.Ordinal) || msg.Contains("not available in your country", StringComparison.Ordinal) || msg.Contains("not available in your region", StringComparison.Ordinal) || msg.Contains("http 451", StringComparison.Ordinal))
+            return "GEO_BLOCKED";
+        if (msg.Contains("removed", StringComparison.Ordinal) || msg.Contains("deleted", StringComparison.Ordinal) || msg.Contains("no longer available", StringComparison.Ordinal) || msg.Contains("video not found", StringComparison.Ordinal) || msg.Contains("http 404", StringComparison.Ordinal) || msg.Contains("http 410", StringComparison.Ordinal))
+            return "REMOVED";
+        if (msg.Contains("duplicate", StringComparison.Ordinal) || msg.Contains("already exists", StringComparison.Ordinal) || msg.Contains("already in library", StringComparison.Ordinal))
+            return "DUPLICATE";
+        if (msg.Contains("unsupported", StringComparison.Ordinal) || msg.Contains("no compatible downloader", StringComparison.Ordinal))
+            return "UNSUPPORTED";
+        if (msg.Contains("login", StringComparison.Ordinal) || msg.Contains("sign in", StringComparison.Ordinal) || msg.Contains("challenge", StringComparison.Ordinal) || msg.Contains("cloudflare", StringComparison.Ordinal) || msg.Contains("captcha", StringComparison.Ordinal) || msg.Contains("cookie", StringComparison.Ordinal) || msg.Contains("age confirmation", StringComparison.Ordinal) || msg.Contains("http 401", StringComparison.Ordinal) || msg.Contains("http 403", StringComparison.Ordinal) || msg.Contains("forbidden", StringComparison.Ordinal) || msg.Contains("unauthorized", StringComparison.Ordinal))
+            return "ACCESS_REQUIRED";
+        if (msg.Contains("http 500", StringComparison.Ordinal) || msg.Contains("http 502", StringComparison.Ordinal) || msg.Contains("http 503", StringComparison.Ordinal) || msg.Contains("http 504", StringComparison.Ordinal) || msg.Contains("bad gateway", StringComparison.Ordinal) || msg.Contains("service unavailable", StringComparison.Ordinal) || msg.Contains("internal server error", StringComparison.Ordinal))
+            return "HTTP_5XX";
+        if (msg.Contains("http 400", StringComparison.Ordinal) || msg.Contains("http 405", StringComparison.Ordinal) || msg.Contains("http 422", StringComparison.Ordinal) || msg.Contains("bad request", StringComparison.Ordinal))
+            return "HTTP_4XX";
+
+        return "IMPORT_FAILED";
+    }
 
     public void AttachSavedLinks(SavedLinksService savedLinks) => _savedLinks = savedLinks;
     public void AttachSessionVault(BatchSessionVaultService sessionVault) => _sessionVault = sessionVault;
@@ -327,6 +498,22 @@ public sealed class BatchDownloadQueueService
         }
     }
 
+    public async Task<BatchDownloadQueueItemDto?> GetItemByIdAsync(string itemId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+            return null;
+        await _stateLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            await EnsureHydratedUnlockedAsync();
+            return _items.FirstOrDefault(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
     public async Task<BatchQueueChangesDto> GetChangesAsync(
         DateTimeOffset? since,
         string? actorFilter,
@@ -337,6 +524,36 @@ public sealed class BatchDownloadQueueService
         try
         {
             await EnsureHydratedUnlockedAsync();
+            var now = DateTimeOffset.UtcNow;
+            var retentionCutoff = now.AddDays(-_finishedRetentionDays);
+            var oldestAvailable = _changeHistoryFloor.HasValue && _changeHistoryFloor.Value > retentionCutoff
+                ? _changeHistoryFloor.Value
+                : retentionCutoff;
+
+            var expired = since.HasValue && since.Value < oldestAvailable;
+            if (expired)
+            {
+                var expiredSnap = BuildStateSnapshotUnlocked();
+                return new BatchQueueChangesDto
+                {
+                    RunnerStatus = expiredSnap.RunnerStatus,
+                    FinishAfterCurrent = expiredSnap.FinishAfterCurrent,
+                    ActiveJobId = expiredSnap.ActiveJobId,
+                    TotalCount = expiredSnap.TotalCount,
+                    PendingCount = expiredSnap.PendingCount,
+                    RunningCount = expiredSnap.RunningCount,
+                    CompletedCount = expiredSnap.CompletedCount,
+                    SkippedCount = expiredSnap.SkippedCount,
+                    FailedCount = expiredSnap.FailedCount,
+                    RetentionDays = _finishedRetentionDays,
+                    OldestAvailableSince = oldestAvailable,
+                    Resync = true,
+                    Changed = [],
+                    UpdatedAt = _lastUpdatedAt,
+                    ETag = $"W/\"qc-resync-{_stateVersion}\"",
+                };
+            }
+
             IEnumerable<BatchDownloadQueueItemDto> seq = _items;
             if (!string.IsNullOrWhiteSpace(actorFilter))
                 seq = seq.Where(i => string.Equals(i.AddedBy, actorFilter, StringComparison.OrdinalIgnoreCase));
@@ -357,6 +574,9 @@ public sealed class BatchDownloadQueueService
                 CompletedCount = snap.CompletedCount,
                 SkippedCount = snap.SkippedCount,
                 FailedCount = snap.FailedCount,
+                RetentionDays = _finishedRetentionDays,
+                OldestAvailableSince = oldestAvailable,
+                Resync = false,
                 Changed = changed,
                 UpdatedAt = _lastUpdatedAt,
                 ETag = etag,
@@ -374,16 +594,17 @@ public sealed class BatchDownloadQueueService
         IExtensionServiceScopeFactory? scopeFactory,
         IJobService? jobService,
         CancellationToken ct = default,
-        string? addedBy = null)
+        string? addedBy = null,
+        IServiceProvider? serviceProvider = null)
     {
-        var skippedItems = new List<object>();
+        var skippedItems = new List<BatchSkippedItemDto>();
         var preparedItems = new List<BatchDownloadQueueItemDto>();
 
         if (request.Items is { Count: > 0 })
         {
             var inputs = request.Items;
             var resolved = new BatchDownloadQueueItemDto?[inputs.Count];
-            var skipByIdx = new object?[inputs.Count];
+            var skipByIdx = new BatchSkippedItemDto?[inputs.Count];
             using var sem = new SemaphoreSlim(4, 4);
 
             var tasks = inputs.Select(async (input, idx) =>
@@ -395,7 +616,7 @@ public sealed class BatchDownloadQueueService
                     var cleanedUrl = BatchDownloaderExtension.ExtractUrls(null, [rawUrl]).FirstOrDefault();
                     if (string.IsNullOrWhiteSpace(cleanedUrl))
                     {
-                        skipByIdx[idx] = new { url = rawUrl, reason = "Invalid URL." };
+                        skipByIdx[idx] = new BatchSkippedItemDto(rawUrl, "Invalid URL.", "INVALID_URL");
                         return;
                     }
 
@@ -415,7 +636,7 @@ public sealed class BatchDownloadQueueService
                             var best = BatchDownloaderExtension.SelectPreferredMatch(matches);
                             if (best == null)
                             {
-                                skipByIdx[idx] = new { url = cleanedUrl, reason = "No compatible downloader matched this URL." };
+                                skipByIdx[idx] = new BatchSkippedItemDto(cleanedUrl, "No compatible downloader matched this URL.", "UNSUPPORTED");
                                 return;
                             }
                             downloaderId = best.DownloaderId;
@@ -429,7 +650,7 @@ public sealed class BatchDownloadQueueService
                         }
                         catch (Exception ex)
                         {
-                            skipByIdx[idx] = new { url = cleanedUrl, reason = $"Downloader match failed: {ex.Message}" };
+                            skipByIdx[idx] = new BatchSkippedItemDto(cleanedUrl, $"Downloader match failed: {ex.Message}", "MATCH_FAILED");
                             return;
                         }
                     }
@@ -459,6 +680,7 @@ public sealed class BatchDownloadQueueService
                         GroupId = input.GroupId ?? request.GroupId,
                         TagIds = (input.TagIds ?? request.TagIds)?.Where(id => id > 0).Distinct().ToList(),
                         PerformerIds = (input.PerformerIds ?? request.PerformerIds)?.Where(id => id > 0).Distinct().ToList(),
+                        ThumbnailUrl = string.IsNullOrWhiteSpace(input.ThumbnailUrl) ? null : input.ThumbnailUrl.Trim(),
                         AutoApplyMetadata = request.AutoApplyMetadata ?? true,
                         AllowDuplicates = request.AllowDuplicates ?? false,
                         CreateMissingTags = request.CreateMissingTags ?? true,
@@ -491,6 +713,16 @@ public sealed class BatchDownloadQueueService
         }
         else
         {
+            if (request.Urls != null)
+            {
+                foreach (var raw in request.Urls)
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    if (BatchDownloaderExtension.ExtractUrls(null, [raw]).Count == 0)
+                        skippedItems.Add(new BatchSkippedItemDto(raw.Trim(), "Invalid URL.", "INVALID_URL"));
+                }
+            }
+
             var urls = BatchDownloaderExtension.ExtractUrls(request.RawText, request.Urls);
             var matchedByIndex = new Cove.Core.DTOs.DownloaderMatchDto?[urls.Count];
             var matchErrorsByIndex = new string?[urls.Count];
@@ -523,10 +755,11 @@ public sealed class BatchDownloadQueueService
                 var match = matchedByIndex[idx];
                 if (match == null)
                 {
-                    var reason = !string.IsNullOrWhiteSpace(matchErrorsByIndex[idx])
+                    var hasErr = !string.IsNullOrWhiteSpace(matchErrorsByIndex[idx]);
+                    var reason = hasErr
                         ? $"Downloader match failed: {matchErrorsByIndex[idx]}"
                         : "No compatible downloader matched this URL.";
-                    skippedItems.Add(new { url, reason });
+                    skippedItems.Add(new BatchSkippedItemDto(url, reason, hasErr ? "MATCH_FAILED" : "UNSUPPORTED"));
                     continue;
                 }
 
@@ -572,6 +805,43 @@ public sealed class BatchDownloadQueueService
             }
         }
 
+        // Check Cove library duplicates via preflight when AllowDuplicates is false and a serviceProvider is available.
+        var preflightDupes = new Dictionary<int, string>();
+        if (serviceProvider != null && preparedItems.Count > 0)
+        {
+            var indicesToCheck = preparedItems
+                .Select((item, idx) => (item, idx))
+                .Where(x => !x.item.AllowDuplicates && !IsCompanionForwardItem(x.item))
+                .ToList();
+
+            if (indicesToCheck.Count > 0)
+            {
+                using var pfSem = new SemaphoreSlim(4, 4);
+                var pfResults = new (int Idx, BatchPreflightResultDto Result)[indicesToCheck.Count];
+                var pfTasks = indicesToCheck.Select(async (entry, i) =>
+                {
+                    await pfSem.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        var pf = await _loopbackClient.TryPreflightAsync(serviceProvider, entry.item.Url, entry.item.Entity, ct);
+                        pfResults[i] = (entry.idx, pf);
+                    }
+                    finally
+                    {
+                        pfSem.Release();
+                    }
+                });
+                await Task.WhenAll(pfTasks);
+
+                foreach (var (idx, pf) in pfResults)
+                {
+                    if (pf.IsDuplicate)
+                        preflightDupes[idx] = string.IsNullOrWhiteSpace(pf.DuplicateReason) ? "Already exists in Cove library." : pf.DuplicateReason!;
+                }
+            }
+        }
+
+        var isDryRun = request.DryRun == true;
         var addedList = new List<BatchDownloadQueueItemDto>();
         BatchDownloadQueueStateDto snapshot;
         var shouldStartRunner = false;
@@ -581,11 +851,18 @@ public sealed class BatchDownloadQueueService
         try
         {
             await EnsureHydratedUnlockedAsync();
-            if (request.Generate is { HasAnyEnabled: true })
+            if (!isDryRun && request.Generate is { HasAnyEnabled: true })
                 _pendingGenerateOptions = request.Generate;
 
-            foreach (var candidate in preparedItems)
+            for (var cIdx = 0; cIdx < preparedItems.Count; cIdx++)
             {
+                var candidate = preparedItems[cIdx];
+                if (preflightDupes.TryGetValue(cIdx, out var dupReason))
+                {
+                    skippedItems.Add(new BatchSkippedItemDto(candidate.Url, dupReason, "DUPLICATE_IN_LIBRARY"));
+                    continue;
+                }
+
                 var existingIdx = _items.FindIndex(x =>
                     string.Equals(x.Url, candidate.Url, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(x.Entity, candidate.Entity, StringComparison.OrdinalIgnoreCase));
@@ -596,38 +873,44 @@ public sealed class BatchDownloadQueueService
                     if (existing.Status is "Failed" or "Skipped")
                     {
                         var requeued = candidate with { Id = existing.Id, EntityId = existing.EntityId ?? candidate.EntityId };
-                        _items[existingIdx] = requeued;
+                        if (!isDryRun)
+                            _items[existingIdx] = requeued;
                         addedList.Add(requeued);
                     }
                     else if (existing.Status is "Pending" or "Running")
                     {
-                        skippedItems.Add(new { url = candidate.Url, reason = "Already pending or running in download queue." });
+                        skippedItems.Add(new BatchSkippedItemDto(candidate.Url, "Already pending or running in download queue.", "ALREADY_QUEUED"));
                     }
                     else
                     {
-                        _items.Add(candidate);
+                        if (!isDryRun)
+                            _items.Add(candidate);
                         addedList.Add(candidate);
                     }
                 }
                 else
                 {
-                    _items.Add(candidate);
+                    if (!isDryRun)
+                        _items.Add(candidate);
                     addedList.Add(candidate);
                 }
             }
 
-            var autoStart = request.AutoStart ?? true;
-            if (addedList.Count > 0 && autoStart && _runnerStatus != "Paused")
+            if (!isDryRun)
             {
-                _runnerStatus = "Running";
-                shouldStartRunner = !_workerLoopActive;
-            }
-            else if (_runnerStatus == "Running" && !_workerLoopActive && HasPendingUnlocked())
-            {
-                shouldStartRunner = true;
-            }
+                var autoStart = request.AutoStart ?? true;
+                if (addedList.Count > 0 && autoStart && _runnerStatus != "Paused")
+                {
+                    _runnerStatus = "Running";
+                    shouldStartRunner = !_workerLoopActive;
+                }
+                else if (_runnerStatus == "Running" && !_workerLoopActive && HasPendingUnlocked())
+                {
+                    shouldStartRunner = true;
+                }
 
-            await PersistUnlockedAsync(CancellationToken.None);
+                await PersistUnlockedAsync(CancellationToken.None);
+            }
             snapshot = BuildStateSnapshotUnlocked();
         }
         finally
@@ -635,19 +918,20 @@ public sealed class BatchDownloadQueueService
             _stateLock.Release();
         }
 
-        if (shouldStartRunner && scopeFactory != null && jobService != null)
+        if (!isDryRun && shouldStartRunner && scopeFactory != null && jobService != null)
         {
             await StartBackgroundWorkerLoopAsync(scopeFactory, jobService, CancellationToken.None);
             snapshot = await GetStateAsync(CancellationToken.None);
         }
 
         return new BatchQueueEnqueueResult(
-            snapshot.ActiveJobId,
+            isDryRun ? null : snapshot.ActiveJobId,
             addedList.Count,
             skippedItems.Count,
             addedList,
             skippedItems,
-            snapshot);
+            snapshot,
+            DryRun: isDryRun);
     }
 
     public async Task<BatchDownloadQueueStateDto> PauseAsync(CancellationToken ct = default)
@@ -854,7 +1138,13 @@ public sealed class BatchDownloadQueueService
                     {
                         Status = "Pending",
                         Stage = "Pending",
+                        AccessCode = null,
+                        ErrorCode = null,
+                        RetryAt = null,
                         Progress = 0,
+                        BytesDownloaded = null,
+                        BytesTotal = null,
+                        EtaSeconds = null,
                         StatusMessage = "Queued for retry",
                         CompletedAt = null,
                         UpdatedAt = now,
@@ -930,9 +1220,10 @@ public sealed class BatchDownloadQueueService
         try
         {
             await EnsureHydratedUnlockedAsync();
+            var removedCount = 0;
             if (onlyFinished)
             {
-                _items.RemoveAll(i => i.Status is "Completed" or "Skipped" or "Failed");
+                removedCount = _items.RemoveAll(i => i.Status is "Completed" or "Skipped" or "Failed");
             }
             else
             {
@@ -941,14 +1232,85 @@ public sealed class BatchDownloadQueueService
                     exec.Reason = ItemCancelReason.Remove;
                     try { exec.Cts.Cancel(); } catch { }
                 }
+                removedCount = _items.Count;
                 _items.Clear();
                 _pendingGenerateVideoIds.Clear();
                 _runnerStatus = "Idle";
                 _finishAfterCurrent = false;
             }
 
+            if (removedCount > 0)
+                _changeHistoryFloor = DateTimeOffset.UtcNow;
+
             await PersistUnlockedAsync(ct);
             return BuildStateSnapshotUnlocked();
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    public async Task<BatchQueueItemPatchResult> PatchItemAsync(
+        string itemId,
+        BatchQueueItemUpdateRequest request,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+            return new BatchQueueItemPatchResult(404, "QUEUE_ITEM_NOT_FOUND", "Queue item was not found.", null);
+
+        await _stateLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            await EnsureHydratedUnlockedAsync();
+            var idx = _items.FindIndex(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+                return new BatchQueueItemPatchResult(404, "QUEUE_ITEM_NOT_FOUND", $"Queue item '{itemId}' was not found.", null);
+
+            var cur = _items[idx];
+            if (!string.Equals(cur.Status, "Pending", StringComparison.OrdinalIgnoreCase))
+            {
+                return new BatchQueueItemPatchResult(
+                    409,
+                    "QUEUE_ITEM_NOT_PENDING",
+                    $"Queue item '{itemId}' is '{cur.Status}' and can only be edited while Pending.",
+                    null);
+            }
+
+            var nextEntity = cur.Entity;
+            if (!string.IsNullOrWhiteSpace(request.Entity))
+            {
+                if (!Enum.TryParse<DownloaderEntity>(request.Entity.Trim(), ignoreCase: true, out var parsed) ||
+                    parsed is not (DownloaderEntity.Video or DownloaderEntity.Gallery or DownloaderEntity.Image or DownloaderEntity.Audio))
+                {
+                    return new BatchQueueItemPatchResult(
+                        400,
+                        "INVALID_ENTITY",
+                        $"Unsupported entity '{request.Entity}'. Allowed values: Video, Gallery, Image, Audio.",
+                        null);
+                }
+                nextEntity = parsed.ToString();
+            }
+
+            var updated = cur with
+            {
+                Label = request.Label != null ? (string.IsNullOrWhiteSpace(request.Label) ? cur.Label : request.Label.Trim()) : cur.Label,
+                Entity = nextEntity,
+                QualityId = request.ClearQualityId
+                    ? null
+                    : (request.QualityId != null ? (string.IsNullOrWhiteSpace(request.QualityId) ? null : request.QualityId.Trim()) : cur.QualityId),
+                StudioId = request.ClearStudioId ? null : (request.StudioId ?? cur.StudioId),
+                GroupId = request.ClearGroupId ? null : (request.GroupId ?? cur.GroupId),
+                TagIds = request.TagIds != null ? request.TagIds.Where(x => x > 0).Distinct().ToList() : cur.TagIds,
+                PerformerIds = request.PerformerIds != null ? request.PerformerIds.Where(x => x > 0).Distinct().ToList() : cur.PerformerIds,
+                AutoApplyMetadata = request.AutoApplyMetadata ?? cur.AutoApplyMetadata,
+                AllowDuplicates = request.AllowDuplicates ?? cur.AllowDuplicates,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            };
+
+            _items[idx] = updated;
+            await PersistUnlockedAsync(CancellationToken.None);
+            return new BatchQueueItemPatchResult(200, null, null, updated);
         }
         finally
         {
@@ -960,21 +1322,77 @@ public sealed class BatchDownloadQueueService
         BatchQueueReorderRequest request,
         CancellationToken ct = default)
     {
+        var result = await TryReorderItemsAsync(request, ct);
+        return result.State ?? await GetStateAsync(ct);
+    }
+
+    public async Task<BatchQueueReorderResult> TryReorderItemsAsync(
+        BatchQueueReorderRequest request,
+        CancellationToken ct = default)
+    {
+        var action = (request.Action ?? string.Empty).Trim().ToLowerInvariant();
+        if (action is not ("move-up" or "up" or "move-down" or "down" or "move-top" or "top" or "move-bottom" or "bottom" or "move-before" or "before" or "move-after" or "after"))
+        {
+            return new BatchQueueReorderResult(
+                400,
+                "INVALID_REORDER_ACTION",
+                $"Unknown reorder action '{request.Action}'. Allowed: move-up, move-down, move-top, move-bottom, move-before, move-after.",
+                null,
+                null);
+        }
+
+        var rawIds = request.ItemIds?
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList() ?? [];
+
+        if (rawIds.Count == 0)
+        {
+            return new BatchQueueReorderResult(
+                400,
+                "EMPTY_ITEM_IDS",
+                "At least one itemId must be provided.",
+                null,
+                null);
+        }
+
+        var isRelativeAction = action is "move-before" or "before" or "move-after" or "after";
+        var targetId = isRelativeAction ? request.TargetItemId?.Trim() : null;
+        if (isRelativeAction && string.IsNullOrWhiteSpace(targetId))
+        {
+            return new BatchQueueReorderResult(
+                400,
+                "MISSING_TARGET_ITEM_ID",
+                $"Action '{action}' requires targetItemId.",
+                null,
+                null);
+        }
+
         await _stateLock.WaitAsync(CancellationToken.None);
         try
         {
             await EnsureHydratedUnlockedAsync();
 
-            var rawIds = request.ItemIds?
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Select(id => id.Trim())
-                .ToList() ?? [];
+            var existingIds = new HashSet<string>(_items.Select(i => i.Id), StringComparer.OrdinalIgnoreCase);
+            var missingIds = rawIds.Where(id => !existingIds.Contains(id)).ToList();
+            if (isRelativeAction && !string.IsNullOrWhiteSpace(targetId) && !existingIds.Contains(targetId))
+                missingIds.Add(targetId);
 
-            if (rawIds.Count == 0 || _items.Count <= 1)
-                return BuildStateSnapshotUnlocked();
+            if (missingIds.Count > 0)
+            {
+                return new BatchQueueReorderResult(
+                    404,
+                    "QUEUE_ITEM_NOT_FOUND",
+                    $"Unknown queue item ID(s): {string.Join(", ", missingIds)}.",
+                    missingIds,
+                    null);
+            }
+
+            if (_items.Count <= 1)
+                return new BatchQueueReorderResult(200, null, null, null, BuildStateSnapshotUnlocked());
 
             var selectedSet = new HashSet<string>(rawIds, StringComparer.OrdinalIgnoreCase);
-            var action = (request.Action ?? string.Empty).Trim().ToLowerInvariant();
             var changed = false;
 
             if (action is "move-up" or "up")
@@ -1031,9 +1449,8 @@ public sealed class BatchDownloadQueueService
                     changed = true;
                 }
             }
-            else if ((action is "move-before" or "move-after") && !string.IsNullOrWhiteSpace(request.TargetItemId))
+            else if (isRelativeAction && !string.IsNullOrWhiteSpace(targetId))
             {
-                var targetId = request.TargetItemId.Trim();
                 if (!selectedSet.Contains(targetId))
                 {
                     var moving = _items.Where(i => selectedSet.Contains(i.Id)).ToList();
@@ -1041,7 +1458,7 @@ public sealed class BatchDownloadQueueService
                     var targetIdx = remaining.FindIndex(i => string.Equals(i.Id, targetId, StringComparison.OrdinalIgnoreCase));
                     if (moving.Count > 0 && targetIdx >= 0)
                     {
-                        var insertIdx = action == "move-after" ? targetIdx + 1 : targetIdx;
+                        var insertIdx = action is "move-after" or "after" ? targetIdx + 1 : targetIdx;
                         var next = new List<BatchDownloadQueueItemDto>(_items.Count);
                         next.AddRange(remaining.Take(insertIdx));
                         next.AddRange(moving);
@@ -1063,7 +1480,7 @@ public sealed class BatchDownloadQueueService
                 await PersistUnlockedAsync(CancellationToken.None);
             }
 
-            return BuildStateSnapshotUnlocked();
+            return new BatchQueueReorderResult(200, null, null, null, BuildStateSnapshotUnlocked());
         }
         finally
         {
@@ -1259,6 +1676,7 @@ public sealed class BatchDownloadQueueService
                                 {
                                     Stage = "WaitingForAccess",
                                     AccessCode = bInfo.Code,
+                                    ErrorCode = bInfo.Code.Contains("RATE", StringComparison.OrdinalIgnoreCase) ? "RATE_LIMITED" : "ACCESS_REQUIRED",
                                     RetryAt = bInfo.RetryAt,
                                     StatusMessage = $"Waiting ({bInfo.Code}) for {hk}{untilText}",
                                     UpdatedAt = now,
@@ -1320,17 +1738,23 @@ public sealed class BatchDownloadQueueService
                     {
                         var itemCts = CancellationTokenSource.CreateLinkedTokenSource(jobCt);
                         execution = new ActiveItemExecution(itemCts);
+                        var startedAt = DateTimeOffset.UtcNow;
                         nextItem = _items[nextIdx] with
                         {
                             Status = "Running",
                             Stage = "Downloading",
                             AccessCode = null,
+                            ErrorCode = null,
                             RetryAt = null,
                             Progress = 0,
+                            BytesDownloaded = null,
+                            BytesTotal = null,
+                            EtaSeconds = null,
                             StatusMessage = $"Downloading {_items[nextIdx].Label}...",
-                            UpdatedAt = DateTimeOffset.UtcNow,
+                            UpdatedAt = startedAt,
                         };
                         _items[nextIdx] = nextItem;
+                        _itemStartedAt[nextItem.Id] = startedAt;
                         _activeExecutions[nextItem.Id] = execution;
                         await PersistUnlockedAsync(CancellationToken.None);
                     }
@@ -1485,7 +1909,12 @@ public sealed class BatchDownloadQueueService
                                     ImportedEntityId = finalEntityId,
                                     Status = "Completed",
                                     Stage = "Completed",
+                                    AccessCode = null,
+                                    ErrorCode = null,
                                     Progress = 100,
+                                    BytesDownloaded = null,
+                                    BytesTotal = null,
+                                    EtaSeconds = null,
                                     StatusMessage = string.IsNullOrWhiteSpace(metadataNote)
                                         ? baseMsg
                                         : $"{baseMsg} ({metadataNote})",
@@ -1593,13 +2022,18 @@ public sealed class BatchDownloadQueueService
                                 var blockedHost = TryGetHostKey(_items[idx].Url);
                                 var retryAt = accessFailure?.RetryAt;
                                 var accessCode = accessFailure?.Code ?? "BARRIER";
+                                var errorCode = ClassifyErrorCode(ex, accessFailure);
                                 _items[idx] = _items[idx] with
                                 {
                                     Status = "Pending",
                                     Stage = "WaitingForAccess",
                                     AccessCode = accessCode,
+                                    ErrorCode = errorCode,
                                     RetryAt = retryAt,
                                     Progress = 0,
+                                    BytesDownloaded = null,
+                                    BytesTotal = null,
+                                    EtaSeconds = null,
                                     StatusMessage = $"Waiting ({accessCode}) — {ex.Message}",
                                 };
 
@@ -1617,6 +2051,7 @@ public sealed class BatchDownloadQueueService
                                             {
                                                 Stage = "WaitingForAccess",
                                                 AccessCode = accessCode,
+                                                ErrorCode = errorCode,
                                                 RetryAt = retryAt,
                                                 StatusMessage = $"Waiting ({accessCode})"
                                             };
@@ -1626,11 +2061,16 @@ public sealed class BatchDownloadQueueService
                             }
                             else
                             {
+                                var errorCode = ClassifyErrorCode(ex, accessFailure);
                                 _items[idx] = _items[idx] with
                                 {
                                     Status = "Failed",
                                     Stage = "Failed",
+                                    ErrorCode = errorCode,
                                     Progress = 0,
+                                    BytesDownloaded = null,
+                                    BytesTotal = null,
+                                    EtaSeconds = null,
                                     StatusMessage = ex.Message,
                                     CompletedAt = DateTimeOffset.UtcNow,
                                 };
@@ -1655,6 +2095,7 @@ public sealed class BatchDownloadQueueService
                     try
                     {
                         _activeExecutions.Remove(itemId);
+                        _itemStartedAt.Remove(itemId);
                     }
                     finally
                     {
@@ -2036,6 +2477,7 @@ public sealed class BatchDownloadQueueService
     internal async Task UpdateItemProgressAsync(string itemId, double rawProgressPercent, string? message, int? entityId = null)
     {
         var normalized = NormalizeProgressPercent(rawProgressPercent);
+        var (parsedDone, parsedTotal, parsedEta) = ParseTransferProgress(message);
 
         await _stateLock.WaitAsync(CancellationToken.None);
         try
@@ -2043,13 +2485,42 @@ public sealed class BatchDownloadQueueService
             var idx = _items.FindIndex(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
             if (idx >= 0 && _items[idx].Status == "Running")
             {
-                var entityChanged = entityId.HasValue && _items[idx].EntityId != entityId;
-                _items[idx] = _items[idx] with
+                var cur = _items[idx];
+                var now = DateTimeOffset.UtcNow;
+                var bytesDone = parsedDone ?? cur.BytesDownloaded;
+                var bytesTotal = parsedTotal ?? cur.BytesTotal;
+                var etaSeconds = parsedEta;
+
+                if (!etaSeconds.HasValue && _itemStartedAt.TryGetValue(itemId, out var startedAt))
+                {
+                    var elapsedSec = (now - startedAt).TotalSeconds;
+                    if (elapsedSec >= 1.5)
+                    {
+                        if (bytesDone is > 0 && bytesTotal is > 0 && bytesTotal.Value >= bytesDone.Value)
+                        {
+                            var rate = bytesDone.Value / elapsedSec;
+                            if (rate > 0)
+                                etaSeconds = Math.Round((bytesTotal.Value - bytesDone.Value) / rate, 1);
+                        }
+                        else if (normalized is > 0.5 and < 100.0)
+                        {
+                            var pctRate = normalized / elapsedSec;
+                            if (pctRate > 0)
+                                etaSeconds = Math.Round((100.0 - normalized) / pctRate, 1);
+                        }
+                    }
+                }
+
+                var entityChanged = entityId.HasValue && cur.EntityId != entityId;
+                _items[idx] = cur with
                 {
                     Progress = normalized,
-                    StatusMessage = string.IsNullOrWhiteSpace(message) ? _items[idx].StatusMessage : message,
-                    EntityId = entityId ?? _items[idx].EntityId,
-                    UpdatedAt = DateTimeOffset.UtcNow,
+                    BytesDownloaded = bytesDone,
+                    BytesTotal = bytesTotal,
+                    EtaSeconds = etaSeconds,
+                    StatusMessage = string.IsNullOrWhiteSpace(message) ? cur.StatusMessage : message,
+                    EntityId = entityId ?? cur.EntityId,
+                    UpdatedAt = now,
                 };
                 if (entityChanged)
                 {
@@ -2058,7 +2529,7 @@ public sealed class BatchDownloadQueueService
                 else
                 {
                     _stateVersion++;
-                    _lastUpdatedAt = DateTimeOffset.UtcNow;
+                    _lastUpdatedAt = now;
                 }
             }
         }
@@ -2205,6 +2676,7 @@ public sealed class BatchDownloadQueueService
                 _finishAfterCurrent = false;
                 _pendingGenerateOptions = persisted.PendingGenerateOptions;
                 _pendingGenerateVideoIds = persisted.PendingGenerateVideoIds ?? [];
+                _changeHistoryFloor = persisted.ChangeHistoryFloor;
             }
 
             _hydrated = true;
@@ -2228,7 +2700,7 @@ public sealed class BatchDownloadQueueService
     private void PruneFinishedItemsUnlocked(DateTimeOffset now)
     {
         var cutoff = now.AddDays(-_finishedRetentionDays);
-        _items.RemoveAll(i =>
+        var prunedByAge = _items.RemoveAll(i =>
             i.Status is "Completed" or "Skipped" or "Failed" &&
             (i.CompletedAt ?? i.UpdatedAt) < cutoff);
 
@@ -2242,11 +2714,21 @@ public sealed class BatchDownloadQueueService
         if (finishedIndices.Count > _maxFinishedItems)
         {
             var toDrop = finishedIndices.Count - _maxFinishedItems;
-            var dropSet = new HashSet<int>(
-                finishedIndices
-                    .OrderBy(idx => _items[idx].CompletedAt ?? _items[idx].UpdatedAt)
-                    .Take(toDrop));
+            var dropOrdered = finishedIndices
+                .OrderBy(idx => _items[idx].CompletedAt ?? _items[idx].UpdatedAt)
+                .Take(toDrop)
+                .ToList();
+            var newestDroppedAt = dropOrdered
+                .Select(idx => _items[idx].CompletedAt ?? _items[idx].UpdatedAt)
+                .Max();
+            var dropSet = new HashSet<int>(dropOrdered);
             _items = _items.Where((_, idx) => !dropSet.Contains(idx)).ToList();
+            if (!_changeHistoryFloor.HasValue || newestDroppedAt > _changeHistoryFloor.Value)
+                _changeHistoryFloor = newestDroppedAt;
+        }
+        else if (prunedByAge > 0 && (!_changeHistoryFloor.HasValue || cutoff > _changeHistoryFloor.Value))
+        {
+            _changeHistoryFloor = cutoff;
         }
     }
 
@@ -2265,6 +2747,7 @@ public sealed class BatchDownloadQueueService
             FinishAfterCurrent = _finishAfterCurrent,
             PendingGenerateOptions = _pendingGenerateOptions,
             PendingGenerateVideoIds = _pendingGenerateVideoIds.Count > 0 ? _pendingGenerateVideoIds : null,
+            ChangeHistoryFloor = _changeHistoryFloor,
             Items = _items,
             UpdatedAt = now,
         };

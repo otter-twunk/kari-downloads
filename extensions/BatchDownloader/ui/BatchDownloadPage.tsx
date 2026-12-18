@@ -249,14 +249,35 @@ export function BatchDownloadPage() {
     }
   }, []);
 
+  const stagingRevisionRef = useRef<number | null>(null);
+
   const persistStagingToServer = useCallback(async (payload: PersistedStagingState) => {
     saveCachedStaging(payload);
     try {
-      await extensionFetch("/api/ext/batch-downloader/staging", {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (stagingRevisionRef.current != null) {
+        headers["If-Match"] = `"staging-${stagingRevisionRef.current}"`;
+      }
+      const res = await extensionFetch("/api/ext/batch-downloader/staging", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       });
+      if (res.ok) {
+        const saved = (await res.json()) as { revision?: number };
+        if (typeof saved?.revision === "number") {
+          stagingRevisionRef.current = saved.revision;
+        }
+      } else if (res.status === 412) {
+        const conflict = (await res.json()) as { currentRevision?: number; state?: Partial<PersistedStagingState> & { revision?: number } };
+        if (typeof conflict?.currentRevision === "number") {
+          stagingRevisionRef.current = conflict.currentRevision;
+        }
+        if (conflict?.state) {
+          const serverItems = sanitizeStagedItems(conflict.state.items);
+          setItems(serverItems);
+        }
+      }
     } catch {
       // localStorage already saved; next edit or reload will re-sync
     }
@@ -269,7 +290,10 @@ export function BatchDownloadPage() {
         stagingHydratedRef.current = true;
         return;
       }
-      const data = (await res.json()) as Partial<PersistedStagingState>;
+      const data = (await res.json()) as Partial<PersistedStagingState> & { revision?: number };
+      if (typeof data?.revision === "number") {
+        stagingRevisionRef.current = data.revision;
+      }
       if (!stagingDirtyRef.current) {
         const serverItems = sanitizeStagedItems(data?.items);
         const serverText = typeof data?.inputText === "string" ? data.inputText : "";

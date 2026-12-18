@@ -124,6 +124,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     private readonly BatchDownloadQueueService _queueService;
     private readonly SavedLinksService _savedLinks;
     private readonly BatchStagingService _stagingService = new();
+    private readonly IdempotencyCacheService _idempotencyCache = new();
+    private readonly ThumbnailProxyService _thumbnailProxy = new();
     private readonly KariDownloadsBridgeHub _bridgeHub;
     private IExtensionServiceExchange? _exchange;
     private IExtensionServiceScopeFactory? _scopeFactory;
@@ -147,6 +149,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
     public BatchSessionVaultService SessionVault => _sessionVault;
     public SavedLinksService SavedLinks => _savedLinks;
     public BatchStagingService StagingService => _stagingService;
+    public IdempotencyCacheService IdempotencyCache => _idempotencyCache;
+    public ThumbnailProxyService ThumbnailProxy => _thumbnailProxy;
 
     public void SetStore(IExtensionStore store)
     {
@@ -155,6 +159,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         _sessionVault.AttachStore(store);
         _savedLinks.AttachStore(store);
         _stagingService.AttachStore(store);
+        _idempotencyCache.AttachStore(store);
     }
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
@@ -170,6 +175,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         services.AddSingleton(_sessionVault);
         services.AddSingleton(_savedLinks);
         services.AddSingleton(_stagingService);
+        services.AddSingleton(_idempotencyCache);
+        services.AddSingleton(_thumbnailProxy);
         services.AddSingleton(_loopbackClient);
     }
 
@@ -187,6 +194,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         await _queueService.TryWarmHydrateAsync(ct);
         await _savedLinks.TryWarmHydrateAsync(ct);
         await _stagingService.TryWarmHydrateAsync(ct);
+        await _idempotencyCache.TryWarmHydrateAsync(ct);
     }
 
     public override async Task ShutdownAsync(CancellationToken ct = default)
@@ -201,6 +209,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         }
         _loopbackClient.Dispose();
         _savedLinks.Dispose();
+        _thumbnailProxy.Dispose();
     }
 
     public override UIManifest GetUIManifest()
@@ -242,11 +251,21 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     "queue",
                     "queue-polling-etag",
                     "queue-changes",
+                    "queue-changes-retention",
                     "queue-filtering",
                     "queue-retention",
                     "queue-reorder",
+                    "queue-item-patch",
+                    "match-preflight",
+                    "idempotency-keys",
                     "staging-persistence",
+                    "staging-revisions",
+                    "staging-append",
                     "saved-links",
+                    "saved-mine-filter",
+                    "unified-saved-tags",
+                    "thumbnail-proxy",
+                    "typed-error-codes",
                     "x-archive-companion",
                     "sessions-v2",
                     "metadata-repairs",
@@ -256,6 +275,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     runnerStatus = new[] { "Idle", "Running", "Paused", "WaitingForAccess" },
                     itemStatus = new[] { "Pending", "Running", "Completed", "Skipped", "Failed" },
                     stage = new[] { "Pending", "WaitingForAccess", "Downloading", "Completed", "ForwardedToCompanion", "Failed", "Skipped" },
+                    errorCode = new[] { "UNSUPPORTED", "DUPLICATE", "HTTP_4XX", "HTTP_5XX", "GEO_BLOCKED", "REMOVED", "ACCESS_REQUIRED", "RATE_LIMITED", "IMPORT_FAILED" },
+                    skippedCode = new[] { "INVALID_URL", "UNSUPPORTED", "ALREADY_QUEUED", "DUPLICATE_IN_LIBRARY", "MATCH_FAILED" },
                     savedStatus = new[] { "Saved", "Queued", "Forwarded", "Downloaded", "Archived" },
                     savedSupport = new[] { "Supported", "Unsupported", "Unknown" },
                     entity = new[] { "Video", "Gallery", "Image", "Audio" },
@@ -264,6 +285,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 {
                     autoApplyMetadataEntities = new[] { "Video" },
                     progressScale = "0-100",
+                    idempotencyWindowHours = 24,
+                    queueChangesRetentionDays = _queueService.FinishedRetentionDays,
                 },
                 permissions = new
                 {
@@ -317,6 +340,21 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     var isCompanion = xInfo.IsXStatus
                         || string.Equals(best?.DownloaderId, "karinauts.downloaders.xcom.video", StringComparison.OrdinalIgnoreCase)
                         || LinkMetadataFetcher.IsSyntheticCompanionLabel(best?.Label);
+                    var normalizedUrl = best?.NormalizedUrl ?? matchUrl;
+
+                    var isDuplicate = false;
+                    string? duplicateReason = null;
+                    if (best != null && !isCompanion)
+                    {
+                        var preflight = await _loopbackClient.TryPreflightAsync(
+                            http.RequestServices,
+                            normalizedUrl,
+                            best.SupportedEntity,
+                            ct);
+                        isDuplicate = preflight.IsDuplicate;
+                        duplicateReason = preflight.DuplicateReason;
+                    }
+
                     results[index] = new
                     {
                         url,
@@ -325,10 +363,12 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                         downloaderName = best?.DownloaderName,
                         companionTarget = isCompanion ? "x-archive" : null,
                         supportedEntity = best?.SupportedEntity,
-                        normalizedUrl = best?.NormalizedUrl ?? matchUrl,
+                        normalizedUrl,
                         label = best?.Label ?? url,
                         sourceUrl = best?.SourceUrl,
                         qualityOptions = best?.QualityOptions,
+                        isDuplicate,
+                        duplicateReason,
                         error = matchError
                     };
                 }
@@ -385,6 +425,19 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
             var actor = mine == true ? AccessApiPolicy.ResolveActor(http) : null;
             var changes = await _queueService.GetChangesAsync(since, actor, ct);
+            if (changes.Resync)
+            {
+                return Results.Json(
+                    new
+                    {
+                        code = "CHANGES_WINDOW_EXPIRED",
+                        resync = true,
+                        oldestAvailableSince = changes.OldestAvailableSince,
+                        retentionDays = changes.RetentionDays,
+                    },
+                    statusCode: StatusCodes.Status410Gone);
+            }
+
             http.Response.Headers.ETag = changes.ETag;
             if (AccessApiPolicy.MatchesIfNoneMatch(http, changes.ETag))
                 return Results.StatusCode(StatusCodes.Status304NotModified);
@@ -393,7 +446,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         })
         .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Get incremental queue changes since a timestamp")
-        .WithDescription("Returns queue summary counters plus only items updated after the given ISO-8601 since timestamp. Supports ETag / If-None-Match 304 responses.");
+        .WithDescription("Returns queue summary counters plus only items updated after the given ISO-8601 since timestamp. Returns 410 Gone with resync=true when since predates the retention window.");
 
         group.MapPost("/queue", async (
             HttpContext http,
@@ -415,27 +468,121 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 return Results.BadRequest(new { error = "No valid URLs provided in request." });
             }
 
-            var result = await _queueService.EnqueueAsync(
-                request,
-                downloaderService,
-                scopeFactory,
-                jobService,
-                ct,
-                addedBy: AccessApiPolicy.ResolveActor(http));
+            var actor = AccessApiPolicy.ResolveActor(http);
 
-            return Results.Accepted(value: new
+            if (request.DryRun == true)
             {
-                jobId = result.JobId,
-                queuedCount = result.QueuedCount,
-                skippedCount = result.SkippedCount,
-                queued = result.Queued.Select(q => new { q.Id, q.Url, entity = q.Entity, q.Label, q.EntityId, q.AddedBy }),
-                skipped = result.Skipped,
-                queue = result.Queue
-            });
+                var dryResult = await _queueService.EnqueueAsync(
+                    request,
+                    downloaderService,
+                    scopeFactory: null,
+                    jobService: null,
+                    ct,
+                    addedBy: actor,
+                    serviceProvider: http.RequestServices);
+
+                return Results.Ok(new
+                {
+                    dryRun = true,
+                    jobId = (string?)null,
+                    queuedCount = dryResult.QueuedCount,
+                    skippedCount = dryResult.SkippedCount,
+                    queued = dryResult.Queued.Select(q => new { q.Id, q.Url, entity = q.Entity, q.Label, q.EntityId, q.AddedBy }),
+                    skipped = dryResult.Skipped,
+                    queue = dryResult.Queue
+                });
+            }
+
+            var idempotencyKey = http.Request.Headers["Idempotency-Key"].FirstOrDefault();
+            var (replayed, statusCode, bodyJson) = await _idempotencyCache.ExecuteAsync(
+                "POST /queue",
+                actor,
+                idempotencyKey,
+                async () =>
+                {
+                    var result = await _queueService.EnqueueAsync(
+                        request,
+                        downloaderService,
+                        scopeFactory,
+                        jobService,
+                        ct,
+                        addedBy: actor,
+                        serviceProvider: http.RequestServices);
+
+                    object payload = new
+                    {
+                        jobId = result.JobId,
+                        queuedCount = result.QueuedCount,
+                        skippedCount = result.SkippedCount,
+                        queued = result.Queued.Select(q => new { q.Id, q.Url, entity = q.Entity, q.Label, q.EntityId, q.AddedBy }),
+                        skipped = result.Skipped,
+                        queue = result.Queue
+                    };
+                    return (StatusCodes.Status202Accepted, payload);
+                },
+                ct);
+
+            if (replayed)
+                http.Response.Headers["Idempotency-Replayed"] = "true";
+
+            return Results.Content(bodyJson, "application/json", Encoding.UTF8, statusCode);
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Add URLs to the persistent batch download queue")
-        .WithDescription("Matches URLs concurrently, appends them to the persistent download queue, and starts or continues background processing.");
+        .WithDescription("Matches URLs concurrently, appends them to the persistent download queue, and starts or continues background processing. Supports dryRun=true and Idempotency-Key header.");
+
+        group.MapPatch("/queue/{itemId}", async (
+            HttpContext http,
+            string itemId,
+            [FromBody] BatchQueueItemUpdateRequest request,
+            CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var result = await _queueService.PatchItemAsync(itemId, request, ct);
+            if (result.StatusCode != StatusCodes.Status200OK)
+                return Results.Json(new { code = result.Code, error = result.Error }, statusCode: result.StatusCode);
+
+            return Results.Ok(result.Item);
+        })
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
+        .WithSummary("Edit a pending queue item's quality, entity, or metadata IDs")
+        .WithDescription("Updates quality, entity, label, or Cove metadata IDs on a Pending queue item. Returns 404 if not found or 409 if not Pending.");
+
+        group.MapGet("/queue/{itemId}/thumbnail", async (
+            HttpContext http,
+            string itemId,
+            CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
+            var item = await _queueService.GetItemByIdAsync(itemId, ct);
+            if (item == null)
+                return Results.NotFound(new { code = "QUEUE_ITEM_NOT_FOUND", error = $"Queue item '{itemId}' was not found." });
+
+            var thumbUrl = item.ThumbnailUrl;
+            if (string.IsNullOrWhiteSpace(thumbUrl))
+                thumbUrl = await _savedLinks.FindThumbnailForQueueItemAsync(item.Id, item.Url, ct);
+            if (string.IsNullOrWhiteSpace(thumbUrl))
+            {
+                var inline = await KariDownloadsBridge.TryGetInlineVideoMetadataAsync([item.Url, item.SourceUrl, item.RawUrl], ct);
+                thumbUrl = inline?.ImageUrl;
+            }
+
+            if (string.IsNullOrWhiteSpace(thumbUrl))
+                return Results.NotFound(new { code = "THUMBNAIL_NOT_AVAILABLE", error = "No thumbnail available for this queue item." });
+
+            var cached = await _thumbnailProxy.GetOrFetchAsync(thumbUrl, ct);
+            if (cached == null)
+                return Results.NotFound(new { code = "THUMBNAIL_NOT_AVAILABLE", error = "Thumbnail could not be fetched." });
+
+            http.Response.Headers.CacheControl = "private, max-age=3600";
+            return Results.File(cached.Bytes, cached.ContentType);
+        })
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
+        .WithSummary("Get proxied thumbnail image for a queue item");
 
         group.MapPost("/queue/pause", async (HttpContext http, CancellationToken ct) =>
         {
@@ -572,12 +719,19 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
                 return denied;
 
-            var state = await _queueService.ReorderItemsAsync(request, ct);
-            return Results.Ok(state);
+            var result = await _queueService.TryReorderItemsAsync(request, ct);
+            if (result.StatusCode != StatusCodes.Status200OK)
+            {
+                return Results.Json(
+                    new { code = result.Code, error = result.Error, missingIds = result.MissingIds },
+                    statusCode: result.StatusCode);
+            }
+
+            return Results.Ok(result.State);
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Reorder one or more items in the persistent download queue")
-        .WithDescription("Supports single-item and multi-item dynamic reordering via move-top, move-bottom, move-up, move-down, move-before, and move-after.");
+        .WithDescription("Supports single-item and multi-item dynamic reordering via move-top, move-bottom, move-up, move-down, move-before, and move-after. Returns 400 for invalid actions and 404 for unknown IDs.");
 
         group.MapPost("/queue/generate-options", async (HttpContext http, [FromBody] BatchGenerateOptionsDto request, CancellationToken ct) =>
         {
@@ -598,6 +752,10 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 return denied;
 
             var state = await _stagingService.GetAsync(ct);
+            http.Response.Headers.ETag = state.ETag;
+            if (AccessApiPolicy.MatchesIfNoneMatch(http, state.ETag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
             return Results.Ok(state);
         })
         .RequireCovePermission(AccessApiPolicy.ReadPermission)
@@ -608,18 +766,88 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
                 return denied;
 
-            var saved = await _stagingService.SaveAsync(request, ct);
+            var ifMatch = http.Request.Headers.IfMatch.FirstOrDefault();
+            var (conflict, saved) = await _stagingService.TrySaveAsync(request, ifMatch, ct);
+            http.Response.Headers.ETag = saved.ETag;
+            if (conflict)
+            {
+                return Results.Json(
+                    new
+                    {
+                        code = "STAGING_REVISION_CONFLICT",
+                        error = "Staging list was modified by another client.",
+                        currentRevision = saved.Revision,
+                        state = saved,
+                    },
+                    statusCode: StatusCodes.Status412PreconditionFailed);
+            }
+
             return Results.Ok(saved);
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
-        .WithSummary("Persist Paste & Stage URL list");
+        .WithSummary("Persist Paste & Stage URL list (supports If-Match optimistic concurrency)");
+
+        group.MapPost("/staging/items", async (
+            HttpContext http,
+            [FromBody] BatchStagingAppendRequest request,
+            IDownloaderService downloaderService,
+            CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var actor = AccessApiPolicy.ResolveActor(http);
+            var idempotencyKey = http.Request.Headers["Idempotency-Key"].FirstOrDefault();
+            long? responseRevision = null;
+
+            var (replayed, statusCode, bodyJson) = await _idempotencyCache.ExecuteAsync(
+                "POST /staging/items",
+                actor,
+                idempotencyKey,
+                async () =>
+                {
+                    var result = await _stagingService.AppendItemsAsync(
+                        request,
+                        downloaderService,
+                        (u, entity, token) => _loopbackClient.TryPreflightAsync(http.RequestServices, u, entity, token),
+                        ct);
+                    responseRevision = result.Revision;
+                    return (StatusCodes.Status200OK, (object?)result);
+                },
+                ct);
+
+            if (responseRevision.HasValue)
+                http.Response.Headers.ETag = BatchStagingService.FormatETag(responseRevision.Value);
+            if (replayed)
+                http.Response.Headers["Idempotency-Replayed"] = "true";
+
+            return Results.Content(bodyJson, "application/json", Encoding.UTF8, statusCode);
+        })
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
+        .WithSummary("Append URLs to the staging list server-side with matching, duplicate check, and deduplication")
+        .WithDescription("Extracts URLs from urls[] or rawText, matches downloaders and library duplicates, deduplicates against already staged items, and appends atomically. Supports Idempotency-Key header.");
 
         group.MapDelete("/staging", async (HttpContext http, CancellationToken ct) =>
         {
             if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
                 return denied;
 
-            var cleared = await _stagingService.ClearAsync(ct);
+            var ifMatch = http.Request.Headers.IfMatch.FirstOrDefault();
+            var (conflict, cleared) = await _stagingService.TryClearAsync(ifMatch, ct);
+            http.Response.Headers.ETag = cleared.ETag;
+            if (conflict)
+            {
+                return Results.Json(
+                    new
+                    {
+                        code = "STAGING_REVISION_CONFLICT",
+                        error = "Staging list was modified by another client.",
+                        currentRevision = cleared.Revision,
+                        state = cleared,
+                    },
+                    statusCode: StatusCodes.Status412PreconditionFailed);
+            }
+
             return Results.Ok(cleared);
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
@@ -635,6 +863,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             [FromQuery] string? entityType,
             [FromQuery] string? tag,
             [FromQuery] string? priority,
+            [FromQuery] bool? mine,
             [FromQuery] string? sort,
             [FromQuery] string? dir,
             [FromQuery] int? page,
@@ -653,6 +882,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 EntityType = entityType,
                 Tag = tag,
                 Priority = priority,
+                Mine = mine == true,
+                Actor = mine == true ? AccessApiPolicy.ResolveActor(http) : null,
                 Sort = sort,
                 Dir = dir,
                 Page = page ?? 1,
@@ -662,7 +893,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         })
         .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Query persistent Save for Later links")
-        .WithDescription("Returns filtered, sorted, paginated Save for Later items along with status, support, domain, and tag facets.");
+        .WithDescription("Returns filtered, sorted, paginated Save for Later items along with status, support, domain, and tag facets. Supports ?mine=true.");
 
         group.MapPost("/saved", async (
             [FromBody] SavedLinksAddRequest request,
@@ -673,17 +904,55 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
                 return denied;
 
-            var result = await _savedLinks.AddAsync(
-                request,
-                downloaderService,
-                http.RequestServices,
-                ct,
-                addedBy: AccessApiPolicy.ResolveActor(http));
-            return Results.Ok(result);
+            var actor = AccessApiPolicy.ResolveActor(http);
+            var idempotencyKey = http.Request.Headers["Idempotency-Key"].FirstOrDefault();
+
+            var (replayed, statusCode, bodyJson) = await _idempotencyCache.ExecuteAsync(
+                "POST /saved",
+                actor,
+                idempotencyKey,
+                async () =>
+                {
+                    var result = await _savedLinks.AddAsync(
+                        request,
+                        downloaderService,
+                        http.RequestServices,
+                        ct,
+                        addedBy: actor);
+                    return (StatusCodes.Status200OK, (object?)result);
+                },
+                ct);
+
+            if (replayed)
+                http.Response.Headers["Idempotency-Replayed"] = "true";
+
+            return Results.Content(bodyJson, "application/json", Encoding.UTF8, statusCode);
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Save one or more links for later")
-        .WithDescription("Persists supported or unsupported HTTP/HTTPS links with automatic downloader/scraper/companion detection and best-effort page metadata.");
+        .WithDescription("Persists supported or unsupported HTTP/HTTPS links with automatic downloader/scraper/companion detection, Cove tag resolution, and best-effort page metadata. Supports Idempotency-Key header.");
+
+        group.MapGet("/saved/{id}/thumbnail", async (HttpContext http, string id, CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
+            var item = await _savedLinks.GetByIdAsync(id, ct);
+            if (item == null)
+                return Results.NotFound(new { code = "SAVED_LINK_NOT_FOUND", error = "Saved link not found." });
+
+            if (string.IsNullOrWhiteSpace(item.ThumbnailUrl))
+                return Results.NotFound(new { code = "THUMBNAIL_NOT_AVAILABLE", error = "No thumbnail available for this saved link." });
+
+            var cached = await _thumbnailProxy.GetOrFetchAsync(item.ThumbnailUrl, ct);
+            if (cached == null)
+                return Results.NotFound(new { code = "THUMBNAIL_NOT_AVAILABLE", error = "Thumbnail could not be fetched." });
+
+            http.Response.Headers.CacheControl = "private, max-age=3600";
+            return Results.File(cached.Bytes, cached.ContentType);
+        })
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
+        .WithSummary("Get proxied thumbnail image for a saved link");
 
         group.MapPatch("/saved/{id}", async (
             HttpContext http,
@@ -694,7 +963,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
                 return denied;
 
-            var updated = await _savedLinks.UpdateAsync(id, request, ct);
+            var updated = await _savedLinks.UpdateAsync(id, request, ct, http.RequestServices);
             return updated != null ? Results.Ok(updated) : Results.NotFound(new { code = "SAVED_LINK_NOT_FOUND", error = "Saved link not found." });
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
@@ -716,7 +985,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
                 return denied;
 
-            var affected = await _savedLinks.BulkAsync(request, ct);
+            var affected = await _savedLinks.BulkAsync(request, ct, http.RequestServices);
             return Results.Ok(new { affected });
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
@@ -740,7 +1009,8 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 scopeFactory,
                 jobService,
                 ct,
-                addedBy: AccessApiPolicy.ResolveActor(http));
+                addedBy: AccessApiPolicy.ResolveActor(http),
+                serviceProvider: http.RequestServices);
             return Results.Accepted(value: result);
         })
         .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
@@ -1174,6 +1444,7 @@ public sealed class BatchQueueApiRequest
     public bool? AutoApplyMetadata { get; set; }
     public bool? AllowDuplicates { get; set; }
     public bool? AutoStart { get; set; }
+    public bool? DryRun { get; set; }
     public bool? CreateMissingTags { get; set; }
     public bool? CreateMissingPerformers { get; set; }
     public bool? CreateMissingStudio { get; set; }

@@ -11,6 +11,8 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace BatchDownloader;
 
+public sealed record BatchPreflightResultDto(bool IsDuplicate, string? DuplicateReason);
+
 public sealed record BatchGenerateOptionsDto
 {
     public bool Thumbnails { get; init; }
@@ -248,6 +250,39 @@ internal sealed class LoopbackCoveApiClient : IDisposable
         var baseUri = ResolveLoopbackBaseUri(sp);
         return await SendJsonAsync<List<ScraperSummaryDto>>(
             sp, baseUri, HttpMethod.Get, "/api/system/scrapers", payload: null, ct);
+    }
+
+    public async Task<BatchPreflightResultDto> TryPreflightAsync(
+        IServiceProvider? sp,
+        string url,
+        string? entity,
+        CancellationToken ct)
+    {
+        if (sp == null || string.IsNullOrWhiteSpace(url))
+            return new BatchPreflightResultDto(false, null);
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+            var baseUri = ResolveLoopbackBaseUri(sp);
+            var res = await SendJsonAsync<BatchPreflightResultDto>(
+                sp,
+                baseUri,
+                HttpMethod.Post,
+                "/api/system/downloaders/preflight",
+                new { url, entity = string.IsNullOrWhiteSpace(entity) ? "Video" : entity },
+                timeoutCts.Token);
+            return res ?? new BatchPreflightResultDto(false, null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return new BatchPreflightResultDto(false, null);
+        }
     }
 
     internal static ScraperSummaryDto? ResolveBestUrlScraper(string url, IReadOnlyList<ScraperSummaryDto> scrapers)

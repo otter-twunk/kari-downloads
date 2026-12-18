@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Cove.Core.DTOs;
 using Cove.Core.Interfaces;
 using Cove.Plugins;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace BatchDownloader;
 
@@ -101,6 +102,8 @@ public sealed class SavedLinksQuery
     public string? EntityType { get; set; }
     public string? Tag { get; set; }
     public string? Priority { get; set; }
+    public bool Mine { get; set; }
+    public string? Actor { get; set; }
     public string? Sort { get; set; }             // "addedAt" | "updatedAt" | "title" | "domain" | "priority"
     public string? Dir { get; set; }              // "desc" | "asc"
     public int Page { get; set; } = 1;
@@ -188,7 +191,7 @@ public sealed record SavedLinksEnqueueResult(
     int QueuedCount,
     int SkippedCount,
     IReadOnlyList<SavedLinkItemDto> Updated,
-    IReadOnlyList<object> Skipped,
+    IReadOnlyList<BatchSkippedItemDto> Skipped,
     BatchDownloadQueueStateDto? Queue);
 
 public sealed class SavedLinksRecheckRequest
@@ -257,6 +260,47 @@ public sealed class SavedLinksService : IDisposable
         catch
         {
             // Leave _loaded = false so the next call retries once DB is ready.
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    public async Task<SavedLinkItemDto?> GetByIdAsync(string id, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return null;
+        await _stateLock.WaitAsync(ct);
+        try
+        {
+            await EnsureLoadedUnlockedAsync(ct);
+            return _items.FirstOrDefault(i => string.Equals(i.Id, id, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    public async Task<string?> FindThumbnailForQueueItemAsync(string queueItemId, string url, CancellationToken ct = default)
+    {
+        await _stateLock.WaitAsync(ct);
+        try
+        {
+            await EnsureLoadedUnlockedAsync(ct);
+            var byQueue = _items.FirstOrDefault(i =>
+                !string.IsNullOrWhiteSpace(i.LastQueueItemId) &&
+                string.Equals(i.LastQueueItemId, queueItemId, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(i.ThumbnailUrl));
+            if (byQueue != null)
+                return byQueue.ThumbnailUrl;
+
+            var key = CanonicalDedupeKey(url);
+            var byUrl = _items.FirstOrDefault(i =>
+                string.Equals(CanonicalDedupeKey(i.Url), key, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(i.ThumbnailUrl));
+            return byUrl?.ThumbnailUrl;
         }
         finally
         {
@@ -337,6 +381,12 @@ public sealed class SavedLinksService : IDisposable
             {
                 var p = query.Priority.Trim();
                 filtered = filtered.Where(i => string.Equals(i.Priority, p, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (query.Mine && !string.IsNullOrWhiteSpace(query.Actor))
+            {
+                var actor = query.Actor.Trim();
+                filtered = filtered.Where(i => string.Equals(i.AddedBy, actor, StringComparison.OrdinalIgnoreCase));
             }
 
             if (!string.IsNullOrWhiteSpace(query.Q))
@@ -479,7 +529,17 @@ public sealed class SavedLinksService : IDisposable
             try
             {
                 using var itemCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                prepared[idx] = await BuildItemAsync(input, request, downloaderService, scrapers, addedBy, itemCts.Token);
+                var built = await BuildItemAsync(input, request, downloaderService, scrapers, addedBy, itemCts.Token);
+                if (built.Tags.Count > 0)
+                {
+                    var mappedIds = await ResolveCoveTagIdsAsync(sp, built.Tags, itemCts.Token);
+                    if (mappedIds.Count > 0)
+                    {
+                        var mergedIds = (built.TagIds ?? []).Concat(mappedIds).Where(x => x > 0).Distinct().ToList();
+                        built = built with { TagIds = mergedIds };
+                    }
+                }
+                prepared[idx] = built;
             }
             catch
             {
@@ -556,8 +616,14 @@ public sealed class SavedLinksService : IDisposable
             TotalCount: totalCount);
     }
 
-    public async Task<SavedLinkItemDto?> UpdateAsync(string id, SavedLinkUpdateRequest request, CancellationToken ct = default)
+    public async Task<SavedLinkItemDto?> UpdateAsync(string id, SavedLinkUpdateRequest request, CancellationToken ct = default, IServiceProvider? sp = null)
     {
+        List<int>? mappedTagIds = null;
+        if (request.Tags is { Count: > 0 } && sp != null)
+        {
+            mappedTagIds = await ResolveCoveTagIdsAsync(sp, CleanTags(request.Tags), ct);
+        }
+
         await _stateLock.WaitAsync(ct);
         try
         {
@@ -567,6 +633,14 @@ public sealed class SavedLinksService : IDisposable
                 return null;
 
             var cur = _items[idx];
+            var nextTagIds = request.TagIds != null
+                ? request.TagIds.Where(x => x > 0).Distinct().ToList()
+                : cur.TagIds;
+            if (mappedTagIds is { Count: > 0 })
+            {
+                nextTagIds = (nextTagIds ?? []).Concat(mappedTagIds).Where(x => x > 0).Distinct().ToList();
+            }
+
             var next = cur with
             {
                 Title = request.Title != null ? (string.IsNullOrWhiteSpace(request.Title) ? cur.Title : request.Title.Trim()) : cur.Title,
@@ -578,7 +652,7 @@ public sealed class SavedLinksService : IDisposable
                 Status = !string.IsNullOrWhiteSpace(request.Status) ? NormalizeStatus(request.Status) : cur.Status,
                 StudioId = request.ClearStudioId ? null : (request.StudioId ?? cur.StudioId),
                 GroupId = request.ClearGroupId ? null : (request.GroupId ?? cur.GroupId),
-                TagIds = request.TagIds != null ? request.TagIds.Where(x => x > 0).Distinct().ToList() : cur.TagIds,
+                TagIds = nextTagIds,
                 PerformerIds = request.PerformerIds != null ? request.PerformerIds.Where(x => x > 0).Distinct().ToList() : cur.PerformerIds,
                 QualityId = request.QualityId != null ? NullIfBlank(request.QualityId) : cur.QualityId,
                 UpdatedAt = DateTimeOffset.UtcNow,
@@ -611,7 +685,7 @@ public sealed class SavedLinksService : IDisposable
         }
     }
 
-    public async Task<int> BulkAsync(SavedLinksBulkRequest request, CancellationToken ct = default)
+    public async Task<int> BulkAsync(SavedLinksBulkRequest request, CancellationToken ct = default, IServiceProvider? sp = null)
     {
         if (request.Ids == null || request.Ids.Count == 0)
             return 0;
@@ -619,6 +693,12 @@ public sealed class SavedLinksService : IDisposable
         var idSet = new HashSet<string>(request.Ids, StringComparer.OrdinalIgnoreCase);
         var action = (request.Action ?? string.Empty).Trim().ToLowerInvariant();
         var now = DateTimeOffset.UtcNow;
+
+        List<int>? addedCoveTagIds = null;
+        if (action == "addtag" && !string.IsNullOrWhiteSpace(request.Value) && sp != null)
+        {
+            addedCoveTagIds = await ResolveCoveTagIdsAsync(sp, CleanTags([request.Value!]), ct);
+        }
 
         await _stateLock.WaitAsync(ct);
         try
@@ -643,7 +723,14 @@ public sealed class SavedLinksService : IDisposable
                         "archive" => cur with { Status = "Archived", UpdatedAt = now },
                         "unarchive" => cur with { Status = "Saved", UpdatedAt = now },
                         "addtag" when !string.IsNullOrWhiteSpace(request.Value) =>
-                            cur with { Tags = CleanTags(cur.Tags.Append(request.Value!)), UpdatedAt = now },
+                            cur with
+                            {
+                                Tags = CleanTags(cur.Tags.Append(request.Value!)),
+                                TagIds = addedCoveTagIds is { Count: > 0 }
+                                    ? (cur.TagIds ?? []).Concat(addedCoveTagIds).Where(x => x > 0).Distinct().ToList()
+                                    : cur.TagIds,
+                                UpdatedAt = now,
+                            },
                         "removetag" when !string.IsNullOrWhiteSpace(request.Value) =>
                             cur with { Tags = cur.Tags.Where(t => !string.Equals(t, request.Value!.Trim(), StringComparison.OrdinalIgnoreCase)).ToList(), UpdatedAt = now },
                         "setpriority" when !string.IsNullOrWhiteSpace(request.Value) =>
@@ -677,7 +764,8 @@ public sealed class SavedLinksService : IDisposable
         IExtensionServiceScopeFactory? scopeFactory,
         IJobService? jobService,
         CancellationToken ct = default,
-        string? addedBy = null)
+        string? addedBy = null,
+        IServiceProvider? serviceProvider = null)
     {
         if (request.Ids == null || request.Ids.Count == 0)
             return new SavedLinksEnqueueResult(0, 0, [], [], null);
@@ -696,7 +784,7 @@ public sealed class SavedLinksService : IDisposable
         }
 
         var eligible = new List<SavedLinkItemDto>();
-        var skipped = new List<object>();
+        var skipped = new List<BatchSkippedItemDto>();
 
         foreach (var item in targets)
         {
@@ -704,7 +792,7 @@ public sealed class SavedLinksService : IDisposable
                 || !string.IsNullOrWhiteSpace(item.CompanionTarget);
             if (!canQueue)
             {
-                skipped.Add(new { id = item.Id, url = item.Url, reason = "No downloader or companion matched this URL." });
+                skipped.Add(new BatchSkippedItemDto(item.Url, "No downloader or companion matched this URL.", "UNSUPPORTED", item.Id));
                 continue;
             }
             eligible.Add(item);
@@ -731,13 +819,14 @@ public sealed class SavedLinksService : IDisposable
                 GroupId = i.GroupId,
                 TagIds = i.TagIds,
                 PerformerIds = i.PerformerIds,
+                ThumbnailUrl = i.ThumbnailUrl,
             }).ToList(),
             AutoStart = request.AutoStart,
             AllowDuplicates = request.AllowDuplicates,
             AutoApplyMetadata = request.AutoApplyMetadata,
         };
 
-        var enqueueResult = await queueService.EnqueueAsync(queueReq, downloaderService, scopeFactory, jobService, ct, addedBy);
+        var enqueueResult = await queueService.EnqueueAsync(queueReq, downloaderService, scopeFactory, jobService, ct, addedBy, serviceProvider);
         foreach (var s in enqueueResult.Skipped)
             skipped.Add(s);
 
@@ -1406,5 +1495,32 @@ public sealed class SavedLinksService : IDisposable
         };
         var json = JsonSerializer.Serialize(snapshot, JsonOpts);
         await _store.SetAsync(StoreKey, json, CancellationToken.None);
+    }
+
+    private static async Task<List<int>> ResolveCoveTagIdsAsync(
+        IServiceProvider? sp,
+        IReadOnlyList<string> tagNames,
+        CancellationToken ct)
+    {
+        if (sp == null || tagNames.Count == 0)
+            return [];
+
+        var tagRepo = sp.GetService<ITagRepository>();
+        if (tagRepo == null)
+            return [];
+
+        try
+        {
+            var resolved = await tagRepo.FindOrCreateByNamesAsync(tagNames, ct);
+            return resolved.Values
+                .Where(t => t != null && t.Id > 0)
+                .Select(t => t.Id)
+                .Distinct()
+                .ToList();
+        }
+        catch
+        {
+            return [];
+        }
     }
 }

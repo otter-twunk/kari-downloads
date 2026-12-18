@@ -65,7 +65,7 @@ public sealed class BatchDownloaderTests
 
         Assert.Equal("karinauts.tools.batch-downloader", root.GetProperty("id").GetString());
         Assert.Equal("Batch URL Downloader", root.GetProperty("name").GetString());
-        Assert.Equal("0.1.19", root.GetProperty("version").GetString());
+        Assert.Equal("0.1.20", root.GetProperty("version").GetString());
         Assert.Equal("BatchDownloader.dll", root.GetProperty("entryDll").GetString());
         Assert.Equal("dist/bundle.js", root.GetProperty("jsBundle").GetString());
         Assert.Equal("dist/bundle.css", root.GetProperty("cssBundle").GetString());
@@ -739,5 +739,334 @@ public sealed class BatchDownloaderTests
 
         public Task<Dictionary<string, string>> GetAllAsync(CancellationToken ct = default) =>
             Task.FromResult(new Dictionary<string, string>(_data));
+    }
+
+    [Fact]
+    public async Task QueueService_SkippedCodesAndDryRun_WorkAsExpected()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new ControlledDownloaderService
+        {
+            OnMatch = (url, _) =>
+            {
+                if (url.Contains("unsupported", StringComparison.OrdinalIgnoreCase))
+                    return [];
+                if (url.Contains("boom", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("upstream timeout");
+                return null;
+            }
+        };
+
+        var preflightHandler = new StubHttpHandler(req =>
+        {
+            if (req.RequestUri?.AbsolutePath == "/api/system/downloaders/preflight")
+            {
+                var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var isDupe = body.Contains("already-in-cove", StringComparison.OrdinalIgnoreCase);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new { isDuplicate = isDupe, duplicateReason = isDupe ? "Already in Cove" : null }),
+                        System.Text.Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        });
+        var loopback = new LoopbackCoveApiClient(preflightHandler, tokenOverride: (_, _) => Task.FromResult<string?>("tok"));
+        var queueService = new BatchDownloadQueueService(loopback);
+        queueService.AttachStore(store);
+
+        var sp = new ServiceCollection().BuildServiceProvider();
+
+        // Dry run should classify all skipped codes and NOT mutate queue
+        var dry = await queueService.EnqueueAsync(
+            new BatchQueueApiRequest
+            {
+                Urls =
+                [
+                    "not-a-url",
+                    "https://site.com/unsupported",
+                    "https://site.com/boom",
+                    "https://site.com/already-in-cove",
+                    "https://site.com/valid-1",
+                ],
+                AutoStart = false,
+                AllowDuplicates = false,
+                DryRun = true,
+            },
+            downloaderService,
+            null,
+            null,
+            serviceProvider: sp);
+
+        Assert.True(dry.DryRun);
+        Assert.Equal(1, dry.QueuedCount);
+        Assert.Equal(4, dry.SkippedCount);
+        Assert.Contains(dry.Skipped, s => s.Code == "INVALID_URL");
+        Assert.Contains(dry.Skipped, s => s.Code == "UNSUPPORTED");
+        Assert.Contains(dry.Skipped, s => s.Code == "MATCH_FAILED");
+        Assert.Contains(dry.Skipped, s => s.Code == "DUPLICATE_IN_LIBRARY");
+        Assert.Equal(0, (await queueService.GetStateAsync()).TotalCount);
+
+        // Actual enqueue, then re-enqueue same URL -> ALREADY_QUEUED
+        var real = await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://site.com/valid-1"], AutoStart = false, AllowDuplicates = false },
+            downloaderService,
+            null,
+            null,
+            serviceProvider: sp);
+        Assert.Equal(1, real.QueuedCount);
+
+        var dupeQueue = await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://site.com/valid-1"], AutoStart = false, AllowDuplicates = false },
+            downloaderService,
+            null,
+            null,
+            serviceProvider: sp);
+        Assert.Equal(0, dupeQueue.QueuedCount);
+        var skippedAlready = Assert.Single(dupeQueue.Skipped);
+        Assert.Equal("ALREADY_QUEUED", skippedAlready.Code);
+    }
+
+    [Fact]
+    public async Task IdempotencyCache_ReplaysSuccessAndDoesNotCacheErrors()
+    {
+        var store = new InMemoryExtensionStore();
+        var cache = new IdempotencyCacheService();
+        cache.AttachStore(store);
+
+        var calls = 0;
+        var first = await cache.ExecuteAsync("POST /queue", "kari", "key-123", () =>
+        {
+            calls++;
+            return Task.FromResult((202, (object?)new { queuedCount = 1, call = calls }));
+        });
+        var second = await cache.ExecuteAsync("POST /queue", "kari", "key-123", () =>
+        {
+            calls++;
+            return Task.FromResult((202, (object?)new { queuedCount = 99, call = calls }));
+        });
+
+        Assert.False(first.Replayed);
+        Assert.True(second.Replayed);
+        Assert.Equal(1, calls);
+        Assert.Equal(first.BodyJson, second.BodyJson);
+
+        // 400 error should NOT be cached
+        var errCalls = 0;
+        await cache.ExecuteAsync("POST /queue", "kari", "key-err", () =>
+        {
+            errCalls++;
+            return Task.FromResult((400, (object?)new { error = "bad" }));
+        });
+        var retryAfterErr = await cache.ExecuteAsync("POST /queue", "kari", "key-err", () =>
+        {
+            errCalls++;
+            return Task.FromResult((202, (object?)new { ok = true }));
+        });
+        Assert.False(retryAfterErr.Replayed);
+        Assert.Equal(2, errCalls);
+        Assert.Equal(202, retryAfterErr.StatusCode);
+    }
+
+    [Fact]
+    public async Task StagingService_EnforcesIfMatchRevisionAndSupportsAtomicAppend()
+    {
+        var store = new InMemoryExtensionStore();
+        var staging = new BatchStagingService();
+        staging.AttachStore(store);
+
+        var initial = await staging.GetAsync();
+        Assert.Equal(1, initial.Revision);
+
+        var (conflict1, saved) = await staging.TrySaveAsync(
+            new BatchStagingStateDto { InputText = "hello" },
+            ifMatchHeader: initial.ETag);
+        Assert.False(conflict1);
+        Assert.Equal(2, saved.Revision);
+
+        // Stale If-Match should conflict
+        var (conflict2, current) = await staging.TrySaveAsync(
+            new BatchStagingStateDto { InputText = "stale" },
+            ifMatchHeader: initial.ETag);
+        Assert.True(conflict2);
+        Assert.Equal(2, current.Revision);
+        Assert.Equal("hello", current.InputText);
+
+        // AppendItemsAsync (X14) should match, check duplicates, deduplicate, and bump revision
+        var downloaderService = new ControlledDownloaderService();
+        var append1 = await staging.AppendItemsAsync(
+            new BatchStagingAppendRequest
+            {
+                Urls = ["https://site.com/clip-1", "not-a-url"],
+                SourceOrigin = "iOS-ShareSheet",
+            },
+            downloaderService,
+            (url, _, _) => Task.FromResult(new BatchPreflightResultDto(true, "Already in Cove")));
+
+        Assert.Equal(1, append1.AddedCount);
+        Assert.Equal(0, append1.AlreadyStagedCount);
+        Assert.Equal(1, append1.InvalidCount);
+        Assert.Equal(3, append1.Revision);
+        Assert.True(append1.Added[0].IsDuplicate);
+        Assert.Equal("Already in Cove", append1.Added[0].DuplicateReason);
+        Assert.Equal("iOS-ShareSheet", append1.Added[0].SourceOrigin);
+
+        // Appending the same URL again reports alreadyStaged and keeps revision unchanged
+        var append2 = await staging.AppendItemsAsync(
+            new BatchStagingAppendRequest { Urls = ["https://site.com/clip-1"] },
+            downloaderService,
+            null);
+        Assert.Equal(0, append2.AddedCount);
+        Assert.Equal(1, append2.AlreadyStagedCount);
+        Assert.Equal(3, append2.Revision);
+    }
+
+    [Fact]
+    public void QueueService_ClassifiesErrorCodesAndParsesTransferProgress()
+    {
+        Assert.Equal("RATE_LIMITED", BatchDownloadQueueService.ClassifyErrorCode(new HttpRequestException("429", null, System.Net.HttpStatusCode.TooManyRequests)));
+        Assert.Equal("ACCESS_REQUIRED", BatchDownloadQueueService.ClassifyErrorCode(new HttpRequestException("403", null, System.Net.HttpStatusCode.Forbidden)));
+        Assert.Equal("REMOVED", BatchDownloadQueueService.ClassifyErrorCode(new HttpRequestException("404", null, System.Net.HttpStatusCode.NotFound)));
+        Assert.Equal("GEO_BLOCKED", BatchDownloadQueueService.ClassifyErrorCode(new HttpRequestException("451", null, System.Net.HttpStatusCode.UnavailableForLegalReasons)));
+        Assert.Equal("HTTP_5XX", BatchDownloadQueueService.ClassifyErrorCode(new HttpRequestException("502", null, System.Net.HttpStatusCode.BadGateway)));
+        Assert.Equal("DUPLICATE", BatchDownloadQueueService.ClassifyErrorCode(new InvalidOperationException("Video already exists in library")));
+        Assert.Equal("IMPORT_FAILED", BatchDownloadQueueService.ClassifyErrorCode(new InvalidOperationException("unexpected failure")));
+
+        var (done1, total1, eta1) = BatchDownloadQueueService.ParseTransferProgress("Downloaded 512 KB of 2,048 KB");
+        Assert.Equal(512 * 1024L, done1);
+        Assert.Equal(2048 * 1024L, total1);
+        Assert.Null(eta1);
+
+        var (done2, total2, eta2) = BatchDownloadQueueService.ParseTransferProgress("45.0% of ~100.0MiB at 5.0MiB/s ETA 00:11");
+        Assert.Equal((long)Math.Round(100.0 * 1024 * 1024 * 0.45), done2);
+        Assert.Equal(100L * 1024 * 1024, total2);
+        Assert.Equal(11.0, eta2);
+    }
+
+    [Fact]
+    public async Task QueueService_PatchItem_And_ReorderValidation_WorkAsExpected()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new ControlledDownloaderService();
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        var enq = await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://site.com/a", "https://site.com/b"], AutoStart = false },
+            downloaderService,
+            null,
+            null);
+
+        var idA = enq.Queued[0].Id;
+        var idB = enq.Queued[1].Id;
+
+        // X7: PATCH pending item
+        var patched = await queueService.PatchItemAsync(idA, new BatchQueueItemUpdateRequest
+        {
+            QualityId = "1080p",
+            Entity = "Gallery",
+            StudioId = 42,
+            TagIds = [1, 2],
+            PerformerIds = [9],
+        });
+        Assert.Equal(200, patched.StatusCode);
+        Assert.Equal("1080p", patched.Item!.QualityId);
+        Assert.Equal("Gallery", patched.Item.Entity);
+        Assert.Equal(42, patched.Item.StudioId);
+        Assert.Equal([1, 2], patched.Item.TagIds);
+
+        // X7: PATCH unknown ID -> 404, invalid entity -> 400, non-pending -> 409
+        Assert.Equal(404, (await queueService.PatchItemAsync("missing", new BatchQueueItemUpdateRequest())).StatusCode);
+        Assert.Equal(400, (await queueService.PatchItemAsync(idA, new BatchQueueItemUpdateRequest { Entity = "InvalidType" })).StatusCode);
+
+        await queueService.SkipItemAsync(idA);
+        Assert.Equal(409, (await queueService.PatchItemAsync(idA, new BatchQueueItemUpdateRequest { QualityId = "720p" })).StatusCode);
+
+        // X9: Reorder validation
+        var badAction = await queueService.TryReorderItemsAsync(new BatchQueueReorderRequest([idB], "teleport"));
+        Assert.Equal(400, badAction.StatusCode);
+        Assert.Equal("INVALID_REORDER_ACTION", badAction.Code);
+
+        var missingId = await queueService.TryReorderItemsAsync(new BatchQueueReorderRequest(["unknown-id"], "move-top"));
+        Assert.Equal(404, missingId.StatusCode);
+        Assert.Contains("unknown-id", missingId.MissingIds!);
+
+        var okReorder = await queueService.TryReorderItemsAsync(new BatchQueueReorderRequest([idB], "move-top"));
+        Assert.Equal(200, okReorder.StatusCode);
+        Assert.Equal(idB, okReorder.State!.Items[0].Id);
+    }
+
+    [Fact]
+    public async Task QueueService_ChangesWindowExpiration_SignalsResync()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new ControlledDownloaderService();
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://site.com/c1"], AutoStart = false },
+            downloaderService,
+            null,
+            null);
+
+        var recent = await queueService.GetChangesAsync(DateTimeOffset.UtcNow.AddMinutes(-5), null);
+        Assert.False(recent.Resync);
+        Assert.Equal(30, recent.RetentionDays);
+
+        var tooOld = await queueService.GetChangesAsync(DateTimeOffset.UtcNow.AddDays(-60), null);
+        Assert.True(tooOld.Resync);
+
+        var beforeClear = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await queueService.ClearAsync(onlyFinished: false);
+        var afterClear = await queueService.GetChangesAsync(beforeClear, null);
+        Assert.True(afterClear.Resync);
+    }
+
+    [Fact]
+    public async Task SavedLinks_MineFilter_And_ThumbnailProxy_WorkAsExpected()
+    {
+        var store = new InMemoryExtensionStore();
+        var saved = new SavedLinksService();
+        saved.AttachStore(store);
+
+        await saved.AddAsync(new SavedLinksAddRequest { Urls = ["https://example.com/u1"], FetchMetadata = false }, null, null, addedBy: "kari");
+        await saved.AddAsync(new SavedLinksAddRequest { Urls = ["https://example.com/u2"], FetchMetadata = false }, null, null, addedBy: "alex");
+
+        var mine = await saved.QueryAsync(new SavedLinksQuery { Mine = true, Actor = "kari" });
+        Assert.Single(mine.Items);
+        Assert.Equal("kari", mine.Items[0].AddedBy);
+
+        // X5: ThumbnailProxy caches remote image and blocks private IPs
+        var fetchCount = 0;
+        var handler = new StubHttpHandler(_ =>
+        {
+            fetchCount++;
+            var resp = new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent([0x89, 0x50, 0x4E, 0x47]),
+            };
+            resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+            return resp;
+        });
+
+        using var proxy = new ThumbnailProxyService(handler);
+        var img1 = await proxy.GetOrFetchAsync("https://cdn.example.com/thumb.png");
+        var img2 = await proxy.GetOrFetchAsync("https://cdn.example.com/thumb.png");
+        Assert.NotNull(img1);
+        Assert.NotNull(img2);
+        Assert.Equal("image/png", img1!.ContentType);
+        Assert.Equal(1, fetchCount);
+
+        // Private/loopback blocked
+        Assert.Null(await proxy.GetOrFetchAsync("http://127.0.0.1/secret.png"));
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(responder(request));
     }
 }
