@@ -326,6 +326,36 @@ public sealed class SessionVaultAndMetadataBridgeTests : IDisposable
         });
         Assert.False(foreignOnly.Ok);
         Assert.Equal("NO_WANTED_COOKIES", foreignOnly.Code);
+        Assert.Contains("evil.example", foreignOnly.Error);
+        Assert.DoesNotContain("abc", foreignOnly.Error);
+    }
+
+    [Fact]
+    public async Task ImportNetscapeAsync_AcceptsCookieEditorJsonFloatExpiryAndNonTrackerFunctionalCookies()
+    {
+        var fixedNow = new DateTimeOffset(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+        var futureFloat = fixedNow.AddDays(14).ToUnixTimeSeconds() + 0.789;
+        var vault = new BatchSessionVaultService(protector: null, clock: () => fixedNow);
+
+        var jsonExport = $$"""
+        [
+          { "name": "laravel_session", "value": "secret_laravel_val", "domain": ".gayfappy.com", "path": "/", "secure": true, "httpOnly": true, "expirationDate": {{futureFloat.ToString(System.Globalization.CultureInfo.InvariantCulture)}} },
+          { "name": "XSRF-TOKEN", "value": "secret_xsrf_val", "domain": "gayfappy.com", "path": "/", "hostOnly": true, "secure": true, "httpOnly": false, "expirationDate": {{futureFloat.ToString(System.Globalization.CultureInfo.InvariantCulture)}} },
+          { "name": "_ga", "value": "tracker_val", "domain": ".gayfappy.com", "path": "/", "expirationDate": {{futureFloat.ToString(System.Globalization.CultureInfo.InvariantCulture)}} }
+        ]
+        """;
+
+        var (ok, code, error, result) = await vault.ImportNetscapeAsync(
+            "desktop:default",
+            new ImportNetscapeCookiesRequest { CookiesText = jsonExport, RetainHours = 168 });
+
+        Assert.True(ok, $"{code}: {error}");
+        var gf = Assert.Single(result!.Imported, s => s.SiteKey == "gayfappy.com");
+        Assert.Equal(2, gf.UsableUnpartitionedCookieCount);
+        Assert.Contains("laravel_session", gf.CookieNames);
+        Assert.Contains("XSRF-TOKEN", gf.CookieNames);
+        Assert.DoesNotContain("_ga", gf.CookieNames);
+        Assert.DoesNotContain("secret_laravel_val", JsonSerializer.Serialize(result));
     }
 
     private static HttpResponseMessage JsonResponse(object value) => new(HttpStatusCode.OK)
