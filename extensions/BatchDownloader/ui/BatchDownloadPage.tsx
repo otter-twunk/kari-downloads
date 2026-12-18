@@ -163,6 +163,15 @@ export function BatchDownloadPage() {
   const [queueState, setQueueState] = useState<PersistentQueueState>(loadCachedQueue);
   const [sessions, setSessions] = useState<SiteSessionStatusV2[]>([]);
   const [testingSiteKey, setTestingSiteKey] = useState<string | null>(null);
+  const [showCookieImport, setShowCookieImport] = useState(false);
+  const [importSiteKey, setImportSiteKey] = useState("");
+  const [importRetainHours, setImportRetainHours] = useState(168);
+  const [importUserAgent, setImportUserAgent] = useState(() =>
+    typeof navigator !== "undefined" ? navigator.userAgent : ""
+  );
+  const [importCookiesText, setImportCookiesText] = useState("");
+  const [isImportingCookies, setIsImportingCookies] = useState(false);
+  const [importFeedback, setImportFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [submitSummary, setSubmitSummary] = useState<{
     queued: number;
     skipped: Array<{ url: string; reason: string }>;
@@ -571,6 +580,63 @@ export function BatchDownloadPage() {
     }
   };
 
+  const handleCookieFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setImportCookiesText(text);
+      setImportFeedback(null);
+    } catch {
+      setImportFeedback({ ok: false, message: "Could not read cookie file." });
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleImportCookies = async () => {
+    if (!importCookiesText.trim()) {
+      setImportFeedback({ ok: false, message: "Paste or upload a Netscape cookies.txt export first." });
+      return;
+    }
+    setIsImportingCookies(true);
+    setImportFeedback(null);
+    const payloadText = importCookiesText;
+    try {
+      const res = await extensionFetch("/api/ext/batch-downloader/sessions/v2/import-netscape", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cookiesText: payloadText,
+          siteKey: importSiteKey || undefined,
+          userAgent: importUserAgent.trim() || undefined,
+          retainHours: importRetainHours,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setImportFeedback({
+          ok: false,
+          message: data?.error || `Cookie import failed (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      setImportCookiesText("");
+      const importedSites = Array.isArray(data?.imported)
+        ? data.imported.map((s: SiteSessionStatusV2) => s.siteKey)
+        : [];
+      setImportFeedback({
+        ok: true,
+        message: `Imported ${importedSites.length} site session(s): ${importedSites.join(", ")} (ignored ${data?.ignoredLines ?? 0} non-matching/tracker lines).`,
+      });
+      void fetchSessions();
+    } catch {
+      setImportFeedback({ ok: false, message: "Network error importing cookies." });
+    } finally {
+      setIsImportingCookies(false);
+    }
+  };
+
   const processedQueueCount =
     queueState.completedCount + queueState.skippedCount + queueState.failedCount;
   const overallQueuePercent =
@@ -637,10 +703,13 @@ export function BatchDownloadPage() {
         )}
       </div>
 
-      {/* Pushed Site Sessions (from Cove Downloader Helper) */}
-      {sessions.length > 0 && (
-        <div className="rounded-xl border border-border bg-card/60 px-4 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+      {/* Site Sessions & Netscape Cookie Import */}
+      <div className="rounded-xl border border-border bg-card/60 px-4 py-2.5 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium text-muted mr-1">Site Sessions:</span>
+          {sessions.length === 0 && (
+            <span className="text-muted/80">None stored</span>
+          )}
           {sessions.map((s) => {
             const hasBarrier = s.barrierState && s.barrierState !== "READY";
             const tone = s.requiresUserAction || hasBarrier
@@ -683,8 +752,99 @@ export function BatchDownloadPage() {
               </span>
             );
           })}
+          <button
+            type="button"
+            onClick={() => {
+              setShowCookieImport((prev) => !prev);
+              setImportFeedback(null);
+            }}
+            className="ml-auto px-2.5 py-1 rounded-lg border border-border bg-surface hover:bg-card text-foreground font-medium cursor-pointer"
+          >
+            {showCookieImport ? "Close Cookie Import" : "Import cookies.txt"}
+          </button>
         </div>
-      )}
+
+        {showCookieImport && (
+          <div className="pt-2.5 border-t border-border/70 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1.5 text-muted">
+                <span>Site:</span>
+                <select
+                  value={importSiteKey}
+                  onChange={(e) => setImportSiteKey(e.target.value)}
+                  className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                >
+                  <option value="">Auto-detect all supported sites</option>
+                  <option value="boyfriend.tv">boyfriend.tv</option>
+                  <option value="thisvid.com">thisvid.com</option>
+                  <option value="gay0day.com">gay0day.com</option>
+                  <option value="gayfappy.com">gayfappy.com</option>
+                  <option value="gayporntube.com">gayporntube.com</option>
+                  <option value="justthegays.com">justthegays.com</option>
+                  <option value="justthegays.tv">justthegays.tv</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5 text-muted">
+                <span>Retain:</span>
+                <select
+                  value={importRetainHours}
+                  onChange={(e) => setImportRetainHours(Number(e.target.value))}
+                  className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                >
+                  <option value={24}>24 hours</option>
+                  <option value={168}>7 days</option>
+                  <option value={336}>14 days</option>
+                  <option value={720}>30 days</option>
+                </select>
+              </label>
+              <label className="px-2.5 py-1 rounded-md border border-border bg-surface hover:bg-card text-foreground cursor-pointer">
+                <span>Load .txt file</span>
+                <input
+                  type="file"
+                  accept=".txt,text/plain"
+                  onChange={handleCookieFileUpload}
+                  className="hidden"
+                />
+              </label>
+            </div>
+            <textarea
+              value={importCookiesText}
+              onChange={(e) => setImportCookiesText(e.target.value)}
+              rows={4}
+              placeholder="# Netscape HTTP Cookie File — paste cookies.txt export here (trackers & foreign domains are stripped automatically)"
+              className="w-full rounded-lg border border-border bg-surface p-2 font-mono text-[11px] text-foreground placeholder:text-muted/70"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={importUserAgent}
+                onChange={(e) => setImportUserAgent(e.target.value)}
+                placeholder="Browser User-Agent (optional)"
+                className="flex-1 min-w-[220px] rounded-md border border-border bg-surface px-2.5 py-1 text-xs text-foreground placeholder:text-muted/70"
+              />
+              <button
+                type="button"
+                disabled={isImportingCookies || !importCookiesText.trim()}
+                onClick={handleImportCookies}
+                className="px-3 py-1 rounded-lg bg-accent text-accent-foreground font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50"
+              >
+                {isImportingCookies ? "Importing..." : "Import to Vault"}
+              </button>
+            </div>
+            {importFeedback && (
+              <div
+                className={`rounded-md px-2.5 py-1.5 border ${
+                  importFeedback.ok
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                }`}
+              >
+                {importFeedback.message}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Persistent Download Queue Panel */}
       {queueState.totalCount > 0 && (

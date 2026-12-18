@@ -247,6 +247,87 @@ public sealed class SessionVaultAndMetadataBridgeTests : IDisposable
         Assert.Contains("Mozilla/5.0 TestUA", observedArgs!);
     }
 
+    [Fact]
+    public async Task ImportNetscapeAsync_AutoRoutesMultiSiteCookiesStripsTrackersAndRespectsRetainHours()
+    {
+        var fixedNow = new DateTimeOffset(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+        var futureExp = fixedNow.AddDays(30).ToUnixTimeSeconds();
+        var pastExp = fixedNow.AddDays(-1).ToUnixTimeSeconds();
+
+        var vault = new BatchSessionVaultService(protector: null, clock: () => fixedNow);
+        var netscape = string.Join("\n", [
+            "# Netscape HTTP Cookie File",
+            $"#HttpOnly_.boyfriend.tv\tTRUE\t/\tTRUE\t{futureExp}\tPHPSESSID\tsuper_secret_bf_session",
+            $".boyfriend.tv\tTRUE\t/\tTRUE\t{futureExp}\t_ga\tGA1.2.tracker",
+            $".boyfriend.tv\tTRUE\t/\tTRUE\t{pastExp}\tremember_me\texpired_token",
+            $"thisvid.com\tFALSE\t/\tTRUE\t{futureExp}\tPHPSESSID\tsuper_secret_tv_session",
+            $".evil.example\tTRUE\t/\tTRUE\t{futureExp}\tPHPSESSID\tforeign_domain_ignored"
+        ]);
+
+        var (ok, code, error, result) = await vault.ImportNetscapeAsync(
+            "desktop:default",
+            new ImportNetscapeCookiesRequest
+            {
+                CookiesText = netscape,
+                UserAgent = "Mozilla/5.0 NetscapeTest",
+                RetainHours = 168
+            });
+
+        Assert.True(ok, $"{code}: {error}");
+        Assert.NotNull(result);
+        Assert.Equal(2, result!.Imported.Count);
+        Assert.Equal(5, result.ParsedLines);
+        Assert.Equal(3, result.IgnoredLines);
+
+        var bf = Assert.Single(result.Imported, s => s.SiteKey == "boyfriend.tv");
+        Assert.Equal(1, bf.UsableUnpartitionedCookieCount);
+        Assert.Equal(["PHPSESSID"], bf.CookieNames);
+        Assert.Equal(fixedNow.AddHours(168), bf.RetainUntil);
+
+        var tv = Assert.Single(result.Imported, s => s.SiteKey == "thisvid.com");
+        Assert.Equal(1, tv.UsableUnpartitionedCookieCount);
+        Assert.Equal(["PHPSESSID"], tv.CookieNames);
+
+        // Redacted DTOs must never leak raw cookie values
+        var serialized = JsonSerializer.Serialize(result);
+        Assert.DoesNotContain("super_secret_bf_session", serialized);
+        Assert.DoesNotContain("super_secret_tv_session", serialized);
+
+        // PushV2Async also supports cookiesText + retainHours directly
+        var (okSingle, _, _, statusSingle) = await vault.PushV2Async(
+            "desktop:default",
+            new PushSiteSessionV2Request
+            {
+                ProtocolVersion = 2,
+                SiteKey = "boyfriend.tv",
+                RetainHours = 336,
+                CookiesText = netscape
+            });
+        Assert.True(okSingle);
+        Assert.Equal(fixedNow.AddHours(336), statusSingle!.RetainUntil);
+    }
+
+    [Fact]
+    public async Task ImportNetscapeAsync_RejectsEmptyForeignOnlyAndInvalidRetention()
+    {
+        var vault = new BatchSessionVaultService();
+
+        var empty = await vault.ImportNetscapeAsync("desktop:default", new ImportNetscapeCookiesRequest { CookiesText = "  " });
+        Assert.False(empty.Ok);
+        Assert.Equal("NO_COOKIES_PROVIDED", empty.Code);
+
+        var badRetain = await vault.ImportNetscapeAsync("desktop:default", new ImportNetscapeCookiesRequest { CookiesText = "# comment", RetainHours = 9999 });
+        Assert.False(badRetain.Ok);
+        Assert.Equal("INVALID_RETENTION", badRetain.Code);
+
+        var foreignOnly = await vault.ImportNetscapeAsync("desktop:default", new ImportNetscapeCookiesRequest
+        {
+            CookiesText = ".evil.example\tTRUE\t/\tTRUE\t2000000000\tPHPSESSID\tabc"
+        });
+        Assert.False(foreignOnly.Ok);
+        Assert.Equal("NO_WANTED_COOKIES", foreignOnly.Code);
+    }
+
     private static HttpResponseMessage JsonResponse(object value) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json")
