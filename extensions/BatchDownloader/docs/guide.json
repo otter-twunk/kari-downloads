@@ -43,7 +43,7 @@
     },
     {
       "id": "api-endpoints",
-      "title": "Automation API (v0.1.14)",
+      "title": "Automation API (v0.1.15)",
       "order": 30,
       "blocks": [
         {

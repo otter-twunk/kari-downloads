@@ -2,7 +2,7 @@
 
 > **Audience**: Native clients (e.g. iOS / Swift), Shortcuts, CLI tools, browser helpers, and autonomous coding agents.  
 > **Extension ID**: `karinauts.tools.batch-downloader`  
-> **Extension Version**: `0.1.14`  
+> **Extension Version**: `0.1.15`  
 > **Base Path**: `/api/ext/batch-downloader`
 
 ---
