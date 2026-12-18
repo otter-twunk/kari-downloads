@@ -1,7 +1,7 @@
 {
   "id": "karinauts.tools.batch-downloader",
   "name": "Batch URL Downloader",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Paste URLs to inspect, tag, save for later, and manage in a persistent download queue with live Skip, Pause, Resume, and Finish After Current Job controls.",
   "author": "Karinauts",
   "url": "https://github.com/kari/kari-downloads",

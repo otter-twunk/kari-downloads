@@ -65,7 +65,7 @@ public sealed class BatchDownloaderTests
 
         Assert.Equal("karinauts.tools.batch-downloader", root.GetProperty("id").GetString());
         Assert.Equal("Batch URL Downloader", root.GetProperty("name").GetString());
-        Assert.Equal("0.1.15", root.GetProperty("version").GetString());
+        Assert.Equal("0.1.16", root.GetProperty("version").GetString());
         Assert.Equal("BatchDownloader.dll", root.GetProperty("entryDll").GetString());
         Assert.Equal("dist/bundle.js", root.GetProperty("jsBundle").GetString());
         Assert.Equal("dist/bundle.css", root.GetProperty("cssBundle").GetString());
@@ -333,16 +333,30 @@ public sealed class BatchDownloaderTests
         Assert.Contains(outerReports, r => Math.Abs(r.Progress - 0.97) < 0.001);
         Assert.Contains(outerReports, r => Math.Abs(r.Progress - 1.0) < 0.001);
 
-        // Also test adapter directly for 0.0, 0.97, 1.0
-        var directOuter = new List<double>();
-        var adapter = queueService.CreateItemJobProgress(
+        // Also test adapter directly for both 0-1 fraction scale AND 0-100 percent scale (no instant 100%!)
+        var directOuterFraction = new List<double>();
+        var fractionAdapter = queueService.CreateItemJobProgress(
             itemId,
-            "Direct",
-            new BatchDownloadQueueService.QueueItemJobProgress((p, _) => directOuter.Add(p)));
-        adapter.Report(0.0, "zero");
-        adapter.Report(0.97, "almost");
-        adapter.Report(1.0, "full");
-        Assert.Equal([0.0, 0.97, 1.0], directOuter);
+            "Fraction",
+            new BatchDownloadQueueService.QueueItemJobProgress((p, _) => directOuterFraction.Add(p)));
+        fractionAdapter.Report(0.0, "zero");
+        fractionAdapter.Report(0.5, "half");
+        fractionAdapter.Report(0.97, "almost");
+        fractionAdapter.Report(1.0, "full");
+        Assert.Equal([0.0, 0.5, 0.97, 1.0], directOuterFraction);
+
+        var directOuterPercent = new List<double>();
+        var percentAdapter = queueService.CreateItemJobProgress(
+            itemId,
+            "Percent",
+            new BatchDownloadQueueService.QueueItemJobProgress((p, _) => directOuterPercent.Add(p)));
+        percentAdapter.Report(0.0, "start");
+        percentAdapter.Report(1.0, "1%");
+        percentAdapter.Report(5.0, "5%");
+        percentAdapter.Report(50.0, "50%");
+        percentAdapter.Report(0.97, "97%");
+        percentAdapter.Report(1.0, "done");
+        Assert.Equal([0.0, 0.01, 0.05, 0.5, 0.97, 1.0], directOuterPercent);
     }
 
     [Fact]

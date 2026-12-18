@@ -2010,13 +2010,35 @@ public sealed class BatchDownloadQueueService
         string itemLabel,
         Cove.Core.Interfaces.IJobProgress? outerJobProgress)
     {
-        return new QueueItemJobProgress((fraction, msg) =>
+        var lastPercent = 0.0;
+        return new QueueItemJobProgress((raw, msg) =>
         {
-            var clampedFraction = double.IsNaN(fraction) || double.IsInfinity(fraction)
-                ? 0.0
-                : Math.Clamp(fraction, 0.0, 1.0);
-            _ = UpdateItemProgressAsync(itemId, clampedFraction * 100.0, msg);
-            outerJobProgress?.Report(clampedFraction, msg ?? $"Downloading {itemLabel}");
+            double percent;
+            if (double.IsNaN(raw) || double.IsInfinity(raw) || raw <= 0.0)
+            {
+                percent = 0.0;
+            }
+            else if (raw > 1.0)
+            {
+                // Unambiguously 0-100 percent scale (e.g. 5.0, 12.0, 50.0 forwarded from IDownloaderHost.ReportProgress).
+                percent = NormalizeProgressPercent(raw);
+            }
+            else if (raw < 1.0)
+            {
+                // Unambiguously 0-1 fraction scale (e.g. 0.5, 0.965, 0.97, 0.99 from Cove core IJobProgress).
+                percent = NormalizeProgressPercent(raw * 100.0);
+            }
+            else
+            {
+                // Exact 1.0 is ambiguous: 1% early in a 0-100 download vs. 100% completion in a 0-1 job.
+                // Only treat 1.0 as 100% once progress has already climbed past 50%; otherwise treat as 1%.
+                percent = lastPercent >= 50.0 ? 100.0 : 1.0;
+            }
+
+            lastPercent = percent;
+            var outerFraction = Math.Clamp(percent / 100.0, 0.0, 1.0);
+            _ = UpdateItemProgressAsync(itemId, percent, msg);
+            outerJobProgress?.Report(outerFraction, msg ?? $"Downloading {itemLabel}");
         });
     }
 
