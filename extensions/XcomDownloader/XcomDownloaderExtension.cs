@@ -1,4 +1,7 @@
 using System.IO.Compression;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Cove.Core.DTOs;
 using Cove.Plugins;
@@ -15,11 +18,18 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
     public const string PrimaryDownloaderId = "karinauts.downloaders.xcom.video";
     public const string ImageDownloaderId = "karinauts.downloaders.xcom.image";
     public const string GalleryDownloaderId = "karinauts.downloaders.xcom.gallery";
+    public const string DefaultXArchiveUrl = "http://127.0.0.1:8099";
     private readonly YtDlpResolver _resolver;
+    private readonly bool _defaultForwardToXArchive;
     private IConfiguration? _configuration;
     private IHttpClientFactory? _clients;
-    public XcomDownloaderExtension() : this(new XcomProcessRunner()) { }
-    public XcomDownloaderExtension(IXcomProcessRunner runner) => _resolver = new(runner);
+    public XcomDownloaderExtension() : this(new XcomProcessRunner(), defaultForwardToXArchive: true) { }
+    public XcomDownloaderExtension(IXcomProcessRunner runner) : this(runner, defaultForwardToXArchive: false) { }
+    internal XcomDownloaderExtension(IXcomProcessRunner runner, bool defaultForwardToXArchive)
+    {
+        _resolver = new(runner);
+        _defaultForwardToXArchive = defaultForwardToXArchive;
+    }
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context) => _configuration = context.Configuration;
     public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
@@ -31,6 +41,13 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
     private string Executable => YtDlpLocator.Resolve(_configuration, Environment.GetEnvironmentVariable("COVE_HOME"), typeof(XcomDownloaderExtension).Assembly.Location);
     private bool PhotoFallback => bool.TryParse(_configuration?["enablePublicPhotoFallback"], out var enabled) && enabled;
     private string? CookiesFile => _configuration?["cookiesFile"];
+    private bool ForwardToXArchive => bool.TryParse(_configuration?["forwardToXArchive"], out var enabled) ? enabled : _defaultForwardToXArchive;
+    private string ConfiguredXArchiveUrl => string.IsNullOrWhiteSpace(_configuration?["xArchiveUrl"]) ? DefaultXArchiveUrl : _configuration!["xArchiveUrl"]!.Trim();
+    private string? ConfiguredXArchiveToken =>
+        !string.IsNullOrWhiteSpace(_configuration?["xArchiveToken"]) ? _configuration!["xArchiveToken"]!.Trim()
+        : !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("X_ARCHIVE_ADMIN_TOKEN")) ? Environment.GetEnvironmentVariable("X_ARCHIVE_ADMIN_TOKEN")!.Trim()
+        : !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("COVE_LIBRARIAN_X_ARCHIVE_TOKEN")) ? Environment.GetEnvironmentVariable("COVE_LIBRARIAN_X_ARCHIVE_TOKEN")!.Trim()
+        : null;
     public static bool IsSupportedUrl(string? url) => XcomUrlParser.TryParse(url, out _);
     public IReadOnlyList<DownloaderDescriptor> GetDownloaders()
     {
@@ -45,6 +62,15 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
     public async Task<IReadOnlyList<DownloaderUrlMatch>> MatchAllAsync(string url, CancellationToken ct)
     {
         if (!XcomUrlParser.TryParse(url, out var status)) return [];
+        if (ForwardToXArchive)
+        {
+            return [new DownloaderUrlMatch(
+                PrimaryDownloaderId,
+                status.CanonicalUrl,
+                [],
+                Label: $"Forward to x-archive (status {status.StatusId})",
+                SourceUrl: status.CanonicalUrl)];
+        }
         string? failure = null;
         string? netscapeCookies = null;
         string? sessionUa = null;
@@ -97,6 +123,13 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
         if (expected == null) return null;
         if (request.Entity != expected) throw new InvalidOperationException("The selected downloader does not support this media type.");
         if (!XcomUrlParser.TryParse(request.Url, out var status)) throw new InvalidOperationException("Unsupported X status URL.");
+        if (ForwardToXArchive)
+        {
+            host.ReportProgress(10, "Forwarding X status URL to x-archive...");
+            using var forwardClient = host.HttpClients.CreateClient(PrimaryDownloaderId);
+            await ForwardToXArchiveAsync(status, forwardClient, host, ct);
+            return null;
+        }
         host.ReportProgress(0, "Resolving X media...");
         // Own a unique directory; failure/cancellation cleanup can never delete another download's files.
         var work = Path.Combine(host.TempDirectory, "xcom-" + Guid.NewGuid().ToString("N"));
@@ -170,6 +203,73 @@ public sealed class XcomDownloaderExtension : CoveExtensionBase, IDownloaderProv
 
     private static string SafeName(string title, string id) => DownloaderUtilities.SanitizeFileName(
         title[..Math.Min(title.Length, 120)], "X post") + "-" + id;
+
+    internal static (bool Ok, string? Normalized, string? Error) ValidateXArchiveBaseUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return (false, null, "x-archive base URL cannot be empty.");
+        var trimmed = raw.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return (false, null, "Invalid x-archive base URL.");
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+            return (false, null, "x-archive base URL must use http or https.");
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            return (false, null, "x-archive base URL must not contain embedded credentials.");
+        if (!uri.IsLoopback)
+            return (false, null, "x-archive base URL must target a loopback host (127.0.0.1, localhost, or ::1).");
+        return (true, trimmed, null);
+    }
+
+    private async Task ForwardToXArchiveAsync(XStatusRef status, HttpClient client, IDownloaderHost host, CancellationToken ct)
+    {
+        var (ok, baseUrl, validationError) = ValidateXArchiveBaseUrl(ConfiguredXArchiveUrl);
+        if (!ok || string.IsNullOrWhiteSpace(baseUrl))
+            throw new InvalidOperationException(validationError ?? "Invalid x-archive base URL.");
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            urls = new[] { status.CanonicalUrl },
+            label = "cove-xcom-adapter",
+        });
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/intake/batches")
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+        };
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Headers.TryAddWithoutValidation("Idempotency-Key", $"cove-xcom-{status.StatusId}");
+        var token = ConfiguredXArchiveToken;
+        if (!string.IsNullOrWhiteSpace(token))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        using var resp = await client.SendAsync(req, ct);
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var detail = ExtractJsonString(body, "error") ?? ExtractJsonString(body, "detail") ?? $"HTTP {(int)resp.StatusCode}";
+            throw new InvalidOperationException($"x-archive rejected forwarding (HTTP {(int)resp.StatusCode}): {detail}");
+        }
+
+        var batchId = ExtractJsonString(body, "batchId") ?? ExtractJsonString(body, "id") ?? "queued";
+        host.ReportProgress(100, $"Forwarded to x-archive (batch {batchId}).");
+        throw new InvalidOperationException(
+            $"Forwarded to x-archive (batch {batchId}); x-archive will archive and hand off to Cove automatically.");
+    }
+
+    private static string? ExtractJsonString(string body, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(propertyName, out var prop)
+                && prop.ValueKind == JsonValueKind.String)
+                return prop.GetString();
+        }
+        catch (JsonException) { }
+        return null;
+    }
 
     private static async Task SaveAsync(HttpClient client, string url, string path, IDownloaderHost host,
         double start, double span, CancellationToken ct, string? userAgent = null)
