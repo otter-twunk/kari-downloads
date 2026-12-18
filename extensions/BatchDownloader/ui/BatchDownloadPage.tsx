@@ -811,7 +811,7 @@ export function BatchDownloadPage() {
               value={importCookiesText}
               onChange={(e) => setImportCookiesText(e.target.value)}
               rows={4}
-              placeholder="# Netscape HTTP Cookie File — paste cookies.txt export here (trackers & foreign domains are stripped automatically)"
+              placeholder="Paste Netscape cookies.txt or Cookie-Editor JSON export here (trackers & foreign domains are stripped automatically)"
               className="w-full rounded-lg border border-border bg-surface p-2 font-mono text-[11px] text-foreground placeholder:text-muted/70"
             />
             <div className="flex flex-wrap items-center gap-2">

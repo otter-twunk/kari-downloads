@@ -309,22 +309,39 @@ public sealed class BatchSessionVaultService
         }
 
         var now = _clock();
+        var (entries, formatName) = ParseCookieEntries(request.CookiesText);
+        if (entries.Count == 0)
+        {
+            return (false, "NO_COOKIES_PARSED",
+                "Could not parse any cookie entries. Paste a Netscape cookies.txt export (7 tab-separated columns) or a Cookie-Editor JSON array.", null);
+        }
+
         var imported = new List<SiteSessionStatusV2Dto>();
-        var totalParsedLines = 0;
         var totalMatchedCookies = 0;
-        var countedLines = false;
+        var matchedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var expiredOnMatchedSite = 0;
+        var trackerOnMatchedSite = 0;
+
+        foreach (var entry in entries)
+        {
+            var bare = entry.Domain.Trim().TrimStart('.').TrimEnd('.').ToLowerInvariant();
+            if (!string.IsNullOrEmpty(bare))
+                seenDomains.Add(bare);
+        }
 
         foreach (var siteKey in targetSiteKeys)
         {
             var policy = SitePolicyRegistry.TryGetBySiteKey(siteKey);
             if (policy == null) continue;
 
-            var (cookies, parsedLines, _) = ParseNetscapeCookiesForPolicy(request.CookiesText, policy, now);
-            if (!countedLines)
-            {
-                totalParsedLines = parsedLines;
-                countedLines = true;
-            }
+            var (cookies, matchedDomain, expiredCount, trackerCount) =
+                FilterEntriesForPolicy(entries, policy, now);
+            if (matchedDomain)
+                matchedDomains.Add(policy.SiteKey);
+            expiredOnMatchedSite += expiredCount;
+            trackerOnMatchedSite += trackerCount;
+
             if (cookies.Count == 0) continue;
 
             totalMatchedCookies += cookies.Count;
@@ -337,7 +354,8 @@ public sealed class BatchSessionVaultService
                 Cookies = cookies
             };
 
-            var (ok, code, error, status) = await PushV2CoreAsync(ownerScope, pushReq, ct);
+            var (ok, code, error, status) = await PushV2CoreAsync(
+                ownerScope, pushReq, ct, acceptAllNonTrackerCookies: true);
             if (!ok)
             {
                 if (!string.IsNullOrWhiteSpace(request.SiteKey))
@@ -353,12 +371,21 @@ public sealed class BatchSessionVaultService
             var scopeLabel = string.IsNullOrWhiteSpace(request.SiteKey)
                 ? "any supported site"
                 : $"'{request.SiteKey.Trim()}'";
-            return (false, "NO_WANTED_COOKIES",
-                $"No valid non-expired session or consent cookies matched {scopeLabel}.", null);
+            string detail;
+            if (matchedDomains.Count > 0)
+            {
+                detail = $"Parsed {entries.Count} {formatName} cookie(s) matching [{string.Join(", ", matchedDomains)}], but none were usable (expired={expiredOnMatchedSite}, trackers={trackerOnMatchedSite}).";
+            }
+            else
+            {
+                var sampleDomains = string.Join(", ", seenDomains.Take(5));
+                detail = $"Parsed {entries.Count} {formatName} cookie(s) for domain(s) [{sampleDomains}], but none matched {scopeLabel}.";
+            }
+            return (false, "NO_WANTED_COOKIES", detail, null);
         }
 
-        var ignoredLines = Math.Max(0, totalParsedLines - totalMatchedCookies);
-        return (true, null, null, new ImportNetscapeCookiesResultDto(imported, totalParsedLines, ignoredLines));
+        var ignoredLines = Math.Max(0, entries.Count - totalMatchedCookies);
+        return (true, null, null, new ImportNetscapeCookiesResultDto(imported, entries.Count, ignoredLines));
     }
 
     internal static (List<IncomingSiteCookieV2Dto> Cookies, int ParsedLines, int IgnoredLines) ParseNetscapeCookiesForPolicy(
@@ -366,9 +393,141 @@ public sealed class BatchSessionVaultService
         SitePolicy policy,
         DateTimeOffset now)
     {
-        var deduped = new Dictionary<string, IncomingSiteCookieV2Dto>(StringComparer.Ordinal);
-        var parsedLines = 0;
+        var (entries, _) = ParseCookieEntries(text);
+        var (cookies, _, _, _) = FilterEntriesForPolicy(entries, policy, now);
+        return (cookies, entries.Count, Math.Max(0, entries.Count - cookies.Count));
+    }
 
+    private sealed record RawParsedCookie(
+        string Domain,
+        bool HostOnly,
+        string Path,
+        bool Secure,
+        bool HttpOnly,
+        long? ExpiresAt,
+        string Name,
+        string Value);
+
+    private static (List<RawParsedCookie> Entries, string FormatName) ParseCookieEntries(string text)
+    {
+        var trimmed = text.Trim();
+        if (trimmed.StartsWith('[') || trimmed.StartsWith('{'))
+        {
+            var jsonEntries = TryParseJsonCookies(trimmed);
+            if (jsonEntries.Count > 0)
+                return (jsonEntries, "JSON");
+        }
+
+        return (ParseNetscapeLines(text), "Netscape");
+    }
+
+    private static List<RawParsedCookie> TryParseJsonCookies(string json)
+    {
+        var results = new List<RawParsedCookie>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            JsonElement arrayEl;
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                arrayEl = doc.RootElement;
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object
+                     && doc.RootElement.TryGetProperty("cookies", out var nested)
+                     && nested.ValueKind == JsonValueKind.Array)
+            {
+                arrayEl = nested;
+            }
+            else
+            {
+                return results;
+            }
+
+            foreach (var item in arrayEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var name = GetJsonString(item, "name");
+                var value = GetJsonString(item, "value");
+                var domain = GetJsonString(item, "domain");
+                if (string.IsNullOrWhiteSpace(name) || value == null || string.IsNullOrWhiteSpace(domain))
+                    continue;
+
+                var path = GetJsonString(item, "path") ?? "/";
+                var hostOnly = GetJsonBool(item, "hostOnly") ?? !domain.Trim().StartsWith('.');
+                var secure = GetJsonBool(item, "secure") ?? true;
+                var httpOnly = GetJsonBool(item, "httpOnly") ?? false;
+                var expiresAt = GetJsonExpiry(item, "expirationDate")
+                    ?? GetJsonExpiry(item, "expiresAt")
+                    ?? GetJsonExpiry(item, "expires");
+
+                results.Add(new RawParsedCookie(domain.Trim(), hostOnly, path, secure, httpOnly, expiresAt, name.Trim(), value));
+            }
+        }
+        catch (JsonException)
+        {
+            // Fall through to Netscape parser.
+        }
+        return results;
+    }
+
+    private static string? GetJsonString(JsonElement obj, string propName)
+    {
+        foreach (var p in obj.EnumerateObject())
+        {
+            if (p.Name.Equals(propName, StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
+                return p.Value.GetString();
+        }
+        return null;
+    }
+
+    private static bool? GetJsonBool(JsonElement obj, string propName)
+    {
+        foreach (var p in obj.EnumerateObject())
+        {
+            if (p.Name.Equals(propName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (p.Value.ValueKind == JsonValueKind.True) return true;
+                if (p.Value.ValueKind == JsonValueKind.False) return false;
+            }
+        }
+        return null;
+    }
+
+    private static long? GetJsonExpiry(JsonElement obj, string propName)
+    {
+        foreach (var p in obj.EnumerateObject())
+        {
+            if (!p.Name.Equals(propName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetDouble(out var d))
+                return NormalizeEpochSeconds(d);
+            if (p.Value.ValueKind == JsonValueKind.String && TryParseEpochString(p.Value.GetString(), out var s))
+                return s;
+        }
+        return null;
+    }
+
+    private static long? NormalizeEpochSeconds(double value)
+    {
+        if (!double.IsFinite(value) || value <= 0) return null;
+        if (value > 100_000_000_000d) value /= 1000d; // milliseconds -> seconds
+        return (long)Math.Floor(value);
+    }
+
+    private static bool TryParseEpochString(string? raw, out long? epoch)
+    {
+        epoch = null;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        if (double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+        {
+            epoch = NormalizeEpochSeconds(d);
+            return true;
+        }
+        return false;
+    }
+
+    private static List<RawParsedCookie> ParseNetscapeLines(string text)
+    {
+        var results = new List<RawParsedCookie>();
         foreach (var rawLine in text.Split('\n'))
         {
             var line = rawLine.Trim('\r', ' ');
@@ -376,7 +535,7 @@ public sealed class BatchSessionVaultService
                 continue;
 
             var httpOnly = false;
-            if (line.StartsWith("#HttpOnly_", StringComparison.Ordinal))
+            if (line.StartsWith("#HttpOnly_", StringComparison.OrdinalIgnoreCase))
             {
                 httpOnly = true;
                 line = line["#HttpOnly_".Length..];
@@ -388,63 +547,115 @@ public sealed class BatchSessionVaultService
 
             var cols = line.Split('\t');
             if (cols.Length < 7)
-                continue;
+            {
+                // Fallback for editors/browsers that converted tabs to multiple spaces
+                cols = System.Text.RegularExpressions.Regex.Split(line, @"\s{2,}");
+                if (cols.Length < 7)
+                    continue;
+            }
 
-            parsedLines++;
             var rawDomain = cols[0].Trim();
             var hostOnly = !rawDomain.StartsWith('.');
             var rawPath = cols[2].Trim();
             var secure = cols[3].Trim().Equals("TRUE", StringComparison.OrdinalIgnoreCase);
-            var rawExpiry = cols[4].Trim();
+            TryParseEpochString(cols[4], out var expiresAt);
             var name = cols[5].Trim();
-            var value = cols[6];
-
-            if (string.IsNullOrEmpty(name) || !PolicyMatch.Wanted(policy, name))
+            var value = cols.Length > 7 ? string.Join("\t", cols.Skip(6)) : cols[6];
+            if (string.IsNullOrEmpty(name))
                 continue;
 
+            results.Add(new RawParsedCookie(rawDomain, hostOnly, rawPath, secure, httpOnly, expiresAt, name, value));
+        }
+        return results;
+    }
+
+    private static (List<IncomingSiteCookieV2Dto> Cookies, bool MatchedDomain, int ExpiredCount, int TrackerCount) FilterEntriesForPolicy(
+        IReadOnlyList<RawParsedCookie> entries,
+        SitePolicy policy,
+        DateTimeOffset now)
+    {
+        var deduped = new Dictionary<string, IncomingSiteCookieV2Dto>(StringComparer.Ordinal);
+        var matchedDomain = false;
+        var expiredCount = 0;
+        var trackerCount = 0;
+
+        foreach (var entry in entries)
+        {
             string normalizedDomain;
             string validatedPath;
-            long? expiresAt = null;
             try
             {
-                CookieValidation.ValidateAtom(name, value);
-                normalizedDomain = CookieValidation.ValidateAndNormalizeDomain(rawDomain, hostOnly, policy.AllowedCookieDomains);
-                validatedPath = CookieValidation.ValidatePath(rawPath);
-                if (long.TryParse(rawExpiry, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedExp) && parsedExp > 0)
-                {
-                    var expDto = CookieValidation.ParseExpiry(parsedExp);
-                    if (expDto.HasValue && expDto.Value <= now)
-                        continue;
-                    expiresAt = parsedExp;
-                }
+                normalizedDomain = CookieValidation.ValidateAndNormalizeDomain(entry.Domain, entry.HostOnly, policy.AllowedCookieDomains);
             }
             catch (ArgumentException)
             {
                 continue;
             }
 
-            var key = $"{normalizedDomain}\t{validatedPath}\t{name}";
+            matchedDomain = true;
+
+            if (SitePolicyRegistry.IsTrackerCookie(entry.Name))
+            {
+                trackerCount++;
+                continue;
+            }
+
+            if (entry.ExpiresAt.HasValue)
+            {
+                try
+                {
+                    var expDto = CookieValidation.ParseExpiry(entry.ExpiresAt);
+                    if (expDto.HasValue && expDto.Value <= now)
+                    {
+                        expiredCount++;
+                        continue;
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    continue;
+                }
+            }
+
+            try
+            {
+                CookieValidation.ValidateAtom(entry.Name, entry.Value);
+                validatedPath = CookieValidation.ValidatePath(entry.Path);
+            }
+            catch (ArgumentException)
+            {
+                continue;
+            }
+
+            var key = $"{normalizedDomain}\t{validatedPath}\t{entry.Name}";
             deduped[key] = new IncomingSiteCookieV2Dto
             {
-                Name = name,
-                Value = value,
+                Name = entry.Name,
+                Value = entry.Value,
                 Domain = normalizedDomain,
                 Path = validatedPath,
-                HostOnly = hostOnly,
-                Secure = secure,
-                HttpOnly = httpOnly,
-                ExpiresAt = expiresAt
+                HostOnly = entry.HostOnly,
+                Secure = entry.Secure,
+                HttpOnly = entry.HttpOnly,
+                ExpiresAt = entry.ExpiresAt
             };
         }
 
-        var list = deduped.Values.Take(MaxCookiesPerPush).ToList();
-        return (list, parsedLines, Math.Max(0, parsedLines - list.Count));
+        // Prioritize PolicyMatch.Wanted (known auth/CF/consent cookies) first within MaxCookiesPerPush cap
+        var ordered = deduped.Values
+            .OrderByDescending(c => PolicyMatch.Wanted(policy, c.Name))
+            .ThenBy(c => c.Name, StringComparer.Ordinal)
+            .Take(MaxCookiesPerPush)
+            .ToList();
+
+        return (ordered, matchedDomain, expiredCount, trackerCount);
     }
 
     private async Task<(bool Ok, string? Code, string? Error, SiteSessionStatusV2Dto? Status)> PushV2CoreAsync(
         string ownerScope,
         PushSiteSessionV2Request request,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool acceptAllNonTrackerCookies = false)
     {
         var policy = SitePolicyRegistry.TryGetBySiteKey(request.SiteKey);
         if (policy == null)
@@ -519,8 +730,15 @@ public sealed class BatchSessionVaultService
             if (expiresAt.HasValue && expiresAt.Value <= now)
                 continue;
 
-            if (!PolicyMatch.Wanted(policy, name))
+            if (!acceptAllNonTrackerCookies)
+            {
+                if (!PolicyMatch.Wanted(policy, name))
+                    continue;
+            }
+            else if (SitePolicyRegistry.IsTrackerCookie(name))
+            {
                 continue;
+            }
 
             CookiePartition? partition = null;
             if (raw.Partition != null && !string.IsNullOrWhiteSpace(raw.Partition.TopLevelSite))
