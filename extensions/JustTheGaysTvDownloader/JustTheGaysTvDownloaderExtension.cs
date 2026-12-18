@@ -45,6 +45,16 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         @"PUBLIC_PLAYBACK_LOCKDOWN\\?""\s*:\s*\\?""true\\?""",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private const string PlaybackApiUrl = "https://justthegays.tv/api/video/playback";
+
+    private static readonly Regex GffCacheHostRegex = new(
+        @"^cache-[a-z0-9-]+\.gff\.network$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex GffChunkPathRegex = new(
+        @"^/c/(?<token>[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$",
+        RegexOptions.Compiled);
+
     private static readonly Regex TvCdnBucketRegex = new(
         @"https://cdn\.gff\.network/(?<bucket>[0-9a-fA-F][0-9a-fA-F-]{7,})/",
         RegexOptions.Compiled);
@@ -156,14 +166,31 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         var normalizedUrl = NormalizeSupportedUrl(request.Url);
         var pageInfo = await InspectPageAsync(normalizedUrl, client, ct);
 
+        var mediaUrl = pageInfo.MediaUrl;
+        var useChunkHeader = false;
+        var isHls = IsHlsUrl(mediaUrl);
+
         if (pageInfo.PlaybackLocked)
         {
-            var failure = new AccessFailure("justthegays.tv", "justthegays.tv", AccessKind.PlaybackRestricted, "PLAYBACK_RESTRICTED");
-            var msg = "JustTheGays.tv only offers this video through its protected player " +
-                $"({pageInfo.MediaUrl}), which refuses downloaders" +
-                (pageInfo.PlaybackLockdown ? " because the site's playback lockdown is switched on" : string.Empty) +
-                ". Nothing was downloaded; retry once the site serves the video publicly again.";
-            throw AccessWire.ToCompatibleException(failure, msg);
+            var playback = !string.IsNullOrWhiteSpace(pageInfo.VideoId)
+                ? await TryResolvePlaybackSourceAsync(client, pageInfo.VideoId, pageInfo.PageUrl, ct)
+                : null;
+
+            if (playback is not null)
+            {
+                mediaUrl = playback.Src;
+                useChunkHeader = playback.UseChunkHeader;
+                isHls = true;
+            }
+            else
+            {
+                var failure = new AccessFailure("justthegays.tv", "justthegays.tv", AccessKind.PlaybackRestricted, "PLAYBACK_RESTRICTED");
+                var msg = "JustTheGays.tv only offers this video through its protected player " +
+                    $"({pageInfo.MediaUrl}), which refuses downloaders" +
+                    (pageInfo.PlaybackLockdown ? " because the site's playback lockdown is switched on" : string.Empty) +
+                    ". Nothing was downloaded; retry once the site serves the video publicly again.";
+                throw AccessWire.ToCompatibleException(failure, msg);
+            }
         }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -172,24 +199,25 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         };
 
         string localPath;
-        if (IsHlsUrl(pageInfo.MediaUrl))
+        if (isHls)
         {
             localPath = await DownloadHlsStreamAsync(
                 client,
-                pageInfo.MediaUrl,
+                mediaUrl,
                 pageInfo.DurationSeconds,
                 request,
                 host,
                 headers,
+                useChunkHeader,
                 ct);
         }
         else
         {
-            var extension = DownloaderUtilities.EnsureExtensionFromUrl(pageInfo.MediaUrl, ".mp4");
+            var extension = DownloaderUtilities.EnsureExtensionFromUrl(mediaUrl, ".mp4");
             var localFileName = "downloaded" + extension;
             localPath = await DownloadDirectWithResumeAsync(
                 client,
-                pageInfo.MediaUrl,
+                mediaUrl,
                 host,
                 localFileName,
                 headers,
@@ -350,6 +378,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
         var has720P = false;
         var has1080P = false;
+        string? videoId = null;
         string? videoFilePath = null;
 
         var bootstrapMatch = TvBootstrapVideoRegex.Match(html);
@@ -357,6 +386,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         {
             var videoBlock = bootstrapMatch.Groups["video"].Value;
 
+            videoId = ExtractJsStringProperty(videoBlock, "id");
             videoFilePath = ExtractJsStringProperty(videoBlock, "url");
 
             title ??= ExtractJsStringProperty(videoBlock, "jtg_title")
@@ -533,7 +563,8 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
             TagNames: ScraperUtilities.DeduplicateStrings(tags),
             QualityOptions: qualityOptions,
             PlaybackLocked: playbackLocked,
-            PlaybackLockdown: playbackLockdown);
+            PlaybackLockdown: playbackLockdown,
+            VideoId: videoId);
     }
 
     private async Task<string> DownloadHlsStreamAsync(
@@ -543,6 +574,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         DownloaderRequest request,
         IDownloaderHost host,
         IReadOnlyDictionary<string, string> headers,
+        bool useChunkHeader,
         CancellationToken ct)
     {
         Directory.CreateDirectory(host.TempDirectory);
@@ -590,6 +622,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
             mp4Path,
             host,
             headers,
+            useChunkHeader,
             ct);
     }
 
@@ -722,6 +755,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         string mp4Path,
         IDownloaderHost host,
         IReadOnlyDictionary<string, string> headers,
+        bool useChunkHeader,
         CancellationToken ct)
     {
         var segmentUrls = ParseHlsSegmentUrls(manifestText, activePlaylistUrl);
@@ -745,7 +779,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
                 {
                     var segIdx = i + b;
                     var segUrl = segmentUrls[segIdx];
-                    batchTasks[b] = DownloadSegmentWithRetryAsync(client, segUrl, segIdx, segmentUrls.Count, headers, ct);
+                    batchTasks[b] = DownloadSegmentWithRetryAsync(client, segUrl, segIdx, segmentUrls.Count, headers, useChunkHeader, ct);
                 }
 
                 var batchResults = await Task.WhenAll(batchTasks);
@@ -776,9 +810,11 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         int segmentIndex,
         int totalSegments,
         IReadOnlyDictionary<string, string> headers,
+        bool useChunkHeader,
         CancellationToken ct)
     {
         Exception? lastException = null;
+        var rewritten = TryRewriteChunkHeaderUrl(segmentUrl, useChunkHeader, out var requestUrl, out var chunkToken);
 
         for (var attempt = 1; attempt <= 4; attempt++)
         {
@@ -792,14 +828,21 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, segmentUrl);
+                using var request = new HttpRequestMessage(HttpMethod.Get, requestUrl);
                 request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
                 request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-                request.Headers.TryAddWithoutValidation("Origin", "https://justthegays.tv");
-                request.Headers.TryAddWithoutValidation("Referer", "https://justthegays.tv/");
                 request.Headers.TryAddWithoutValidation("Accept", "*/*");
-                foreach (var (key, value) in headers)
-                    request.Headers.TryAddWithoutValidation(key, value);
+                if (rewritten && !string.IsNullOrEmpty(chunkToken))
+                {
+                    request.Headers.TryAddWithoutValidation("X-Chunk", chunkToken);
+                }
+                else
+                {
+                    request.Headers.TryAddWithoutValidation("Origin", "https://justthegays.tv");
+                    request.Headers.TryAddWithoutValidation("Referer", "https://justthegays.tv/");
+                    foreach (var (key, value) in headers)
+                        request.Headers.TryAddWithoutValidation(key, value);
+                }
 
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
 
@@ -1469,7 +1512,115 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         List<string> TagNames,
         IReadOnlyList<DownloaderQualityOption>? QualityOptions,
         bool PlaybackLocked = false,
-        bool PlaybackLockdown = false);
+        bool PlaybackLockdown = false,
+        string? VideoId = null);
+
+    internal sealed record PlaybackSource(string Src, bool UseChunkHeader);
+
+    private static async Task<PlaybackSource?> TryResolvePlaybackSourceAsync(
+        HttpClient client,
+        string videoId,
+        string refererUrl,
+        CancellationToken ct)
+    {
+        var payload = JsonSerializer.Serialize(new { videoId, native = true });
+
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, PlaybackApiUrl)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
+                request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
+                request.Headers.TryAddWithoutValidation("Accept", "application/json");
+                request.Headers.TryAddWithoutValidation("Origin", "https://justthegays.tv");
+                request.Headers.TryAddWithoutValidation("Referer", refererUrl);
+
+                using var response = await client.SendAsync(request, ct);
+
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    if (attempt == 1)
+                    {
+                        var retryAfter = response.Headers.RetryAfter?.Delta?.TotalSeconds ?? 2.0;
+                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(retryAfter, 8.0)), ct);
+                        continue;
+                    }
+
+                    return null;
+                }
+
+                if ((int)response.StatusCode is >= 500 and <= 504 && attempt == 1)
+                {
+                    await Task.Delay(600, ct);
+                    continue;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                    return null;
+
+                var json = await response.Content.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                var src = TryGetJsonString(root, "src")?.Trim();
+                if (string.IsNullOrWhiteSpace(src) || !DownloaderUtilities.IsHttpUrl(src) || IsSitePageUrl(src))
+                    return null;
+
+                var chunkHeader = root.TryGetProperty("chunk_header", out var chProp)
+                    && chProp.ValueKind == JsonValueKind.True;
+
+                return new PlaybackSource(src, chunkHeader);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                if (attempt == 1)
+                    continue;
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    internal static bool TryRewriteChunkHeaderUrl(
+        string segmentUrl,
+        bool useChunkHeader,
+        out string requestUrl,
+        out string? chunkToken)
+    {
+        requestUrl = segmentUrl;
+        chunkToken = null;
+
+        if (!useChunkHeader
+            || !Uri.TryCreate(segmentUrl, UriKind.Absolute, out var uri)
+            || !string.IsNullOrEmpty(uri.Query))
+        {
+            return false;
+        }
+
+        var isAllowedHost = uri.Host.Equals("cdn.gff.network", StringComparison.OrdinalIgnoreCase)
+            || GffCacheHostRegex.IsMatch(uri.Host);
+        if (!isAllowedHost)
+            return false;
+
+        var match = GffChunkPathRegex.Match(uri.AbsolutePath);
+        if (!match.Success)
+            return false;
+
+        requestUrl = $"{uri.Scheme}://{uri.Authority}/c";
+        chunkToken = match.Groups["token"].Value;
+        return true;
+    }
 
     private static bool IsSitePageUrl(string? url)
     {

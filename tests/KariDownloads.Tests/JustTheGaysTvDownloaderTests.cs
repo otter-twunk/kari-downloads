@@ -359,7 +359,76 @@ public sealed class JustTheGaysTvDownloaderTests
         """;
 
     [Fact]
-    public async Task JustTheGaysTv_PlaybackLockdown_FailsClearlyWithoutFetchingGatedManifest()
+    public async Task JustTheGaysTv_PlaybackLockdown_ResolvesViaPlaybackApiAndUsesChunkHeader()
+    {
+        const string playbackApiUrl = "https://justthegays.tv/api/video/playback";
+        const string signedPlaylistUrl = "https://cdn.gff.network/p/test-signed-playlist.m3u8";
+        const string chunkToken = "abc123_token.def456_sig";
+        const string chunkSegUrl = $"https://cache-slc-fbs-11.gff.network/c/{chunkToken}";
+        const string chunkEndpointUrl = "https://cache-slc-fbs-11.gff.network/c";
+        const string mediaM3u8 = $"""
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:10.0,
+            {chunkSegUrl}
+            #EXT-X-ENDLIST
+            """;
+
+        string? capturedPlaybackBody = null;
+        string? capturedChunkHeader = null;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(LockdownPageUrl, BuildLockdownEraHtml("true"))
+            .MapResponse(playbackApiUrl, req =>
+            {
+                Assert.Equal(HttpMethod.Post, req.Method);
+                capturedPlaybackBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$$"""{"src":"{{{signedPlaylistUrl}}}","expires_in":10800,"chunk_header":true}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            })
+            .MapHtml(signedPlaylistUrl, mediaM3u8)
+            .MapResponse(chunkEndpointUrl, req =>
+            {
+                capturedChunkHeader = req.Headers.TryGetValues("X-Chunk", out var values)
+                    ? values.FirstOrDefault()
+                    : null;
+                var bytes = Encoding.ASCII.GetBytes("SIGNED_CHUNK_DATA");
+                var content = new ByteArrayContent(bytes);
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("video/mp2t");
+                content.Headers.ContentLength = bytes.Length;
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content };
+            });
+
+        var extension = new JustTheGaysTvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                JustTheGaysTvDownloaderExtension.PrimaryDownloaderId,
+                LockdownPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["justthegays.tv", "cdn.gff.network", "cache-slc-fbs-11.gff.network"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.NotNull(capturedPlaybackBody);
+        Assert.Contains("\"videoId\":\"1794994975140-fq1ouxg\"", capturedPlaybackBody);
+        Assert.Contains("\"native\":true", capturedPlaybackBody);
+        Assert.Equal(chunkToken, capturedChunkHeader);
+        Assert.Equal("Alex Doe fucks Sam Roe.mp4", result.OriginalFilename);
+        Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
+        Assert.Equal(["Alex Doe", "Sam Roe"], result.InlineVideoMetadata!.PerformerNames);
+    }
+
+    [Fact]
+    public async Task JustTheGaysTv_PlaybackLockdown_FailsClearlyWhenPlaybackApiRejects()
     {
         using var harness = new FakeDownloaderHost()
             .MapHtml(LockdownPageUrl, BuildLockdownEraHtml("true"));
