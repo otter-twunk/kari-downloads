@@ -197,8 +197,8 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         if (selectedStream.IsHls)
         {
             host.ReportProgress(12.0, $"Downloading XVideos HLS stream ({selectedStream.Label})...");
-            localPath = await DownloadHlsSegmentsAsync(client, selectedStream.Url, host, headers, ct);
-            originalExtension = ".ts";
+            localPath = await DownloadHlsSegmentsAsync(client, selectedStream.Url, request.QualityId, request.MaxHeight, host, headers, ct);
+            originalExtension = Path.GetExtension(localPath) is { Length: > 0 } ext ? ext : ".ts";
         }
         else
         {
@@ -756,63 +756,37 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         return [];
     }
 
-    private async Task<string> DownloadHlsSegmentsAsync(
+    private Task<string> DownloadHlsSegmentsAsync(
         HttpClient client,
         string playlistUrl,
+        string? qualityId,
+        int? maxHeight,
         IDownloaderHost host,
         IReadOnlyDictionary<string, string> headers,
         CancellationToken ct)
     {
         Directory.CreateDirectory(host.TempDirectory);
-
-        var referer = headers.TryGetValue("Referer", out var refHeader) ? refHeader : "https://www.xvideos.com/";
-        var activeUrl = playlistUrl;
-        var manifestText = await FetchTextAsync(client, activeUrl, referer, ct);
-
-        if (manifestText.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
-        {
-            var variants = ParseHlsMasterPlaylist(manifestText, activeUrl);
-            var bestVariant = SelectStream(variants, qualityId: null, maxHeight: null);
-            if (bestVariant is not null)
-            {
-                activeUrl = bestVariant.Url;
-                manifestText = await FetchTextAsync(client, activeUrl, referer, ct);
-            }
-        }
-
-        var segmentUrls = ParseHlsSegmentUrls(manifestText, activeUrl);
-        if (segmentUrls.Count == 0)
-            throw new InvalidOperationException($"HLS playlist at {activeUrl} contained no downloadable segments.");
-
         var stagingTsPath = Path.Combine(host.TempDirectory, "downloaded.ts");
-        if (File.Exists(stagingTsPath))
-            File.Delete(stagingTsPath);
-
-        const int batchSize = 4;
-        await using (var output = File.Create(stagingTsPath))
+        var effectiveHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            for (var i = 0; i < segmentUrls.Count; i += batchSize)
-            {
-                ct.ThrowIfCancellationRequested();
-                var count = Math.Min(batchSize, segmentUrls.Count - i);
-                var tasks = new Task<byte[]>[count];
-                for (var b = 0; b < count; b++)
-                {
-                    var segUrl = segmentUrls[i + b];
-                    tasks[b] = DownloadSegmentWithRetryAsync(client, segUrl, referer, ct);
-                }
+            ["Referer"] = headers.TryGetValue("Referer", out var refHeader) ? refHeader : "https://www.xvideos.com/"
+        };
+        foreach (var (k, v) in headers)
+            effectiveHeaders[k] = v;
 
-                var buffers = await Task.WhenAll(tasks);
-                foreach (var buffer in buffers)
-                    await output.WriteAsync(buffer, ct);
-
-                var completed = i + count;
-                var progress = 15.0 + (78.0 * completed / segmentUrls.Count);
-                host.ReportProgress(progress, $"Downloaded HLS segment {completed}/{segmentUrls.Count}");
-            }
-        }
-
-        return stagingTsPath;
+        return HlsDownloadHelper.DownloadHlsAsync(
+            client,
+            playlistUrl,
+            stagingTsPath,
+            host,
+            headers: effectiveHeaders,
+            qualityId: qualityId,
+            maxHeight: maxHeight,
+            ffmpegBinary: FfmpegLocator.Resolve(_configuration, PrimaryDownloaderId),
+            progressStart: 15.0,
+            progressEnd: 93.0,
+            progressLabel: "HLS segment",
+            ct: ct);
     }
 
     private static async Task<string> FetchTextAsync(

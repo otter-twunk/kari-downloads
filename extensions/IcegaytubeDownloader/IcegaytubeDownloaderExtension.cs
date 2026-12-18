@@ -138,43 +138,22 @@ public sealed class IcegaytubeDownloaderExtension : CoveExtensionBase, IDownload
         else
         {
             host.ReportProgress(12.0, "Resolving Ice Gay Tube HLS playlist...");
-            var playlistText = await FetchStringAsync(client, parsed.StreamUrl, headers, ct);
-            var mediaPlaylistUrl = parsed.StreamUrl;
-            var mediaPlaylistText = playlistText;
-
-            var variants = ParseHlsVariants(playlistText, parsed.StreamUrl);
-            if (variants.Count > 0)
-            {
-                var best = SelectVariant(variants, request.QualityId, request.MaxHeight) ?? variants[0];
-                mediaPlaylistUrl = best.Url;
-                mediaPlaylistText = await FetchStringAsync(client, mediaPlaylistUrl, headers, ct);
-            }
-
-            var segments = ParseHlsSegments(mediaPlaylistText, mediaPlaylistUrl);
-            if (segments.Count == 0)
-                throw new InvalidOperationException($"Ice Gay Tube HLS playlist contained no segments: {mediaPlaylistUrl}");
-
             Directory.CreateDirectory(host.TempDirectory);
-            originalFilename = safeBase + ".ts";
-            downloadedPath = Path.Combine(host.TempDirectory, originalFilename);
-
-            await using var output = new FileStream(downloadedPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-            for (var i = 0; i < segments.Count; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                using var segReq = new HttpRequestMessage(HttpMethod.Get, segments[i]);
-                segReq.Headers.UserAgent.ParseAdd(DownloaderUtilities.DefaultUserAgent);
-                foreach (var kvp in headers)
-                    segReq.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
-
-                using var segResp = await client.SendAsync(segReq, HttpCompletionOption.ResponseHeadersRead, ct);
-                segResp.EnsureSuccessStatusCode();
-                await using var segStream = await segResp.Content.ReadAsStreamAsync(ct);
-                await segStream.CopyToAsync(output, ct);
-
-                var pct = 18.0 + ((i + 1) / (double)segments.Count) * 74.0;
-                host.ReportProgress(pct, $"Downloading segment {i + 1}/{segments.Count}...");
-            }
+            var targetTsPath = Path.Combine(host.TempDirectory, safeBase + ".ts");
+            downloadedPath = await HlsDownloadHelper.DownloadHlsAsync(
+                client,
+                parsed.StreamUrl,
+                targetTsPath,
+                host,
+                headers: headers,
+                qualityId: request.QualityId,
+                maxHeight: request.MaxHeight,
+                ffmpegBinary: FfmpegLocator.Resolve(_configuration, ExtensionId),
+                progressStart: 18.0,
+                progressEnd: 92.0,
+                progressLabel: "Ice Gay Tube segment",
+                ct: ct);
+            originalFilename = safeBase + (Path.GetExtension(downloadedPath) is { Length: > 0 } ext ? ext : ".ts");
         }
 
         return await MediaFinalizer.CompleteVideoAsync(

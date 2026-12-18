@@ -582,50 +582,70 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         Directory.CreateDirectory(host.TempDirectory);
         host.ReportProgress(8.0, "Fetching HLS playlist manifest...");
 
-        var manifestText = await FetchManifestWithRetryAsync(client, m3u8Url, ct, headers);
-        var activePlaylistUrl = m3u8Url;
-
-        if (manifestText.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
+        var effectiveHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            var variantUrl = SelectHlsVariantUrl(manifestText, m3u8Url, request.QualityId, request.MaxHeight);
-            if (!string.IsNullOrWhiteSpace(variantUrl))
+            ["Origin"] = "https://justthegays.tv",
+            ["Referer"] = "https://justthegays.tv/"
+        };
+        foreach (var (k, v) in headers)
+            effectiveHeaders[k] = v;
+
+        Func<string, HttpRequestMessage>? segmentRequestFactory = useChunkHeader
+            ? segmentUrl =>
             {
-                activePlaylistUrl = variantUrl;
-                manifestText = await FetchManifestWithRetryAsync(client, activePlaylistUrl, ct, headers);
+                var rewritten = TryRewriteChunkHeaderUrl(segmentUrl, useChunkHeader: true, out var requestUrl, out var chunkToken);
+                var req = new HttpRequestMessage(HttpMethod.Get, requestUrl);
+                req.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
+                req.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
+                req.Headers.TryAddWithoutValidation("Accept", "*/*");
+                if (rewritten && !string.IsNullOrEmpty(chunkToken))
+                {
+                    req.Headers.TryAddWithoutValidation("X-Chunk", chunkToken);
+                }
+                else
+                {
+                    foreach (var (key, value) in effectiveHeaders)
+                        req.Headers.TryAddWithoutValidation(key, value);
+                }
+                return req;
             }
-        }
+            : null;
 
-        var mp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
-        if (File.Exists(mp4Path))
-            File.Delete(mp4Path);
-
+        var stagingTsPath = Path.Combine(host.TempDirectory, "downloaded_segments.ts");
         var ffmpegBinary = ResolveFfmpegPath(_configuration);
-        if (IsFfmpegAvailable(ffmpegBinary))
-        {
-            host.ReportProgress(12.0, "Streaming and remuxing HLS via FFmpeg...");
-            var ffmpegSuccess = await TryDownloadHlsWithFfmpegAsync(
-                ffmpegBinary,
-                activePlaylistUrl,
-                mp4Path,
-                durationSeconds,
-                headers,
-                host,
-                ct);
 
-            if (ffmpegSuccess && File.Exists(mp4Path) && new FileInfo(mp4Path).Length > 0)
+        var downloadedPath = await HlsDownloadHelper.DownloadHlsAsync(
+            client,
+            m3u8Url,
+            stagingTsPath,
+            host,
+            headers: effectiveHeaders,
+            qualityId: request.QualityId,
+            maxHeight: request.MaxHeight,
+            ffmpegBinary: ffmpegBinary,
+            progressStart: 10.0,
+            progressEnd: 92.0,
+            createSegmentRequest: segmentRequestFactory,
+            progressLabel: "HLS segment",
+            ct: ct);
+
+        if (downloadedPath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
+        {
+            var mp4Path = Path.Combine(host.TempDirectory, "downloaded.mp4");
+            if (File.Exists(mp4Path))
+                File.Delete(mp4Path);
+
+            if (await TryRemuxTsToMp4Async(downloadedPath, mp4Path, host, ct))
+            {
+                try { File.Delete(downloadedPath); } catch { /* best effort cleanup */ }
                 return mp4Path;
+            }
+
+            File.Move(downloadedPath, mp4Path, overwrite: true);
+            return mp4Path;
         }
 
-        // Resilient fallback segment downloader (used when FFmpeg is not installed or when running offline tests)
-        return await DownloadHlsSegmentsDirectAsync(
-            client,
-            activePlaylistUrl,
-            manifestText,
-            mp4Path,
-            host,
-            headers,
-            useChunkHeader,
-            ct);
+        return downloadedPath;
     }
 
     private async Task<bool> TryDownloadHlsWithFfmpegAsync(

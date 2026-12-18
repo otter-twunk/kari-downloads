@@ -152,13 +152,14 @@ public sealed class XhamsterDownloaderExtension : CoveExtensionBase, IDownloader
             host.ReportProgress(15.0, $"Resolving HLS playlist ({selected.Label})...");
             downloadedPath = await DownloadHlsAsync(
                 selected.Url,
+                request.QualityId,
                 request.MaxHeight,
                 host.TempDirectory,
                 safeBase + ".ts",
                 headers,
                 host,
                 ct);
-            originalFilename = safeBase + ".ts";
+            originalFilename = safeBase + (Path.GetExtension(downloadedPath) is { Length: > 0 } ext ? ext : ".ts");
         }
 
         return await MediaFinalizer.CompleteVideoAsync(
@@ -171,8 +172,9 @@ public sealed class XhamsterDownloaderExtension : CoveExtensionBase, IDownloader
             ct);
     }
 
-    private async Task<string> DownloadHlsAsync(
+    private Task<string> DownloadHlsAsync(
         string playlistUrl,
+        string? qualityId,
         int? maxHeight,
         string tempDirectory,
         string fileName,
@@ -181,45 +183,20 @@ public sealed class XhamsterDownloaderExtension : CoveExtensionBase, IDownloader
         CancellationToken ct)
     {
         var client = CreateHttpClient();
-        var playlistText = await FetchStringAsync(client, playlistUrl, headers, ct);
-
-        string mediaPlaylistUrl = playlistUrl;
-        string mediaPlaylistText = playlistText;
-
-        var variants = ParseHlsVariants(playlistText, playlistUrl);
-        if (variants.Count > 0)
-        {
-            var bestVariant = SelectStream(variants, qualityId: null, maxHeight: maxHeight) ?? variants[0];
-            mediaPlaylistUrl = bestVariant.Url;
-            mediaPlaylistText = await FetchStringAsync(client, mediaPlaylistUrl, headers, ct);
-        }
-
-        var segments = ParseHlsSegments(mediaPlaylistText, mediaPlaylistUrl);
-        if (segments.Count == 0)
-            throw new InvalidOperationException($"HLS playlist contained no downloadable segments: {mediaPlaylistUrl}");
-
-        Directory.CreateDirectory(tempDirectory);
         var destinationPath = Path.Combine(tempDirectory, fileName);
-
-        await using var output = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-        for (var i = 0; i < segments.Count; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-            using var segReq = new HttpRequestMessage(HttpMethod.Get, segments[i]);
-            segReq.Headers.UserAgent.ParseAdd(DownloaderUtilities.DefaultUserAgent);
-            foreach (var kvp in headers)
-                segReq.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
-
-            using var segResp = await client.SendAsync(segReq, HttpCompletionOption.ResponseHeadersRead, ct);
-            segResp.EnsureSuccessStatusCode();
-            await using var segStream = await segResp.Content.ReadAsStreamAsync(ct);
-            await segStream.CopyToAsync(output, ct);
-
-            var pct = 20.0 + ((i + 1) / (double)segments.Count) * 72.0;
-            host.ReportProgress(pct, $"Downloading HLS segment {i + 1}/{segments.Count}...");
-        }
-
-        return destinationPath;
+        return HlsDownloadHelper.DownloadHlsAsync(
+            client,
+            playlistUrl,
+            destinationPath,
+            host,
+            headers: headers,
+            qualityId: qualityId,
+            maxHeight: maxHeight,
+            ffmpegBinary: FfmpegLocator.Resolve(_configuration, ExtensionId),
+            progressStart: 20.0,
+            progressEnd: 92.0,
+            progressLabel: "HLS segment",
+            ct: ct);
     }
 
     internal static bool TryParseVideoUrl(string? url, out string canonicalUrl, out string videoId)

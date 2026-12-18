@@ -109,39 +109,27 @@ public sealed class GayforfansDownloaderExtension : CoveExtensionBase, IDownload
         var safeBase = DownloaderUtilities.SanitizeFileName(parsed.Title, $"gayforfans-{parsed.Code}");
 
         host.ReportProgress(15.0, "Fetching HLS playlist...");
-        var playlistText = await FetchStringAsync(client, streamUrl, headers, ct);
-        var segments = ParseHlsSegments(playlistText, streamUrl);
-        if (segments.Count == 0)
-            throw new InvalidOperationException($"GayForFans HLS playlist contained no segments: {streamUrl}");
-
         Directory.CreateDirectory(host.TempDirectory);
-        var tsFileName = safeBase + ".ts";
-        var tsPath = Path.Combine(host.TempDirectory, tsFileName);
-
-        await using (var output = new FileStream(tsPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-        {
-            for (var i = 0; i < segments.Count; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                using var segReq = new HttpRequestMessage(HttpMethod.Get, segments[i]);
-                segReq.Headers.UserAgent.ParseAdd(DownloaderUtilities.DefaultUserAgent);
-                foreach (var kvp in headers)
-                    segReq.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
-
-                using var segResp = await client.SendAsync(segReq, HttpCompletionOption.ResponseHeadersRead, ct);
-                segResp.EnsureSuccessStatusCode();
-                await using var segStream = await segResp.Content.ReadAsStreamAsync(ct);
-                await segStream.CopyToAsync(output, ct);
-
-                var pct = 18.0 + ((i + 1) / (double)segments.Count) * 74.0;
-                host.ReportProgress(pct, $"Downloading segment {i + 1}/{segments.Count}...");
-            }
-        }
+        var targetTsPath = Path.Combine(host.TempDirectory, safeBase + ".ts");
+        var downloadedPath = await HlsDownloadHelper.DownloadHlsAsync(
+            client,
+            streamUrl,
+            targetTsPath,
+            host,
+            headers: headers,
+            qualityId: request.QualityId,
+            maxHeight: request.MaxHeight,
+            ffmpegBinary: FfmpegLocator.Resolve(_configuration, ExtensionId),
+            progressStart: 18.0,
+            progressEnd: 92.0,
+            progressLabel: "GayForFans segment",
+            ct: ct);
+        var finalFileName = safeBase + (Path.GetExtension(downloadedPath) is { Length: > 0 } ext ? ext : ".ts");
 
         return await MediaFinalizer.CompleteVideoAsync(
             new DownloaderResult(
-                LocalPath: tsPath,
-                OriginalFilename: tsFileName,
+                LocalPath: downloadedPath,
+                OriginalFilename: finalFileName,
                 InlineVideoMetadata: parsed.Metadata),
             host,
             FfmpegLocator.Resolve(_configuration, ExtensionId),
