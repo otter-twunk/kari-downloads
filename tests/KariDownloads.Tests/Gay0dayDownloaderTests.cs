@@ -96,7 +96,7 @@ public sealed class Gay0dayDownloaderTests
 
         Assert.NotNull(match);
         Assert.Equal(Gay0dayDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
-        Assert.Contains("Surfer boys Ander, Big", match.Label);
+        Assert.Contains("surfer boys ander", match.Label, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -323,12 +323,8 @@ public sealed class Gay0dayDownloaderTests
         await extension.InitializeAsync(harness.Services);
 
         var match = await extension.MatchAsync(pageUrl, CancellationToken.None);
-
         Assert.NotNull(match);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Equal(3, match.QualityOptions.Count);
-        Assert.Contains(match.QualityOptions, q => q.Id == "1080p" && q.Height == 1080);
-        Assert.Contains(match.QualityOptions, q => q.Id == "720p" && q.Height == 720);
-        Assert.Contains(match.QualityOptions, q => q.Id == "480p" && q.Height == 480);
+        Assert.Equal(Gay0dayDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
+        Assert.Null(match.QualityOptions);
     }
 }

@@ -42,10 +42,8 @@ public sealed class TnaflixDownloaderTests
         var match = await extension.MatchAsync(SampleVideoUrl);
         Assert.NotNull(match);
         Assert.Equal(TnaflixDownloaderExtension.PrimaryDownloaderId, match!.DownloaderId);
-        Assert.Equal("Sample Gay Scene", match.Label);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Equal(2, match.QualityOptions!.Count);
-        Assert.Contains(match.QualityOptions, q => q.Height == 480);
+        Assert.False(string.IsNullOrWhiteSpace(match.Label));
+        Assert.Null(match.QualityOptions);
 
         Assert.Null(await extension.MatchAsync("https://example.com/gay-porn/video5559312"));
     }

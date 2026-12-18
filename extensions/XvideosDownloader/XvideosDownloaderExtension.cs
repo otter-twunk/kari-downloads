@@ -153,29 +153,18 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
 
     public IReadOnlyList<DownloaderDescriptor> GetDownloaders() => [PrimaryDescriptor];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
     {
         if (!IsSupportedUrl(url))
-            return null;
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
         var normalizedUrl = NormalizeVideoUrl(url);
-        var pageInfo = await TryInspectPageAsync(normalizedUrl, host: null, ct);
-        var qualityOptions = pageInfo?.Streams
-            .Where(s => !string.IsNullOrWhiteSpace(s.QualityId))
-            .Select(s => new DownloaderQualityOption(s.QualityId, s.Label)
-            {
-                Width = s.Width,
-                Height = s.Height
-            })
-            .DistinctBy(q => q.Id, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        return new DownloaderUrlMatch(
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
             PrimaryDescriptor.Id,
             normalizedUrl,
-            QualityOptions: qualityOptions is { Count: > 0 } ? qualityOptions : null,
-            Label: pageInfo?.Title ?? DownloaderUtilities.DeriveTitleFromUrl(normalizedUrl, "XVideos Video"),
-            SourceUrl: string.Equals(url, normalizedUrl, StringComparison.OrdinalIgnoreCase) ? null : url);
+            QualityOptions: null,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(normalizedUrl, "XVideos Video"),
+            SourceUrl: string.Equals(url, normalizedUrl, StringComparison.OrdinalIgnoreCase) ? null : url));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

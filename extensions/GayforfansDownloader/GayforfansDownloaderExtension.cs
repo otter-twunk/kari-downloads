@@ -66,29 +66,16 @@ public sealed class GayforfansDownloaderExtension : CoveExtensionBase, IDownload
             DownloaderCapabilities.InlineMetadata | DownloaderCapabilities.ResumeSupported)
     ];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
     {
-        if (!TryParseVideoUrl(url, out var canonicalUrl, out var slug))
-            return null;
+        if (!TryParseVideoUrl(url, out var canonicalUrl, out _))
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
-        try
-        {
-            var doc = await RequestExecutor.FetchDocumentAsync(CreateHttpClient(), new Uri(canonicalUrl), AccessOperation.Metadata, ct);
-            var parsed = ParsePage(doc.Body, canonicalUrl, slug);
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                Label: parsed.Title,
-                SourceUrl: canonicalUrl);
-        }
-        catch
-        {
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "GayForFans Video"),
-                SourceUrl: canonicalUrl);
-        }
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
+            PrimaryDownloaderId,
+            canonicalUrl,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "GayForFans Video"),
+            SourceUrl: canonicalUrl));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

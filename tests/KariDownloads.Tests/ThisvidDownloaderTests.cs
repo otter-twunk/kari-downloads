@@ -105,11 +105,8 @@ public sealed class ThisvidDownloaderTests
 
         Assert.NotNull(match);
         Assert.Equal(ThisvidDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
-        Assert.Equal("Fixture ThisVid Scene", match.Label);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Contains(match.QualityOptions, q => q.Id == "1080p" && q.Height == 1080);
-        Assert.Contains(match.QualityOptions, q => q.Id == "720p" && q.Height == 720);
-        Assert.Contains(match.QualityOptions, q => q.Id == "480p" && q.Height == 480);
+        Assert.False(string.IsNullOrWhiteSpace(match.Label));
+        Assert.Null(match.QualityOptions);
     }
 
     [Fact]

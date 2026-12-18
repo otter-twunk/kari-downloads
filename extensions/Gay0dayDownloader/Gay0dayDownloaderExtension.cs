@@ -50,23 +50,16 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
 
     public IReadOnlyList<DownloaderDescriptor> GetDownloaders() => [PrimaryDescriptor];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
     {
         if (!IsSupportedUrl(url))
-            return null;
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
-        var pageInfo = await TryInspectPageAsync(url, host: null, ct);
-        var qualityOptions = pageInfo?.Streams
-            .Where(s => !string.IsNullOrWhiteSpace(s.QualityId))
-            .Select(s => new DownloaderQualityOption(s.QualityId, s.Height != null ? $"{s.Height}p" : s.QualityId) { Height = s.Height })
-            .DistinctBy(q => q.Id)
-            .ToList();
-
-        return new DownloaderUrlMatch(
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
             PrimaryDescriptor.Id,
             url,
-            QualityOptions: qualityOptions is { Count: > 0 } ? qualityOptions : null,
-            Label: pageInfo?.Title ?? DownloaderUtilities.DeriveTitleFromUrl(url, "Gay0day Downloader"));
+            QualityOptions: null,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(url, "Gay0day Downloader")));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

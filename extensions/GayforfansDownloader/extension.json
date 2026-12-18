@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.gayforfans",
   "name": "GayForFans Downloader",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Downloads HLS video streams and inline metadata from gayforfans.com.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",

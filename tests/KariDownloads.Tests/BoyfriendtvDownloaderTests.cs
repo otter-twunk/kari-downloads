@@ -103,10 +103,13 @@ public sealed class BoyfriendtvDownloaderTests : IDisposable
 
         Assert.NotNull(match);
         Assert.Equal(BoyfriendtvDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
-        Assert.Equal("Handsome Twink First Audition", match.Label);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Contains(match.QualityOptions, q => q.Id == "1080" && q.Height == 1080);
-        Assert.Contains(match.QualityOptions, q => q.Id == "720" && q.Height == 720);
+        Assert.False(string.IsNullOrWhiteSpace(match.Label));
+        Assert.Null(match.QualityOptions);
+
+        var page = await extension.InspectPageAsync(SampleVideoPageUrl, harness, CancellationToken.None);
+        Assert.Equal("Handsome Twink First Audition", page.Title);
+        Assert.Contains(page.Streams, s => s.QualityId == "1080" && s.Height == 1080);
+        Assert.Contains(page.Streams, s => s.QualityId == "720" && s.Height == 720);
     }
 
     [Fact]

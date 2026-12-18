@@ -134,20 +134,22 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
     public IReadOnlyList<DownloaderDescriptor> GetDownloaders() => [PrimaryDescriptor];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
     {
         if (!IsSupportedUrl(url))
-            return null;
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
         var normalizedUrl = NormalizeSupportedUrl(url);
-        var pageInfo = await TryInspectPageAsync(normalizedUrl, host: null, ct);
 
-        return new DownloaderUrlMatch(
+        // Match purely from URL structure without hitting justthegays.tv during staging
+        // (avoids slow staging and its 403 automated-traffic firewall).
+        // Full page inspection and stream/quality resolution happen during DownloadAsync.
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
             PrimaryDescriptor.Id,
-            pageInfo?.PageUrl ?? normalizedUrl,
-            QualityOptions: pageInfo?.QualityOptions,
-            Label: pageInfo?.Title ?? DownloaderUtilities.DeriveTitleFromUrl(normalizedUrl, "JustTheGays.tv Video"),
-            SourceUrl: string.Equals(url, pageInfo?.PageUrl ?? normalizedUrl, StringComparison.OrdinalIgnoreCase) ? null : url);
+            normalizedUrl,
+            QualityOptions: null,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(normalizedUrl, "JustTheGays.tv Video"),
+            SourceUrl: string.Equals(url, normalizedUrl, StringComparison.OrdinalIgnoreCase) ? null : url));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

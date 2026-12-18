@@ -37,9 +37,8 @@ public sealed class XhamsterDownloaderTests
         var match = await extension.MatchAsync(SampleVideoUrl);
         Assert.NotNull(match);
         Assert.Equal(XhamsterDownloaderExtension.PrimaryDownloaderId, match!.DownloaderId);
-        Assert.Equal("Sample Scene Title", match.Label);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Contains(match.QualityOptions!, q => q.Height == 720);
+        Assert.False(string.IsNullOrWhiteSpace(match.Label));
+        Assert.Null(match.QualityOptions);
 
         var unrelated = await extension.MatchAsync("https://example.com/videos/123");
         Assert.Null(unrelated);

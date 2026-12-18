@@ -92,34 +92,16 @@ public sealed class XhamsterDownloaderExtension : CoveExtensionBase, IDownloader
                 | DownloaderCapabilities.ResumeSupported)
     ];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
     {
-        if (!TryParseVideoUrl(url, out var canonicalUrl, out var videoId))
-            return null;
+        if (!TryParseVideoUrl(url, out var canonicalUrl, out _))
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
-        try
-        {
-            var html = await FetchPageHtmlAsync(canonicalUrl, ct);
-            var parsed = ParsePage(html, canonicalUrl, videoId);
-            var qualityOptions = parsed.Streams
-                .Select(s => new DownloaderQualityOption(s.QualityId, s.Label) { Width = s.Width, Height = s.Height })
-                .ToList();
-
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                parsed.CanonicalUrl,
-                QualityOptions: qualityOptions.Count > 0 ? qualityOptions : null,
-                Label: parsed.Title,
-                SourceUrl: parsed.CanonicalUrl);
-        }
-        catch
-        {
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "xHamster Video"),
-                SourceUrl: canonicalUrl);
-        }
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
+            PrimaryDownloaderId,
+            canonicalUrl,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "xHamster Video"),
+            SourceUrl: canonicalUrl));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

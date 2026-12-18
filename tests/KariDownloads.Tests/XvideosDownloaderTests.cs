@@ -137,11 +137,8 @@ public sealed class XvideosDownloaderTests
         var match = await extension.MatchAsync(MainPageUrl, CancellationToken.None);
         Assert.NotNull(match);
         Assert.Equal(XvideosDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
-        Assert.Equal("Sample Hotel Scene", match.Label);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Contains(match.QualityOptions, q => q.Id == "hls-1080p" && q.Height == 1080);
-        Assert.Contains(match.QualityOptions, q => q.Id == "hls-720p" && q.Height == 720);
-        Assert.Contains(match.QualityOptions, q => q.Id == "mp4-high" && q.Height == 360);
+        Assert.False(string.IsNullOrWhiteSpace(match.Label));
+        Assert.Null(match.QualityOptions);
 
         var result = await extension.DownloadAsync(
             new DownloaderRequest(

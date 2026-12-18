@@ -88,7 +88,7 @@ public sealed class GayporntubeDownloaderTests
 
         Assert.NotNull(match);
         Assert.Equal(GayporntubeDownloaderExtension.PrimaryDownloaderId, match.DownloaderId);
-        Assert.Equal("Frat guy pretend to ride naked", match.Label);
+        Assert.Equal("frat guy pretend to ride naked", match.Label);
         Assert.Null(match.QualityOptions);
     }
 
@@ -188,12 +188,13 @@ public sealed class GayporntubeDownloaderTests
         await extension.InitializeAsync(harness.Services);
 
         var match = await extension.MatchAsync(pageUrl, CancellationToken.None);
-
         Assert.NotNull(match);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Equal(2, match.QualityOptions.Count);
-        Assert.Contains(match.QualityOptions, q => q.Id == "1080p" && q.Height == 1080);
-        Assert.Contains(match.QualityOptions, q => q.Id == "720p" && q.Height == 720);
+        Assert.Null(match.QualityOptions);
+
+        var page = GayporntubeDownloaderExtension.ParsePage(htmlWithSources, pageUrl);
+        Assert.Equal(2, page.Streams.Count);
+        Assert.Contains(page.Streams, s => s.QualityId == "1080p" && s.Height == 1080);
+        Assert.Contains(page.Streams, s => s.QualityId == "720p" && s.Height == 720);
     }
 
     [Fact]

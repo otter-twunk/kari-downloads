@@ -81,23 +81,18 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
     public IReadOnlyList<DownloaderDescriptor> GetDownloaders() => [PrimaryDescriptor];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct)
     {
         if (!IsSupportedUrl(url))
-            return null;
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
-        var pageInfo = await TryInspectPageAsync(url, host: null, ct);
-        var qualityOptions = pageInfo?.Streams
-            .Where(s => !string.IsNullOrWhiteSpace(s.QualityId) && s.Format.Equals("mp4", StringComparison.OrdinalIgnoreCase))
-            .Select(s => new DownloaderQualityOption(s.QualityId, s.Height != null ? $"{s.Height}p" : s.QualityId) { Height = s.Height })
-            .DistinctBy(q => q.Id)
-            .ToList();
-
-        return new DownloaderUrlMatch(
+        // Match purely from URL structure without hitting boyfriendtv.com during staging.
+        // Full page inspection and stream/quality resolution happen during DownloadAsync.
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
             PrimaryDescriptor.Id,
             url,
-            QualityOptions: qualityOptions is { Count: > 0 } ? qualityOptions : null,
-            Label: pageInfo?.Title ?? DownloaderUtilities.DeriveTitleFromUrl(url, "BoyfriendTV Downloader"));
+            QualityOptions: null,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(url, "BoyfriendTV Downloader")));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

@@ -49,10 +49,8 @@ public sealed class AllbonerDownloaderTests
         var match = await extension.MatchAsync(SampleVideoUrl);
         Assert.NotNull(match);
         Assert.Equal(AllbonerDownloaderExtension.PrimaryDownloaderId, match!.DownloaderId);
-        Assert.Equal("Cutler X Sample Supercut", match.Label);
-        Assert.NotNull(match.QualityOptions);
-        Assert.Equal(2, match.QualityOptions!.Count);
-        Assert.Contains(match.QualityOptions, q => q.Height == 720);
+        Assert.False(string.IsNullOrWhiteSpace(match.Label));
+        Assert.Null(match.QualityOptions);
 
         Assert.Null(await extension.MatchAsync("https://example.com/videos/96619/foo/"));
     }

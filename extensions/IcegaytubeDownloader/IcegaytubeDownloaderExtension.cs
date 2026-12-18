@@ -83,29 +83,16 @@ public sealed class IcegaytubeDownloaderExtension : CoveExtensionBase, IDownload
                 | DownloaderCapabilities.ResumeSupported)
     ];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
     {
-        if (!TryParseMovieUrl(url, out var canonicalUrl, out var movieId))
-            return null;
+        if (!TryParseMovieUrl(url, out var canonicalUrl, out _))
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
-        try
-        {
-            var html = await FetchStringAsync(CreateHttpClient(), canonicalUrl, headers: null, ct);
-            var parsed = ParsePage(html, canonicalUrl, movieId);
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                Label: parsed.Title,
-                SourceUrl: canonicalUrl);
-        }
-        catch
-        {
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "Ice Gay Tube Video"),
-                SourceUrl: canonicalUrl);
-        }
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
+            PrimaryDownloaderId,
+            canonicalUrl,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "Ice Gay Tube Video"),
+            SourceUrl: canonicalUrl));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(

@@ -74,34 +74,16 @@ public sealed class AllbonerDownloaderExtension : CoveExtensionBase, IDownloader
                 | DownloaderCapabilities.ResumeSupported)
     ];
 
-    public async Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
+    public Task<DownloaderUrlMatch?> MatchAsync(string url, CancellationToken ct = default)
     {
-        if (!TryParseVideoUrl(url, out var canonicalUrl, out var videoId))
-            return null;
+        if (!TryParseVideoUrl(url, out var canonicalUrl, out _))
+            return Task.FromResult<DownloaderUrlMatch?>(null);
 
-        try
-        {
-            var html = await FetchStringAsync(CreateHttpClient(), canonicalUrl, ct);
-            var parsed = ParsePage(html, canonicalUrl, videoId);
-            var qualities = parsed.Streams
-                .Select(s => new DownloaderQualityOption(s.QualityId, s.Label) { Height = s.Height })
-                .ToList();
-
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                QualityOptions: qualities.Count > 0 ? qualities : null,
-                Label: parsed.Title,
-                SourceUrl: canonicalUrl);
-        }
-        catch
-        {
-            return new DownloaderUrlMatch(
-                PrimaryDownloaderId,
-                canonicalUrl,
-                Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "AllBoner Video"),
-                SourceUrl: canonicalUrl);
-        }
+        return Task.FromResult<DownloaderUrlMatch?>(new DownloaderUrlMatch(
+            PrimaryDownloaderId,
+            canonicalUrl,
+            Label: DownloaderUtilities.DeriveTitleFromUrl(canonicalUrl, "AllBoner Video"),
+            SourceUrl: canonicalUrl));
     }
 
     public async Task<DownloaderResult?> DownloadAsync(
