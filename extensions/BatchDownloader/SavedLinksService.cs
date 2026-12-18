@@ -47,6 +47,7 @@ public sealed record SavedLinkItemDto
     public int DownloadCount { get; init; }
     public int? ImportedEntityId { get; init; }
     public string? LastQueueItemId { get; init; }
+    public string? AddedBy { get; init; }
     public string SourceOrigin { get; init; } = "ManualUI"; // ManualUI | StageTab | QueueTab | ApiClient | Import
     public DateTimeOffset AddedAt { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
@@ -383,7 +384,8 @@ public sealed class SavedLinksService : IDisposable
         SavedLinksAddRequest request,
         IDownloaderService? downloaderService,
         IServiceProvider? sp,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? addedBy = null)
     {
         var inputs = NormalizeInputs(request, out var invalid);
         if (inputs.Count == 0)
@@ -446,7 +448,7 @@ public sealed class SavedLinksService : IDisposable
             await sem.WaitAsync(ct);
             try
             {
-                prepared[idx] = await BuildItemAsync(input, request, downloaderService, scrapers, ct);
+                prepared[idx] = await BuildItemAsync(input, request, downloaderService, scrapers, addedBy, ct);
             }
             finally
             {
@@ -614,7 +616,8 @@ public sealed class SavedLinksService : IDisposable
         IDownloaderService downloaderService,
         IExtensionServiceScopeFactory? scopeFactory,
         IJobService? jobService,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? addedBy = null)
     {
         if (request.Ids == null || request.Ids.Count == 0)
             return new SavedLinksEnqueueResult(0, 0, [], [], null);
@@ -674,7 +677,7 @@ public sealed class SavedLinksService : IDisposable
             AutoApplyMetadata = request.AutoApplyMetadata,
         };
 
-        var enqueueResult = await queueService.EnqueueAsync(queueReq, downloaderService, scopeFactory, jobService, ct);
+        var enqueueResult = await queueService.EnqueueAsync(queueReq, downloaderService, scopeFactory, jobService, ct, addedBy);
         foreach (var s in enqueueResult.Skipped)
             skipped.Add(s);
 
@@ -918,6 +921,7 @@ public sealed class SavedLinksService : IDisposable
         SavedLinksAddRequest req,
         IDownloaderService? downloaderService,
         IReadOnlyList<ScraperSummaryDto>? scrapers,
+        string? addedBy,
         CancellationToken ct)
     {
         var rawUrl = input.Url!.Trim();
@@ -1021,6 +1025,7 @@ public sealed class SavedLinksService : IDisposable
             MetadataFetchStatus = fetched.Status,
             LastCheckedAt = now,
             Status = "Saved",
+            AddedBy = addedBy,
             SourceOrigin = string.IsNullOrWhiteSpace(req.SourceOrigin) ? "ManualUI" : req.SourceOrigin.Trim(),
             AddedAt = now,
             UpdatedAt = now,

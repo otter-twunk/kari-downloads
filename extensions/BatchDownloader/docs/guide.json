@@ -2,76 +2,86 @@
   "schemaVersion": 1,
   "id": "batch-url-downloader",
   "title": "Batch URL Downloader",
-  "description": "Paste multiple media URLs, inspect compatible Cove downloaders, detect library duplicates, apply initial metadata tags or groups, and manage a persistent download queue with Skip, Pause, and Finish After Current controls.",
+  "description": "Paste multiple media URLs, inspect compatible Cove downloaders, save links for later (including unsupported sites and X / x-archive companion links), apply initial metadata tags, and manage a persistent download queue.",
   "order": 10,
   "sections": [
     {
       "id": "quick-start",
-      "title": "Persistent Download Queue & Controls",
+      "title": "3-Tab Workspace: Stage, Queue & Save for Later",
       "order": 10,
       "blocks": [
         {
           "type": "paragraph",
-          "text": "Open Paste & Download from the navigation bar to extract HTTP/HTTPS URLs from plain text, Markdown, or chat logs and add them to your persistent download queue."
+          "text": "Open Paste & Download from the navigation bar to extract HTTP/HTTPS URLs from plain text, Markdown, or chat logs across three paginated tabs: Paste & Stage, Queue, and Save for Later."
         },
         {
           "type": "steps",
           "items": [
-            "Paste one or more URLs into the Add URLs to Queue box. Duplicate and trailing punctuation are cleaned automatically.",
-            "Optionally select a Studio, Group / Series, Tags, or Performers under Initial Metadata Tagging, and choose whether to auto-apply metadata or trigger post-queue metadata generation.",
-            "Use the Site Sessions bar to inspect pushed browser sessions, clear an expired session, or resume after a Cloudflare/429 barrier auto-pause.",
-            "Click Inspect Downloaders to check which installed downloader matches each URL, detect existing library duplicates, and preview available quality options.",
-            "Click Queue & Start (or Append to Queue while running/paused) to add the staged URLs to the persistent queue.",
-            "Use Pause, Resume, Skip Current (or per-item Skip), Retry Failed, Clear Done/Skipped, and Finish After Current to control the active download queue at any time."
+            "Paste one or more URLs into Paste & Stage. Duplicate and trailing punctuation are cleaned automatically; X / Twitter status links are automatically routed to the x-archive companion.",
+            "Optionally select a Studio, Group / Series, Tags, or Performers under Initial Metadata Tagging, and choose whether to auto-apply metadata (Video entities) or trigger post-queue metadata generation.",
+            "Click Inspect to check which installed downloader matches each URL, detect existing library duplicates, and preview available quality options. Unsupported links can be parked in Save for Later in one click.",
+            "Click Queue & Start (or Append to Queue while running/paused) to add staged URLs to the persistent queue, then monitor or filter items in the Queue tab.",
+            "Use the Save for Later tab to store both supported and unsupported links with basic metadata, custom tags, and notes, filter/sort/paginate large lists, re-check support after installing new extensions, and re-add items to the download queue anytime."
           ]
         }
       ]
     },
     {
       "id": "quality-and-max-height",
-      "title": "Quality & Max Download Height",
+      "title": "Quality, Companion Routing & Permissions",
       "order": 20,
       "blocks": [
         {
           "type": "note",
-          "text": "By default, every inspected URL uses Auto (Max Height), which defers to Cove's MaxDownloadHeight setting so your resolution cap is always respected."
+          "text": "By default, every inspected URL uses Auto (Max Height), which defers to Cove's MaxDownloadHeight setting. X / Twitter status links route directly to x-archive without creating placeholder Cove entities."
         },
         {
           "type": "paragraph",
-          "text": "If you want to override your global cap for a specific item, pick an explicit stream resolution from its Quality dropdown before queueing."
+          "text": "Endpoints require real Cove permissions: system.read for read/inspect routes, jobs.run for queue and Save for Later mutations, and system.settings for session vault mutations."
         }
       ]
     },
     {
       "id": "api-endpoints",
-      "title": "Automation API",
+      "title": "Automation API (v0.1.13)",
       "order": 30,
       "blocks": [
         {
           "type": "table",
-          "columns": ["Method & Path", "Purpose"],
+          "columns": ["Method & Path", "Permission", "Purpose"],
           "rows": [
-            ["POST /api/ext/batch-downloader/match", "Extract and match URLs concurrently against installed downloaders"],
-            ["GET /api/ext/batch-downloader/queue", "Inspect the persistent download queue state, counters, and items"],
-            ["POST /api/ext/batch-downloader/queue", "Append URLs or pre-inspected items to the persistent download queue"],
-            ["POST /api/ext/batch-downloader/queue/pause", "Pause queue processing and return the active item to Pending"],
-            ["POST /api/ext/batch-downloader/queue/resume", "Resume processing Pending items in the queue"],
-            ["POST /api/ext/batch-downloader/queue/finish-after-current", "Toggle finish-after-current-job drain mode"],
-            ["POST /api/ext/batch-downloader/queue/skip-current", "Skip the currently running download and advance to the next item"],
-            ["POST /api/ext/batch-downloader/queue/skip/{itemId}", "Skip a specific pending or running item"],
-            ["POST /api/ext/batch-downloader/queue/retry/{itemId}", "Retry a specific failed or skipped item"],
-            ["POST /api/ext/batch-downloader/queue/retry-failed", "Re-queue all failed items in the queue"],
-            ["DELETE /api/ext/batch-downloader/queue/{itemId}", "Remove a single non-running item from the queue"],
-            ["POST /api/ext/batch-downloader/queue/clear", "Clear completed, skipped, or failed items from the queue"],
-            ["GET /api/ext/batch-downloader/access/capabilities", "Return access/capabilities status"],
-            ["GET /api/ext/batch-downloader/sessions/v2", "List site sessions v2"],
-            ["POST /api/ext/batch-downloader/sessions/v2", "Push site session v2 (64 KiB cap -> 413)"],
-            ["POST /api/ext/batch-downloader/sessions/v2/{siteKey}/test", "Test site session v2"],
-            ["DELETE /api/ext/batch-downloader/sessions/v2/{siteKey}", "Delete site session v2 (204 No Content)"],
-            ["GET /api/ext/batch-downloader/metadata-repairs", "Get metadata repair queue / status (metadata-repairs.v2)"],
-            ["GET /api/ext/batch-downloader/sessions", "List scoped site session statuses and barrier states"],
-            ["POST /api/ext/batch-downloader/sessions", "Store a scoped site session (cookies + User-Agent) pushed by cove-downloader-helper"],
-            ["DELETE /api/ext/batch-downloader/sessions/{siteKey}", "Clear a stored scoped site session"]
+            ["GET /api/ext/batch-downloader/info", "system.read", "Version, features, enum values, capabilities, and caller permissions"],
+            ["POST /api/ext/batch-downloader/match", "system.read", "Extract and match URLs concurrently against installed downloaders & x-archive"],
+            ["GET /api/ext/batch-downloader/queue", "system.read", "Queue state with ?status, ?since, ?mine, ?page, ?pageSize and ETag / 304"],
+            ["GET /api/ext/batch-downloader/queue/changes", "system.read", "Incremental queue items updated after ?since with ETag / 304"],
+            ["POST /api/ext/batch-downloader/queue", "jobs.run", "Append URLs or pre-inspected items to the persistent download queue"],
+            ["POST /api/ext/batch-downloader/queue/pause", "jobs.run", "Pause queue processing and return the active item to Pending"],
+            ["POST /api/ext/batch-downloader/queue/resume", "jobs.run", "Resume processing Pending items in the queue"],
+            ["POST /api/ext/batch-downloader/queue/finish-after-current", "jobs.run", "Toggle finish-after-current-job drain mode"],
+            ["POST /api/ext/batch-downloader/queue/skip-current", "jobs.run", "Skip the currently running download and advance"],
+            ["POST /api/ext/batch-downloader/queue/skip/{itemId}", "jobs.run", "Skip a specific item (404 if unknown)"],
+            ["POST /api/ext/batch-downloader/queue/retry/{itemId}", "jobs.run", "Retry a specific failed or skipped item (404 if unknown)"],
+            ["POST /api/ext/batch-downloader/queue/retry-failed", "jobs.run", "Re-queue all failed and skipped items"],
+            ["DELETE /api/ext/batch-downloader/queue/{itemId}", "jobs.run", "Remove a single item from the queue (404 if unknown)"],
+            ["POST /api/ext/batch-downloader/queue/clear", "jobs.run", "Clear finished (or all) items from the queue"],
+            ["GET /api/ext/batch-downloader/saved", "system.read", "Filter, sort, and paginate Save for Later links + facets"],
+            ["POST /api/ext/batch-downloader/saved", "jobs.run", "Save supported, companion, or unsupported links with best-effort metadata"],
+            ["PATCH /api/ext/batch-downloader/saved/{id}", "jobs.run", "Edit saved link metadata, custom tags, notes, priority, status, or Cove IDs"],
+            ["DELETE /api/ext/batch-downloader/saved/{id}", "jobs.run", "Delete a saved link (404 if unknown)"],
+            ["POST /api/ext/batch-downloader/saved/bulk", "jobs.run", "Bulk archive, unarchive, delete, addTag, removeTag, or setPriority"],
+            ["POST /api/ext/batch-downloader/saved/enqueue", "jobs.run", "Re-add saved links to the download queue or x-archive (marks Queued)"],
+            ["POST /api/ext/batch-downloader/saved/recheck", "jobs.run", "Re-check downloader, scraper, and companion support for saved links"],
+            ["GET /api/ext/batch-downloader/saved/export", "system.read", "Export saved links as JSON (?format=json) or URL list (?format=txt)"],
+            ["GET /api/ext/batch-downloader/access/capabilities", "system.read", "Return access/session v2 capabilities"],
+            ["GET /api/ext/batch-downloader/sessions/v2", "system.read", "List redacted v2 site session statuses"],
+            ["POST /api/ext/batch-downloader/sessions/v2", "system.settings", "Push encrypted v2 site session (64 KiB cap -> 413)"],
+            ["POST /api/ext/batch-downloader/sessions/v2/import-netscape", "system.settings", "Import Netscape cookies.txt into encrypted v2 session vault"],
+            ["POST /api/ext/batch-downloader/sessions/v2/{siteKey}/test", "system.settings", "Run controlled session probe for a site"],
+            ["DELETE /api/ext/batch-downloader/sessions/v2/{siteKey}", "system.settings", "Delete v2 site session (204 No Content, 404 if missing)"],
+            ["GET /api/ext/batch-downloader/sessions", "system.read", "List v1 redacted site session statuses"],
+            ["POST /api/ext/batch-downloader/sessions", "system.settings", "Push v1 scoped site session (CSRF + permission protected)"],
+            ["DELETE /api/ext/batch-downloader/sessions/{siteKey}", "system.settings", "Delete v1 site session (404 if missing)"],
+            ["GET /api/ext/batch-downloader/metadata-repairs", "system.read", "List pending/completed post-import metadata repair jobs"]
           ]
         }
       ]

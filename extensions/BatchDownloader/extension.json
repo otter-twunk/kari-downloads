@@ -1,7 +1,7 @@
 {
   "id": "karinauts.tools.batch-downloader",
   "name": "Batch URL Downloader",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Paste URLs to inspect, tag, save for later, and manage in a persistent download queue with live Skip, Pause, Resume, and Finish After Current Job controls.",
   "author": "Karinauts",
   "url": "https://github.com/kari/kari-downloads",
@@ -22,5 +22,19 @@
       "*"
     ]
   },
+  "settings": [
+    {
+      "name": "maxFinishedQueueItems",
+      "displayName": "Max Finished Queue Items",
+      "type": "NUMBER",
+      "description": "Maximum number of completed, skipped, or failed queue items retained in history (default: 500)."
+    },
+    {
+      "name": "finishedQueueRetentionDays",
+      "displayName": "Finished Queue Retention (Days)",
+      "type": "NUMBER",
+      "description": "Automatically prune finished queue items older than this many days (default: 30)."
+    }
+  ],
   "dependencies": {}
 }

@@ -18,7 +18,61 @@ namespace BatchDownloader;
 
 internal static class AccessApiPolicy
 {
-    public static IResult? EnsureAuthorized(HttpContext http, bool isMutation)
+    public const string ReadPermission = "system.read";
+    public const string QueueMutationPermission = "jobs.run";
+    public const string SessionMutationPermission = "system.settings";
+
+    public static bool HasPermission(CovePrincipal? principal, string permission)
+    {
+        if (principal == null)
+            return false;
+        if (principal.Kind == PrincipalKind.System)
+            return true;
+        if (principal.Permissions != null &&
+            (principal.Permissions.Contains("*") || principal.Permissions.Contains(permission)))
+            return true;
+        if (principal.Roles != null &&
+            (principal.Roles.Contains("Owner") || principal.Roles.Contains("Admin")))
+            return true;
+        return false;
+    }
+
+    public static string? ResolveActor(HttpContext http)
+    {
+        var principal = http.RequestServices?.GetService<ICurrentPrincipalAccessor>()?.Current;
+        if (principal != null)
+        {
+            if (!string.IsNullOrWhiteSpace(principal.Username))
+                return principal.Username.Trim();
+            if (principal.UserId.HasValue)
+                return $"user:{principal.UserId.Value}";
+            if (principal.Kind == PrincipalKind.System)
+                return "system";
+        }
+
+        var name = http.User?.Identity?.Name;
+        return string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+    }
+
+    public static bool MatchesIfNoneMatch(HttpContext http, string etag)
+    {
+        if (string.IsNullOrWhiteSpace(etag))
+            return false;
+        if (!http.Request.Headers.TryGetValue("If-None-Match", out var rawValues))
+            return false;
+        foreach (var raw in rawValues)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (part == "*" || string.Equals(part, etag, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    public static IResult? EnsureAuthorized(HttpContext http, bool isMutation, string? requiredPermission = null)
     {
         var principalAccessor = http.RequestServices?.GetService<ICurrentPrincipalAccessor>();
         var covePrincipal = principalAccessor?.Current;
@@ -31,6 +85,9 @@ internal static class AccessApiPolicy
 
         if (!isCoveAuthenticated && !isAspNetAuthenticated)
             return Results.Json(new { code = "AUTHENTICATION_REQUIRED" }, statusCode: StatusCodes.Status401Unauthorized);
+
+        if (!string.IsNullOrWhiteSpace(requiredPermission) && covePrincipal != null && !HasPermission(covePrincipal, requiredPermission))
+            return Results.Json(new { code = "PERMISSION_DENIED", requiredPermission }, statusCode: StatusCodes.Status403Forbidden);
 
         if (isMutation)
         {
@@ -76,6 +133,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         _queueService = new BatchDownloadQueueService(_loopbackClient);
         _savedLinks = new SavedLinksService(null, _loopbackClient);
         _queueService.AttachSavedLinks(_savedLinks);
+        _queueService.AttachSessionVault(_sessionVault);
         _bridgeHub = new KariDownloadsBridgeHub(
             sessionLookup: (siteKey, ct) => _sessionVault.GetForBridgeAsync(siteKey, ct),
             barrierReporter: (report, ct) => _sessionVault.ReportBarrierAsync(report, ct),
@@ -98,6 +156,13 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
+        if (context.Configuration != null)
+        {
+            var maxItems = int.TryParse(context.Configuration["maxFinishedQueueItems"], out var mi) ? mi : 500;
+            var retDays = int.TryParse(context.Configuration["finishedQueueRetentionDays"], out var rd) ? rd : 30;
+            _queueService.ConfigureRetention(maxItems, retDays);
+        }
+
         services.AddSingleton(_queueService);
         services.AddSingleton(_sessionVault);
         services.AddSingleton(_savedLinks);
@@ -147,11 +212,68 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         var group = endpoints.MapGroup("/api/ext/batch-downloader")
             .WithTags("Batch Downloader");
 
+        group.MapGet("/info", (HttpContext http) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
+            var principal = http.RequestServices?.GetService<ICurrentPrincipalAccessor>()?.Current;
+            var hasFallbackUser = principal == null && http.User?.Identity?.IsAuthenticated == true;
+            var canRead = hasFallbackUser || AccessApiPolicy.HasPermission(principal, AccessApiPolicy.ReadPermission);
+            var canQueue = hasFallbackUser || AccessApiPolicy.HasPermission(principal, AccessApiPolicy.QueueMutationPermission);
+            var canManageSessions = hasFallbackUser || AccessApiPolicy.HasPermission(principal, AccessApiPolicy.SessionMutationPermission);
+
+            return Results.Ok(new
+            {
+                id = Id,
+                version = Version,
+                features = new[]
+                {
+                    "queue",
+                    "queue-polling-etag",
+                    "queue-changes",
+                    "queue-filtering",
+                    "queue-retention",
+                    "saved-links",
+                    "x-archive-companion",
+                    "sessions-v2",
+                    "metadata-repairs",
+                },
+                enums = new
+                {
+                    runnerStatus = new[] { "Idle", "Running", "Paused", "WaitingForAccess" },
+                    itemStatus = new[] { "Pending", "Running", "Completed", "Skipped", "Failed" },
+                    stage = new[] { "Pending", "WaitingForAccess", "Downloading", "Completed", "ForwardedToCompanion", "Failed", "Skipped" },
+                    savedStatus = new[] { "Saved", "Queued", "Forwarded", "Downloaded", "Archived" },
+                    savedSupport = new[] { "Supported", "Unsupported", "Unknown" },
+                    entity = new[] { "Video", "Gallery", "Image", "Audio" },
+                },
+                capabilities = new
+                {
+                    autoApplyMetadataEntities = new[] { "Video" },
+                    progressScale = "0-100",
+                },
+                permissions = new
+                {
+                    canRead,
+                    canQueue,
+                    canManageSaved = canQueue,
+                    canManageSessions,
+                },
+            });
+        })
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
+        .WithSummary("Get extension version, advertised features, enums, and caller permissions");
+
         group.MapPost("/match", async (
+            HttpContext http,
             BatchMatchApiRequest request,
             IDownloaderService downloaderService,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
             var urls = ExtractUrls(request.RawText, request.Urls);
             var results = new object[urls.Count];
             using var semaphore = new SemaphoreSlim(4, 4);
@@ -192,26 +314,70 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
             return Results.Ok(new { count = results.Length, matches = results });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Inspect URLs against installed Cove downloaders")
         .WithDescription("Extracts HTTP/HTTPS URLs from rawText or urls and matches each URL against registered IDownloaderProvider extensions concurrently.");
 
-        group.MapGet("/queue", async (CancellationToken ct) =>
+        group.MapGet("/queue", async (
+            HttpContext http,
+            [FromQuery] string? status,
+            [FromQuery] DateTimeOffset? since,
+            [FromQuery] bool? mine,
+            [FromQuery] int? page,
+            [FromQuery] int? pageSize,
+            CancellationToken ct) =>
         {
-            var state = await _queueService.GetStateAsync(ct);
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
+            var hasQuery = !string.IsNullOrWhiteSpace(status) || since.HasValue || mine == true || page.HasValue || pageSize.HasValue;
+            var query = hasQuery
+                ? new BatchQueueQuery(status, since, mine == true, AccessApiPolicy.ResolveActor(http), page, pageSize)
+                : null;
+
+            var state = await _queueService.GetStateAsync(query, ct);
+            http.Response.Headers.ETag = state.ETag;
+            if (AccessApiPolicy.MatchesIfNoneMatch(http, state.ETag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Get persistent batch download queue state")
-        .WithDescription("Returns the persistent download queue status, finishAfterCurrent flag, counters, and all queued items.");
+        .WithDescription("Returns the persistent download queue status, counters, and items. Supports status, since, mine, page, pageSize filters and ETag / If-None-Match 304 responses.");
+
+        group.MapGet("/queue/changes", async (
+            HttpContext http,
+            [FromQuery] DateTimeOffset? since,
+            [FromQuery] bool? mine,
+            CancellationToken ct) =>
+        {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
+            var actor = mine == true ? AccessApiPolicy.ResolveActor(http) : null;
+            var changes = await _queueService.GetChangesAsync(since, actor, ct);
+            http.Response.Headers.ETag = changes.ETag;
+            if (AccessApiPolicy.MatchesIfNoneMatch(http, changes.ETag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
+            return Results.Ok(changes);
+        })
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
+        .WithSummary("Get incremental queue changes since a timestamp")
+        .WithDescription("Returns queue summary counters plus only items updated after the given ISO-8601 since timestamp. Supports ETag / If-None-Match 304 responses.");
 
         group.MapPost("/queue", async (
+            HttpContext http,
             BatchQueueApiRequest request,
             IDownloaderService downloaderService,
             IExtensionServiceScopeFactory scopeFactory,
             IJobService jobService,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var hasUrls = !string.IsNullOrWhiteSpace(request.RawText)
                 || (request.Urls is { Count: > 0 })
                 || (request.Items is { Count: > 0 });
@@ -226,117 +392,156 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 downloaderService,
                 scopeFactory,
                 jobService,
-                ct);
+                ct,
+                addedBy: AccessApiPolicy.ResolveActor(http));
 
             return Results.Accepted(value: new
             {
                 jobId = result.JobId,
                 queuedCount = result.QueuedCount,
                 skippedCount = result.SkippedCount,
-                queued = result.Queued.Select(q => new { q.Id, q.Url, entity = q.Entity, q.Label, q.EntityId }),
+                queued = result.Queued.Select(q => new { q.Id, q.Url, entity = q.Entity, q.Label, q.EntityId, q.AddedBy }),
                 skipped = result.Skipped,
                 queue = result.Queue
             });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Add URLs to the persistent batch download queue")
         .WithDescription("Matches URLs concurrently, appends them to the persistent download queue, and starts or continues background processing.");
 
-        group.MapPost("/queue/pause", async (CancellationToken ct) =>
+        group.MapPost("/queue/pause", async (HttpContext http, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var state = await _queueService.PauseAsync(ct);
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Pause the persistent download queue")
         .WithDescription("Pauses queue processing immediately and returns any interrupted download back to Pending so it can be resumed.");
 
         group.MapPost("/queue/resume", async (
+            HttpContext http,
             IExtensionServiceScopeFactory scopeFactory,
             IJobService jobService,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var state = await _queueService.ResumeAsync(scopeFactory, jobService, ct);
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Resume or start the persistent download queue")
         .WithDescription("Resumes processing Pending items in the persistent download queue.");
 
         group.MapPost("/queue/finish-after-current", async (
+            HttpContext http,
             [FromBody] BatchFinishAfterCurrentRequest? request,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var state = await _queueService.SetFinishAfterCurrentAsync(request?.Enabled, ct);
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Toggle finish after current job")
         .WithDescription("Configures the download queue to finish the currently active download and then pause before starting the next item.");
 
-        group.MapPost("/queue/skip/{itemId}", async (string itemId, CancellationToken ct) =>
+        group.MapPost("/queue/skip/{itemId}", async (HttpContext http, string itemId, CancellationToken ct) =>
         {
-            var state = await _queueService.SkipItemAsync(itemId, ct);
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var (found, state) = await _queueService.TrySkipItemAsync(itemId, ct);
+            if (!found)
+                return Results.NotFound(new { code = "QUEUE_ITEM_NOT_FOUND", error = $"Queue item '{itemId}' was not found." });
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Skip a specific item in the download queue")
         .WithDescription("Skips a pending or currently downloading item and advances the queue to the next pending item.");
 
-        group.MapPost("/queue/skip-current", async (CancellationToken ct) =>
+        group.MapPost("/queue/skip-current", async (HttpContext http, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var state = await _queueService.SkipCurrentAsync(ct);
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Skip the currently active download job")
         .WithDescription("Cancels the currently running download item, marks it as Skipped, and advances immediately to the next pending item.");
 
         group.MapPost("/queue/retry/{itemId}", async (
+            HttpContext http,
             string itemId,
             IExtensionServiceScopeFactory scopeFactory,
             IJobService jobService,
             CancellationToken ct) =>
         {
-            var state = await _queueService.RetryFailedOrSkippedAsync(itemId, true, scopeFactory, jobService, ct);
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var (found, state) = await _queueService.TryRetryFailedOrSkippedAsync(itemId, true, scopeFactory, jobService, ct);
+            if (!found)
+                return Results.NotFound(new { code = "QUEUE_ITEM_NOT_FOUND", error = $"Queue item '{itemId}' was not found." });
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Retry a failed or skipped item in the download queue")
         .WithDescription("Resets a failed or skipped item to Pending and starts queue processing.");
 
         group.MapPost("/queue/retry-failed", async (
+            HttpContext http,
             IExtensionServiceScopeFactory scopeFactory,
             IJobService jobService,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var state = await _queueService.RetryFailedOrSkippedAsync(null, true, scopeFactory, jobService, ct);
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Retry all failed and skipped items in the download queue")
         .WithDescription("Resets all Failed and Skipped items to Pending and starts queue processing.");
 
-        group.MapDelete("/queue/{itemId}", async (string itemId, CancellationToken ct) =>
+        group.MapDelete("/queue/{itemId}", async (HttpContext http, string itemId, CancellationToken ct) =>
         {
-            var state = await _queueService.RemoveItemAsync(itemId, ct);
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var (found, state) = await _queueService.TryRemoveItemAsync(itemId, ct);
+            if (!found)
+                return Results.NotFound(new { code = "QUEUE_ITEM_NOT_FOUND", error = $"Queue item '{itemId}' was not found." });
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Remove an item from the persistent download queue")
         .WithDescription("Removes the specified item from the persistent download queue (cancelling it if currently running).");
 
-        group.MapPost("/queue/clear", async ([FromQuery] bool? onlyFinished, CancellationToken ct) =>
+        group.MapPost("/queue/clear", async (HttpContext http, [FromQuery] bool? onlyFinished, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var state = await _queueService.ClearAsync(onlyFinished ?? true, ct);
             return Results.Ok(state);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Clear finished or all items from the download queue")
         .WithDescription("Removes completed, skipped, and failed items (or all items when onlyFinished=false) from the persistent download queue.");
 
         // --- Persistent Save for Later endpoints ---
         group.MapGet("/saved", async (
+            HttpContext http,
             [FromQuery] string? q,
             [FromQuery] string? status,
             [FromQuery] string? support,
@@ -350,6 +555,9 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             [FromQuery] int? pageSize,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
             var result = await _savedLinks.QueryAsync(new SavedLinksQuery
             {
                 Q = q,
@@ -366,7 +574,7 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             }, ct);
             return Results.Ok(result);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Query persistent Save for Later links")
         .WithDescription("Returns filtered, sorted, paginated Save for Later items along with status, support, domain, and tag facets.");
 
@@ -376,51 +584,80 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             HttpContext http,
             CancellationToken ct) =>
         {
-            var result = await _savedLinks.AddAsync(request, downloaderService, http.RequestServices, ct);
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var result = await _savedLinks.AddAsync(
+                request,
+                downloaderService,
+                http.RequestServices,
+                ct,
+                addedBy: AccessApiPolicy.ResolveActor(http));
             return Results.Ok(result);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Save one or more links for later")
         .WithDescription("Persists supported or unsupported HTTP/HTTPS links with automatic downloader/scraper/companion detection and best-effort page metadata.");
 
         group.MapPatch("/saved/{id}", async (
+            HttpContext http,
             string id,
             [FromBody] SavedLinkUpdateRequest request,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var updated = await _savedLinks.UpdateAsync(id, request, ct);
-            return updated != null ? Results.Ok(updated) : Results.NotFound(new { error = "Saved link not found." });
+            return updated != null ? Results.Ok(updated) : Results.NotFound(new { code = "SAVED_LINK_NOT_FOUND", error = "Saved link not found." });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Update a saved link's metadata, tags, notes, or status");
 
-        group.MapDelete("/saved/{id}", async (string id, CancellationToken ct) =>
+        group.MapDelete("/saved/{id}", async (HttpContext http, string id, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var removed = await _savedLinks.DeleteAsync(id, ct);
-            return removed ? Results.Ok(new { removed = true, id }) : Results.NotFound(new { error = "Saved link not found." });
+            return removed ? Results.Ok(new { removed = true, id }) : Results.NotFound(new { code = "SAVED_LINK_NOT_FOUND", error = "Saved link not found." });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Delete a saved link");
 
-        group.MapPost("/saved/bulk", async ([FromBody] SavedLinksBulkRequest request, CancellationToken ct) =>
+        group.MapPost("/saved/bulk", async (HttpContext http, [FromBody] SavedLinksBulkRequest request, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var affected = await _savedLinks.BulkAsync(request, ct);
             return Results.Ok(new { affected });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Perform a bulk action on saved links (archive, unarchive, delete, addTag, removeTag, setPriority)");
 
         group.MapPost("/saved/enqueue", async (
+            HttpContext http,
             [FromBody] SavedLinksEnqueueRequest request,
             IDownloaderService downloaderService,
             IExtensionServiceScopeFactory scopeFactory,
             IJobService jobService,
             CancellationToken ct) =>
         {
-            var result = await _savedLinks.EnqueueAsync(request, _queueService, downloaderService, scopeFactory, jobService, ct);
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
+            var result = await _savedLinks.EnqueueAsync(
+                request,
+                _queueService,
+                downloaderService,
+                scopeFactory,
+                jobService,
+                ct,
+                addedBy: AccessApiPolicy.ResolveActor(http));
             return Results.Accepted(value: result);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Re-add saved links to the persistent download queue or x-archive companion");
 
         group.MapPost("/saved/recheck", async (
@@ -429,6 +666,9 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             HttpContext http,
             CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.QueueMutationPermission) is { } denied)
+                return denied;
+
             var result = await _savedLinks.RecheckAsync(
                 request ?? new SavedLinksRecheckRequest(),
                 downloaderService,
@@ -436,49 +676,61 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 ct);
             return Results.Ok(result);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.QueueMutationPermission)
         .WithSummary("Re-check downloader, scraper, and companion support for saved links");
 
-        group.MapGet("/saved/export", async ([FromQuery] string? format, CancellationToken ct) =>
+        group.MapGet("/saved/export", async (HttpContext http, [FromQuery] string? format, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
             var (contentType, fileName, content) = await _savedLinks.ExportAsync(format, ct);
             return Results.File(Encoding.UTF8.GetBytes(content), contentType, fileName);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Export Save for Later links as JSON or plain-text URLs");
 
-        group.MapGet("/sessions", async (CancellationToken ct) =>
+        group.MapGet("/sessions", async (HttpContext http, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
+                return denied;
+
             var sessions = await _sessionVault.ListRedactedAsync(ct);
             return Results.Ok(new { sessions });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("List pushed site sessions (redacted)")
         .WithDescription("Returns redacted metadata for pushed site sessions (cookie names, count, User-Agent, expiry, and barrier status; never raw cookie values).");
 
-        group.MapPost("/sessions", async ([FromBody] PushSiteSessionRequest request, CancellationToken ct) =>
+        group.MapPost("/sessions", async (HttpContext http, [FromBody] PushSiteSessionRequest request, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.SessionMutationPermission) is { } denied)
+                return denied;
+
             var (ok, error, session) = await _sessionVault.PushAsync(request, ct);
             if (!ok)
                 return Results.BadRequest(new { error });
             return Results.Ok(session);
         })
-        .AllowWithoutCovePermission()
-        .WithSummary("Push scoped site session cookies and User-Agent")
+        .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
+        .WithSummary("Push scoped site session cookies and User-Agent (v1)")
         .WithDescription("Validates and stores allowlisted functional session/consent cookies and matching browser User-Agent for a supported downloader site.");
 
-        group.MapDelete("/sessions/{siteKey}", async (string siteKey, CancellationToken ct) =>
+        group.MapDelete("/sessions/{siteKey}", async (HttpContext http, string siteKey, CancellationToken ct) =>
         {
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.SessionMutationPermission) is { } denied)
+                return denied;
+
             var removed = await _sessionVault.DeleteAsync(siteKey, ct);
-            return removed ? Results.Ok(new { removed = true, siteKey }) : Results.NotFound(new { error = "Session not found." });
+            return removed ? Results.Ok(new { removed = true, siteKey }) : Results.NotFound(new { code = "SESSION_NOT_FOUND", error = "Session not found." });
         })
-        .AllowWithoutCovePermission()
-        .WithSummary("Delete a pushed site session")
+        .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
+        .WithSummary("Delete a pushed site session (v1)")
         .WithDescription("Removes a stored site session from the extension session vault.");
 
         group.MapGet("/access/capabilities", (HttpContext http) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
                 return denied;
 
             return Results.Ok(new
@@ -496,23 +748,23 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 storeState = _sessionVault.StoreState
             });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("Get access/session v2 capabilities");
 
         group.MapGet("/sessions/v2", async (HttpContext http, CancellationToken ct) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
                 return denied;
 
             var sessions = await _sessionVault.ListStatusV2Async(ct);
             return Results.Ok(new { storeState = _sessionVault.StoreState, sessions });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("List v2 redacted site session statuses");
 
         group.MapPost("/sessions/v2", async (HttpContext http, CancellationToken ct) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.SessionMutationPermission) is { } denied)
                 return denied;
 
             const int MaxBodyBytes = 64 * 1024;
@@ -550,12 +802,12 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
             return Results.Ok(status);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
         .WithSummary("Push scoped v2 site session");
 
         group.MapPost("/sessions/v2/import-netscape", async (HttpContext http, CancellationToken ct) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.SessionMutationPermission) is { } denied)
                 return denied;
 
             const int MaxBodyBytes = 80 * 1024;
@@ -593,12 +845,12 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
 
             return Results.Ok(result);
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
         .WithSummary("Import Netscape cookies.txt into encrypted v2 session vault");
 
         group.MapPost("/sessions/v2/{siteKey}/test", async (HttpContext http, string siteKey, CancellationToken ct) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.SessionMutationPermission) is { } denied)
                 return denied;
 
             var policy = SitePolicyRegistry.TryGetBySiteKey(siteKey);
@@ -646,29 +898,31 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 .FirstOrDefault(s => string.Equals(s.SiteKey, policy.SiteKey, StringComparison.OrdinalIgnoreCase));
             return updated != null ? Results.Ok(updated) : Results.NotFound(new { code = "SESSION_NOT_FOUND" });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
         .WithSummary("Run one controlled probe to validate a pushed site session");
 
         group.MapDelete("/sessions/v2/{siteKey}", async (HttpContext http, string siteKey, CancellationToken ct) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: true, AccessApiPolicy.SessionMutationPermission) is { } denied)
                 return denied;
 
-            _ = await _sessionVault.DeleteAsync(siteKey, ct);
-            return Results.NoContent();
+            var removed = await _sessionVault.DeleteAsync(siteKey, ct);
+            return removed
+                ? Results.NoContent()
+                : Results.NotFound(new { code = "SESSION_NOT_FOUND", error = $"No stored session for '{siteKey}'." });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
         .WithSummary("Delete a v2 pushed site session");
 
         group.MapGet("/metadata-repairs", async (HttpContext http, CancellationToken ct) =>
         {
-            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false) is { } denied)
+            if (AccessApiPolicy.EnsureAuthorized(http, isMutation: false, AccessApiPolicy.ReadPermission) is { } denied)
                 return denied;
 
             var jobs = await _queueService.RepairQueue.ListAsync(ct);
             return Results.Ok(new { jobs });
         })
-        .AllowWithoutCovePermission()
+        .RequireCovePermission(AccessApiPolicy.ReadPermission)
         .WithSummary("List pending/completed post-import metadata repair jobs");
     }
 

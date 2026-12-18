@@ -68,6 +68,7 @@ export function QueueTab({
       : 0;
   const isQueueRunning = queueState.runnerStatus === "Running";
   const isQueuePaused = queueState.runnerStatus === "Paused";
+  const isQueueWaiting = queueState.runnerStatus === "WaitingForAccess";
 
   const forwardedCount = useMemo(
     () => queueState.items.filter((i) => i.stage === "ForwardedToCompanion").length,
@@ -137,7 +138,7 @@ export function QueueTab({
           <div className="flex items-center gap-2.5">
             {isQueueRunning ? (
               <Loader2 className="w-5 h-5 animate-spin text-accent" />
-            ) : isQueuePaused ? (
+            ) : isQueuePaused || isQueueWaiting ? (
               <Pause className="w-5 h-5 text-amber-400" />
             ) : (
               <CheckCircle2 className="w-5 h-5 text-emerald-400" />
@@ -155,6 +156,11 @@ export function QueueTab({
                     Paused
                   </span>
                 )}
+                {isQueueWaiting && (
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-semibold">
+                    Waiting for Site Cooldown / Access
+                  </span>
+                )}
                 {isQueueRunning && queueState.finishAfterCurrent && (
                   <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-semibold">
                     Finishing after current job...
@@ -166,6 +172,8 @@ export function QueueTab({
                   ? queueState.finishAfterCurrent
                     ? "Completing active download, then pausing automatically"
                     : `${queueState.runningCount} downloading • ${queueState.pendingCount} pending in queue`
+                  : isQueueWaiting
+                  ? `Waiting for site cooldown / access barrier (${queueState.pendingCount} pending — will auto-resume when ready)`
                   : isQueuePaused
                   ? `Queue paused with ${queueState.pendingCount} pending item(s)`
                   : queueState.pendingCount > 0
@@ -368,6 +376,13 @@ export function QueueTab({
                       >
                         <AlertCircle className="w-3 h-3" />
                         Failed
+                      </span>
+                    ) : qItem.stage === "WaitingForAccess" ? (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold"
+                        title={qItem.statusMessage || "Waiting for site cooldown / access"}
+                      >
+                        Waiting ({qItem.accessCode || "Cooldown"})
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface text-muted border border-border">

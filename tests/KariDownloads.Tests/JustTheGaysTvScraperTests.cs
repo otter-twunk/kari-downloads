@@ -407,4 +407,138 @@ public sealed class JustTheGaysTvScraperTests
         Assert.Equal(["Alex Kof", "JJ Knight"], first.PerformerNames);
         Assert.Equal(["Anal", "Bareback", "Muscle"], first.TagNames);
     }
+
+    [Fact]
+    public async Task SearchVideosAsync_SvelteOnly_CapsRanksFiltersUnknownResolvesCdnAndPreCaches()
+    {
+        const string query = "Jock bodybuilder shows off and jerks off";
+        const string searchUrl = "https://justthegays.tv/search?q=Jock%20bodybuilder%20shows%20off%20and%20jerks%20off";
+        var svelteItems = new List<string>();
+        for (var i = 1; i <= 14; i++)
+        {
+            var perf = i == 1 ? "\"unknown\",\"Valid Performer\"" : "\"unknown\"";
+            svelteItems.Add(
+                $"{{id:\"id-{i}\",slug:\"unrelated-video-{i}-abc{i:00}\",title:\"Unrelated Video {i}\",jtg_title:\"Unrelated Video {i}\",thumbnail:\"2026/06/unrelated-{i}.avif\",upload_date:\"2026-06-01T00:00:00Z\",category_names:[\"Solo\"],performer_names:[{perf}]}}");
+        }
+        svelteItems.Add(
+            "{id:\"id-match\",slug:\"jock-bodybuilder-shows-off-and-jerks-off-desae\",title:\"Jock bodybuilder shows off and jerks off\",jtg_title:\"Jock bodybuilder shows off and jerks off\",thumbnail:\"2026/06/jock-desae.avif\",upload_date:\"2026-06-21T05:55:08.56Z\",category_names:[\"Compilation\",\"Muscle\"],performer_names:[\"unknown\",\"Marco Rios\"]}");
+
+        var searchHtml = $"""
+            <!doctype html>
+            <html>
+            <body>
+                <img src="https://cdn.gff.network/019e29e2-b76a-7285-88b5-d929640e5166/thumbnails/2026/06/jock-desae-card.jpg" />
+                <script>
+                    videos:[{string.Join(",", svelteItems)}],currentPage:1
+                </script>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(searchUrl, searchHtml);
+
+        var extension = new JustTheGaysTvScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var results = await extension.SearchVideosAsync(
+            new ScraperRequest<string>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                query,
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.Equal(JustTheGaysTvScraperExtension.MaxSearchResults, results.Count);
+        var best = results[0];
+        Assert.Equal("Jock bodybuilder shows off and jerks off", best.Title);
+        Assert.Equal("desae", best.Code);
+        Assert.Equal("2026-06-21", best.Date);
+        Assert.Equal(["Marco Rios"], best.PerformerNames);
+        Assert.Equal(["Compilation", "Muscle"], best.TagNames);
+        Assert.Equal("https://cdn.gff.network/019e29e2-b76a-7285-88b5-d929640e5166/thumbnails/2026/06/jock-desae.jpg", best.ImageUrl);
+        Assert.All(results, r => Assert.DoesNotContain("unknown", r.PerformerNames, StringComparer.OrdinalIgnoreCase));
+
+        // EnrichNameSearchCandidatesAsync calls ScrapeVideoAsync immediately after SearchVideosAsync;
+        // verify it hits the pre-populated cache without making any extra HTTP request (video URL is not mapped).
+        var enriched = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                new VideoScrapeInput { Url = best.Urls[0] },
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.NotNull(enriched);
+        Assert.Equal(best.Title, enriched.Title);
+        Assert.Equal(best.PerformerNames, enriched.PerformerNames);
+        Assert.Equal(best.ImageUrl, enriched.ImageUrl);
+    }
+
+    [Fact]
+    public async Task SearchVideosAsync_CleansSitePrefixAndSuffixFromQuery()
+    {
+        const string expectedUrl = "https://justthegays.tv/search?q=Luke25%20deepthroats%20huge%20dildo";
+        const string searchHtml = """
+            <!doctype html>
+            <html><body>
+            <script>
+                videos:[{id:"1",slug:"luke25-deepthroats-huge-dildo-abc12",title:"Luke25 deepthroats huge dildo",jtg_title:"Luke25 deepthroats huge dildo",thumbnail:"2026/06/luke.avif",upload_date:"2026-06-10T00:00:00Z",category_names:["Oral"],performer_names:["Luke25"]}],currentPage:1
+            </script>
+            </body></html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(expectedUrl, searchHtml);
+
+        var extension = new JustTheGaysTvScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var results = await extension.SearchVideosAsync(
+            new ScraperRequest<string>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                "justthegays.tv — Luke25 deepthroats huge dildo - gay porn, OnlyFans & nude videos | JustTheGays",
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.Single(results);
+        Assert.Equal("Luke25 deepthroats huge dildo", results[0].Title);
+    }
+
+    [Fact]
+    public async Task ScrapeVideoAsync_StripsExpandedBoilerplateDescriptions()
+    {
+        const string pageUrl = "https://justthegays.tv/video/jock-bodybuilder-desae";
+        const string html = """
+            <!doctype html>
+            <html>
+            <head>
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@type": "VideoObject",
+                  "name": "Jock bodybuilder",
+                  "description": "Make a mess while watching sexy gay studs in the hot new video \"Jock bodybuilder\". This video has plenty of incredible Compilation and Muscle action that will get you excited. Find it here on JustTheGays - justthegays.tv",
+                  "uploadDate": "2026-06-21T05:55:08.560Z"
+                }
+                </script>
+            </head>
+            <body></body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html);
+
+        var extension = new JustTheGaysTvScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var parsed = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                new VideoScrapeInput { Url = pageUrl },
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.NotNull(parsed);
+        Assert.Null(parsed.Details);
+    }
 }

@@ -985,6 +985,34 @@ public sealed class BatchSessionVaultService
         }
     }
 
+    internal async Task<(string Code, DateTimeOffset? RetryAt)?> TryGetActiveBarrierAsync(
+        string hostOrSiteKey,
+        DateTimeOffset now,
+        CancellationToken ct = default)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(hostOrSiteKey);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return null;
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            if (_sessions.TryGetValue(normalized, out var session) &&
+                !string.IsNullOrWhiteSpace(session.BarrierState) &&
+                !string.Equals(session.BarrierState, "READY", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!session.BarrierRetryAt.HasValue || session.BarrierRetryAt.Value > now)
+                    return (session.BarrierState, session.BarrierRetryAt);
+            }
+            return null;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
     internal async Task ReportBarrierAsync(BridgedBarrierReport report, CancellationToken ct)
     {
         var normalized = KariDownloadsBridge.NormalizeSiteKey(report.SiteKey);

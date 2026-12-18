@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 
 namespace BatchDownloader;
 
@@ -23,6 +24,7 @@ public sealed record XStatusInfo(
 public sealed class LinkMetadataFetcher : IDisposable
 {
     private const int MaxResponseBytes = 512 * 1024; // 512 KB cap
+    private const int MaxRedirects = 5;
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(5);
 
     private static readonly Regex XStatusPathRegex = new(
@@ -48,25 +50,22 @@ public sealed class LinkMetadataFetcher : IDisposable
     };
 
     private readonly HttpClient _http;
-    private readonly bool _skipDnsCheck;
 
     public LinkMetadataFetcher()
-        : this(new HttpClientHandler
-        {
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 5,
-            AutomaticDecompression = DecompressionMethods.All,
-        }, skipDnsCheck: false)
     {
+        // Reuses UrlPolicy's SocketsHttpHandler with AllowAutoRedirect = false and
+        // ConnectCallback that validates every resolved IP at connect time (prevents DNS rebinding).
+        _http = UrlPolicy.CreateSafeHttpClientCore();
+        _http.Timeout = DefaultTimeout;
     }
 
     internal LinkMetadataFetcher(HttpMessageHandler handler, bool skipDnsCheck = true)
     {
+        _ = skipDnsCheck;
         _http = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = DefaultTimeout,
         };
-        _skipDnsCheck = skipDnsCheck;
     }
 
     public void Dispose() => _http.Dispose();
@@ -163,97 +162,76 @@ public sealed class LinkMetadataFetcher : IDisposable
         return false;
     }
 
-    public static bool IsPrivateOrLoopbackIp(IPAddress ip)
-    {
-        if (IPAddress.IsLoopback(ip))
-            return true;
-
-        if (ip.IsIPv4MappedToIPv6)
-            ip = ip.MapToIPv4();
-
-        var bytes = ip.GetAddressBytes();
-        if (ip.AddressFamily == AddressFamily.InterNetwork && bytes.Length == 4)
-        {
-            // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10
-            if (bytes[0] == 0 || bytes[0] == 10 || bytes[0] == 127)
-                return true;
-            if (bytes[0] == 169 && bytes[1] == 254)
-                return true;
-            if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
-                return true;
-            if (bytes[0] == 192 && bytes[1] == 168)
-                return true;
-            if (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127)
-                return true;
-            return false;
-        }
-
-        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && bytes.Length == 16)
-        {
-            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast || ip.Equals(IPAddress.IPv6Any))
-                return true;
-            // fc00::/7 unique local addresses
-            if ((bytes[0] & 0xFE) == 0xFC)
-                return true;
-        }
-
-        return false;
-    }
+    public static bool IsPrivateOrLoopbackIp(IPAddress ip) => UrlPolicy.IsPrivateOrReservedIp(ip);
 
     public async Task<FetchedLinkMetadata> FetchAsync(string url, CancellationToken ct)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || IsBlockedHostOrIp(uri))
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var currentUri) || IsBlockedHostOrIp(currentUri))
             return new FetchedLinkMetadata("Blocked");
-
-        if (!_skipDnsCheck && !IPAddress.TryParse(uri.Host, out _))
-        {
-            try
-            {
-                var addresses = await Dns.GetHostAddressesAsync(uri.Host, ct);
-                if (addresses.Length == 0 || addresses.Any(IsPrivateOrLoopbackIp))
-                    return new FetchedLinkMetadata("Blocked");
-            }
-            catch
-            {
-                return new FetchedLinkMetadata("Failed");
-            }
-        }
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            req.Headers.UserAgent.ParseAdd(DownloaderUtilities.DefaultUserAgent);
-            req.Headers.Accept.ParseAdd("text/html,application/xhtml+xml;q=0.9,*/*;q=0.5");
-
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            var finalUri = resp.RequestMessage?.RequestUri ?? uri;
-            if (IsBlockedHostOrIp(finalUri))
-                return new FetchedLinkMetadata("Blocked");
-
-            var code = (int)resp.StatusCode;
-            if (code is 401 or 403 or 429 or 451)
-                return new FetchedLinkMetadata("Blocked");
-            if (!resp.IsSuccessStatusCode)
-                return new FetchedLinkMetadata("Failed");
-
-            var mediaType = resp.Content.Headers.ContentType?.MediaType;
-            if (!string.IsNullOrWhiteSpace(mediaType) &&
-                !mediaType.Contains("html", StringComparison.OrdinalIgnoreCase) &&
-                !mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase))
+            for (var hop = 0; hop <= MaxRedirects; hop++)
             {
-                return new FetchedLinkMetadata("Skipped");
+                if (IsBlockedHostOrIp(currentUri))
+                    return new FetchedLinkMetadata("Blocked");
+
+                using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                req.Headers.UserAgent.ParseAdd(DownloaderUtilities.DefaultUserAgent);
+                req.Headers.Accept.ParseAdd("text/html,application/xhtml+xml;q=0.9,*/*;q=0.5");
+
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+
+                if (UrlPolicy.IsRedirect(resp.StatusCode))
+                {
+                    if (hop == MaxRedirects)
+                        return new FetchedLinkMetadata("Failed");
+
+                    var nextUri = UrlPolicy.RedirectTarget(currentUri, resp);
+                    if (IsBlockedHostOrIp(nextUri))
+                        return new FetchedLinkMetadata("Blocked");
+
+                    currentUri = nextUri;
+                    continue;
+                }
+
+                var finalUri = resp.RequestMessage?.RequestUri ?? currentUri;
+                if (IsBlockedHostOrIp(finalUri))
+                    return new FetchedLinkMetadata("Blocked");
+
+                var code = (int)resp.StatusCode;
+                if (code is 401 or 403 or 429 or 451)
+                    return new FetchedLinkMetadata("Blocked");
+                if (!resp.IsSuccessStatusCode)
+                    return new FetchedLinkMetadata("Failed");
+
+                var mediaType = resp.Content.Headers.ContentType?.MediaType;
+                if (!string.IsNullOrWhiteSpace(mediaType) &&
+                    !mediaType.Contains("html", StringComparison.OrdinalIgnoreCase) &&
+                    !mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new FetchedLinkMetadata("Skipped");
+                }
+
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                var html = await ReadBoundedStringAsync(stream, MaxResponseBytes, ct);
+                if (string.IsNullOrWhiteSpace(html))
+                    return new FetchedLinkMetadata("Failed");
+
+                return ParseHtmlMetadata(html, finalUri);
             }
 
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-            var html = await ReadBoundedStringAsync(stream, MaxResponseBytes, ct);
-            if (string.IsNullOrWhiteSpace(html))
-                return new FetchedLinkMetadata("Failed");
-
-            return ParseHtmlMetadata(html, finalUri);
+            return new FetchedLinkMetadata("Failed");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
+        }
+        catch (InvalidOperationException ex) when (
+            ex.Message.Contains("DESTINATION_IP_NOT_ALLOWED", StringComparison.Ordinal) ||
+            ex.Message.Contains("DESTINATION_NOT_ALLOWED", StringComparison.Ordinal))
+        {
+            return new FetchedLinkMetadata("Blocked");
         }
         catch
         {

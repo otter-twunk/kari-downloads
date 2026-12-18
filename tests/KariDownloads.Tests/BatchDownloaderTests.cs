@@ -65,7 +65,7 @@ public sealed class BatchDownloaderTests
 
         Assert.Equal("karinauts.tools.batch-downloader", root.GetProperty("id").GetString());
         Assert.Equal("Batch URL Downloader", root.GetProperty("name").GetString());
-        Assert.Equal("0.1.12", root.GetProperty("version").GetString());
+        Assert.Equal("0.1.13", root.GetProperty("version").GetString());
         Assert.Equal("BatchDownloader.dll", root.GetProperty("entryDll").GetString());
         Assert.Equal("dist/bundle.js", root.GetProperty("jsBundle").GetString());
         Assert.Equal("dist/bundle.css", root.GetProperty("cssBundle").GetString());
@@ -215,6 +215,119 @@ public sealed class BatchDownloaderTests
         Assert.Equal(2, completedState.CompletedCount);
         Assert.Equal(1, completedState.SkippedCount);
         Assert.Equal(0, completedState.PendingCount);
+    }
+
+    [Fact]
+    public void AccessApiPolicy_RejectsLimitedPrincipalWith403OnMutations()
+    {
+        var readOnlyPrincipal = new Cove.Core.Auth.CovePrincipal
+        {
+            Kind = Cove.Core.Auth.PrincipalKind.User,
+            UserId = 7,
+            Username = "viewer",
+            Roles = new HashSet<string>(StringComparer.Ordinal) { "Viewer" },
+            Permissions = new HashSet<string>(StringComparer.Ordinal) { AccessApiPolicy.ReadPermission },
+        };
+
+        var services = new ServiceCollection()
+            .AddSingleton<Cove.Core.Auth.ICurrentPrincipalAccessor>(new TestPrincipalAccessor(readOnlyPrincipal))
+            .BuildServiceProvider();
+
+        var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = services };
+        ctx.Request.Host = new Microsoft.AspNetCore.Http.HostString("127.0.0.1", 5073);
+
+        // Read allowed
+        Assert.Null(AccessApiPolicy.EnsureAuthorized(ctx, isMutation: false, AccessApiPolicy.ReadPermission));
+
+        // Queue mutation denied with 403
+        var deniedQueue = AccessApiPolicy.EnsureAuthorized(ctx, isMutation: true, AccessApiPolicy.QueueMutationPermission);
+        Assert.NotNull(deniedQueue);
+        Assert.Equal(Microsoft.AspNetCore.Http.StatusCodes.Status403Forbidden, GetHttpStatusCode(deniedQueue!));
+
+        // Session mutation denied with 403
+        var deniedSession = AccessApiPolicy.EnsureAuthorized(ctx, isMutation: true, AccessApiPolicy.SessionMutationPermission);
+        Assert.NotNull(deniedSession);
+        Assert.Equal(Microsoft.AspNetCore.Http.StatusCodes.Status403Forbidden, GetHttpStatusCode(deniedSession!));
+    }
+
+    [Fact]
+    public void LoopbackCoveApiClient_ScopedPermissionsNeverContainWildcard()
+    {
+        Assert.DoesNotContain("*", LoopbackCoveApiClient.ScopedLoopbackPermissions);
+        Assert.Contains("system.read", LoopbackCoveApiClient.ScopedLoopbackPermissions);
+        Assert.Contains("videos.read", LoopbackCoveApiClient.ScopedLoopbackPermissions);
+        Assert.Contains("videos.scrape", LoopbackCoveApiClient.ScopedLoopbackPermissions);
+        Assert.Contains("jobs.run", LoopbackCoveApiClient.ScopedLoopbackPermissions);
+    }
+
+    [Fact]
+    public void ProgressNormalization_UsesSingleZeroToHundredScaleWithoutGuessing()
+    {
+        Assert.Equal(0.5, BatchDownloadQueueService.NormalizeProgressPercent(0.5));
+        Assert.Equal(1.0, BatchDownloadQueueService.NormalizeProgressPercent(1.0));
+        Assert.Equal(42.3, BatchDownloadQueueService.NormalizeProgressPercent(42.34));
+        Assert.Equal(100.0, BatchDownloadQueueService.NormalizeProgressPercent(150.0));
+        Assert.Equal(0.0, BatchDownloadQueueService.NormalizeProgressPercent(-5.0));
+        Assert.Equal(0.0, BatchDownloadQueueService.NormalizeProgressPercent(double.NaN));
+    }
+
+    [Fact]
+    public async Task QueueService_UnknownItemId_ReturnsNotFound_AndSupportsFilteringETagAndRetention()
+    {
+        var store = new InMemoryExtensionStore();
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+        queueService.ConfigureRetention(maxFinishedItems: 20, finishedRetentionDays: 30);
+
+        var downloaderService = new ControlledDownloaderService();
+
+        var (skipFound, _) = await queueService.TrySkipItemAsync("missing-id");
+        Assert.False(skipFound);
+
+        var (retryFound, _) = await queueService.TryRetryFailedOrSkippedAsync("missing-id");
+        Assert.False(retryFound);
+
+        var (removeFound, _) = await queueService.TryRemoveItemAsync("missing-id");
+        Assert.False(removeFound);
+
+        await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://example.test/a", "https://example.test/b"], AutoStart = false },
+            downloaderService, null, null, CancellationToken.None, addedBy: "kari");
+
+        await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://example.test/c"], AutoStart = false },
+            downloaderService, null, null, CancellationToken.None, addedBy: "other");
+
+        var full = await queueService.GetStateAsync();
+        Assert.False(string.IsNullOrWhiteSpace(full.ETag));
+        Assert.Equal(3, full.TotalCount);
+
+        var mine = await queueService.GetStateAsync(new BatchQueueQuery(Mine: true, Actor: "kari", Page: 1, PageSize: 1));
+        Assert.Equal(2, mine.FilteredCount);
+        Assert.Single(mine.Items);
+        Assert.Equal(2, mine.TotalPages);
+        Assert.Equal("kari", mine.Items[0].AddedBy);
+
+        var changes = await queueService.GetChangesAsync(DateTimeOffset.UtcNow.AddMinutes(-5), "kari");
+        Assert.Equal(2, changes.Changed.Count);
+        Assert.False(string.IsNullOrWhiteSpace(changes.ETag));
+
+        // ETag changes after a mutation
+        var (skippedOk, afterSkip) = await queueService.TrySkipItemAsync(full.Items[0].Id);
+        Assert.True(skippedOk);
+        Assert.NotEqual(full.ETag, afterSkip.ETag);
+    }
+
+    private static int GetHttpStatusCode(Microsoft.AspNetCore.Http.IResult result)
+    {
+        var prop = result.GetType().GetProperty("StatusCode");
+        return prop?.GetValue(result) is int code ? code : 0;
+    }
+
+    private sealed class TestPrincipalAccessor(Cove.Core.Auth.CovePrincipal current) : Cove.Core.Auth.ICurrentPrincipalAccessor
+    {
+        public Cove.Core.Auth.CovePrincipal Current { get; private set; } = current;
+        public void Set(Cove.Core.Auth.CovePrincipal? principal) => Current = principal ?? Cove.Core.Auth.CovePrincipal.Anonymous();
     }
 
     private sealed class ControlledDownloaderService : IDownloaderService

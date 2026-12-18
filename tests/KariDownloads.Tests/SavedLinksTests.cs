@@ -89,6 +89,25 @@ public sealed class SavedLinksTests
         Assert.Equal("Blocked", blockedPrivate.Status);
     }
 
+    [Theory]
+    [InlineData("http://127.0.0.1:8099/internal")]
+    [InlineData("http://10.0.0.1/router")]
+    [InlineData("http://169.254.169.254/latest/meta-data/")]
+    public async Task LinkMetadataFetcher_BlocksRedirectsToPrivateOrLoopbackAddresses(string redirectTarget)
+    {
+        var handler = new StubHttpHandler(_ =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.Redirect);
+            resp.Headers.Location = new Uri(redirectTarget);
+            return resp;
+        });
+
+        using var fetcher = new LinkMetadataFetcher(handler, skipDnsCheck: true);
+        var meta = await fetcher.FetchAsync("https://public.example/redirect", CancellationToken.None);
+
+        Assert.Equal("Blocked", meta.Status);
+    }
+
     [Fact]
     public void ParseXStatusUrl_CanonicalizesWrappersAndRejectsNonStatus()
     {

@@ -16,6 +16,12 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
     public const string VideoScraperId = "karinauts.scrapers.just-the-gays-tv.video";
     public const string PerformerScraperId = "karinauts.scrapers.just-the-gays-tv.performer";
     public const string DefaultStudioName = "JustTheGays";
+    public const int MaxSearchResults = 10;
+    private static readonly TimeSpan SearchCacheTtl = TimeSpan.FromSeconds(90);
+
+    private static readonly Regex CdnThumbBaseRegex = new(
+        @"https://cdn\.gff\.network/[a-z0-9-]+/thumbnails/",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly string[] SupportedDomains =
     [
@@ -147,13 +153,37 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
         ScraperRequest<string> request,
         CancellationToken ct)
     {
-        var query = request.Input?.Trim();
+        var query = CleanSearchQuery(request.Input);
         if (string.IsNullOrWhiteSpace(query))
             return [];
 
         var searchUrl = $"https://justthegays.tv/search?q={Uri.EscapeDataString(query)}";
         var html = await FetchHtmlWithRetryAsync(CreateHttpClient(), searchUrl, ct);
-        return ParseSearchResultsHtml(html, searchUrl);
+        var results = ParseSearchResultsHtml(html, searchUrl, query);
+
+        // Pre-populate _videoCache for search candidates that already carry structured SvelteKit/JSON-LD metadata
+        // (title + date + performers + tags + thumbnail). Cove's ScraperService.EnrichNameSearchCandidatesAsync
+        // immediately calls ScrapeVideoAsync on returned search candidates; serving them from the short-lived
+        // cache avoids dozens of redundant 2.5s-paced HTTP hits (which otherwise time out and trip the firewall).
+        var expiry = DateTime.UtcNow.Add(SearchCacheTtl);
+        foreach (var item in results)
+        {
+            var itemUrl = item.Urls.FirstOrDefault();
+            if (!IsSupportedVideoUrl(itemUrl)
+                || string.IsNullOrWhiteSpace(item.Title)
+                || string.IsNullOrWhiteSpace(item.Date))
+            {
+                continue;
+            }
+
+            var normalizedUrl = NormalizeVideoUrl(itemUrl!);
+            if (!_videoCache.TryGetValue(normalizedUrl, out var existing) || existing.Expiry <= DateTime.UtcNow)
+            {
+                _videoCache[normalizedUrl] = (item, expiry);
+            }
+        }
+
+        return results;
     }
 
     public async Task<ScrapedPerformerDto?> ScrapePerformerAsync(
@@ -382,13 +412,17 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
         };
     }
 
-    internal static IReadOnlyList<ScrapedVideoDto> ParseSearchResultsHtml(string html, string baseSearchUrl)
+    internal static IReadOnlyList<ScrapedVideoDto> ParseSearchResultsHtml(string html, string baseSearchUrl, string? query = null)
     {
         var results = new List<ScrapedVideoDto>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // Detect live CDN base (cdn.gff.network/<site-id>/thumbnails/) so relative SvelteKit thumbnails resolve
+        // to the working CDN rather than dead static.jtg.network (HTTP 523).
+        var cdnThumbBase = ExtractCdnThumbBaseUrl(html);
+
         // Parse performer/category mappings from SvelteKit search data if available
-        var svelteInfo = ExtractSvelteSearchItems(html);
+        var svelteInfo = ExtractSvelteSearchItems(html, cdnThumbBase);
 
         // First check JSON-LD SearchResultsPage / ItemList
         foreach (var doc in DownloaderUtilities.ExtractJsonLdBlocks(html))
@@ -450,7 +484,7 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
         }
 
         if (results.Count > 0)
-            return results;
+            return RankAndCapSearchResults(results, query);
 
         // If JSON-LD wasn't present, check if SvelteKit items gave full results
         if (svelteInfo.Count > 0)
@@ -474,7 +508,7 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
                 }
             }
             if (results.Count > 0)
-                return results;
+                return RankAndCapSearchResults(results, query);
         }
 
         // Fallback: parse video cards/links from HTML
@@ -499,10 +533,80 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
             });
         }
 
-        return results;
+        return RankAndCapSearchResults(results, query);
     }
 
-    private static Dictionary<string, SvelteSearchMeta> ExtractSvelteSearchItems(string html)
+    private static string? ExtractCdnThumbBaseUrl(string html)
+    {
+        var match = CdnThumbBaseRegex.Match(html);
+        return match.Success ? match.Value : null;
+    }
+
+    private static IReadOnlyList<ScrapedVideoDto> RankAndCapSearchResults(
+        List<ScrapedVideoDto> results,
+        string? query)
+    {
+        if (results.Count <= 1)
+            return results;
+
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            var queryTokens = TokenizeForSimilarity(query);
+            if (queryTokens.Count > 0)
+            {
+                return results
+                    .Select((item, index) => (Item: item, Index: index, Score: ComputeTokenSimilarity(queryTokens, item.Title)))
+                    .OrderByDescending(x => x.Score)
+                    .ThenBy(x => x.Index)
+                    .Take(MaxSearchResults)
+                    .Select(x => x.Item)
+                    .ToList();
+            }
+        }
+
+        return results.Count > MaxSearchResults ? results.Take(MaxSearchResults).ToList() : results;
+    }
+
+    private static HashSet<string> TokenizeForSimilarity(string? text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(text))
+            return set;
+
+        foreach (Match m in Regex.Matches(text.ToLowerInvariant(), @"[a-z0-9]{2,}"))
+            set.Add(m.Value);
+        return set;
+    }
+
+    private static double ComputeTokenSimilarity(HashSet<string> queryTokens, string? candidateTitle)
+    {
+        var candTokens = TokenizeForSimilarity(candidateTitle);
+        if (queryTokens.Count == 0 || candTokens.Count == 0)
+            return 0;
+
+        var overlap = 0;
+        foreach (var token in queryTokens)
+        {
+            if (candTokens.Contains(token))
+                overlap++;
+        }
+
+        return (2.0 * overlap) / (queryTokens.Count + candTokens.Count);
+    }
+
+    private static string? CleanSearchQuery(string? rawQuery)
+    {
+        var trimmed = rawQuery?.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return null;
+
+        var s = Regex.Replace(trimmed, @"^(?:justthegays\.tv\s*[-–—|:]\s*)+", string.Empty, RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"\s*\[(?:1080|720|480)p\]\s*", " ", RegexOptions.IgnoreCase);
+        var cleaned = CleanTvTitle(s);
+        return string.IsNullOrWhiteSpace(cleaned) ? trimmed : cleaned;
+    }
+
+    private static Dictionary<string, SvelteSearchMeta> ExtractSvelteSearchItems(string html, string? cdnThumbBase = null)
     {
         var map = new Dictionary<string, SvelteSearchMeta>(StringComparer.OrdinalIgnoreCase);
 
@@ -529,9 +633,20 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
             if (!string.IsNullOrWhiteSpace(thumb))
             {
                 var rel = thumb.TrimStart('/');
-                thumbUrl = rel.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                    ? rel
-                    : $"https://static.jtg.network/thumbnails/{rel}";
+                if (rel.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    thumbUrl = rel;
+                }
+                else if (!string.IsNullOrWhiteSpace(cdnThumbBase))
+                {
+                    if (rel.EndsWith(".avif", StringComparison.OrdinalIgnoreCase))
+                        rel = rel[..^5] + ".jpg";
+                    thumbUrl = $"{cdnThumbBase}{rel}";
+                }
+                else
+                {
+                    thumbUrl = $"https://static.jtg.network/thumbnails/{rel}";
+                }
             }
 
             var performers = new List<string>();
@@ -539,7 +654,11 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
             if (perfMatch.Success)
             {
                 foreach (Match nm in Regex.Matches(perfMatch.Groups["pnames"].Value, @"""(?<val>(?:[^""\\]|\\.)+)"""))
-                    performers.Add(Regex.Unescape(nm.Groups["val"].Value).Trim());
+                {
+                    var name = Regex.Unescape(nm.Groups["val"].Value).Trim();
+                    if (!string.IsNullOrWhiteSpace(name) && !name.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                        performers.Add(name);
+                }
             }
 
             var tags = new List<string>();
@@ -701,8 +820,16 @@ public sealed class JustTheGaysTvScraperExtension : CoveExtensionBase, IScraperP
             return null;
 
         text = Regex.Replace(text, @"\s+Find it here on JustTheGays.*$", string.Empty, RegexOptions.IgnoreCase);
-        text = Regex.Replace(text, @"^Get off while streaming .*? in the (?:steamy|erotic|hot|sexy|wild|insane|horny|sensual|naughty|mind-blowing) new video [""“].*?[""”]\.?\s*", string.Empty, RegexOptions.IgnoreCase);
-        text = Regex.Replace(text, @"(?:^|\s+)This video has plenty of (?:amazing|exciting|mind-blowing|wild|insane|hot|unbelievable|raw|intense|steamy) .*? action that will .*?\.(?:\s+|$)", " ", RegexOptions.IgnoreCase);
+        text = Regex.Replace(
+            text,
+            @"^(?:Get off while streaming|Make a mess while watching|Watch(?:\s+now\s+100%\s+free)?|Prepare to (?:blow a huge load while watching|enjoy watching)|Get hot and horny as you watch|Enjoy streaming) .*? in the (?:steamy|erotic|hot|sexy|wild|insane|horny|sensual|naughty|mind-blowing|incredible|explosive|amazing|exciting|unbelievable|raw|intense) new video [""“].*?[""”]\.?\s*",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+        text = Regex.Replace(
+            text,
+            @"(?:^|\s+)This video has plenty of (?:amazing|exciting|mind-blowing|wild|insane|hot|unbelievable|raw|intense|steamy|incredible|explosive|erotic|sexy|naughty|sensual) .*? action that will .*?\.(?:\s+|$)",
+            " ",
+            RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\s*Stream '.*?' and more hot .*?$", string.Empty, RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\s*Watch all \d+ .*? videos streaming .*?$", string.Empty, RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\s*All \d+ .*? scenes stream free .*?$", string.Empty, RegexOptions.IgnoreCase);

@@ -25,6 +25,18 @@ public sealed record BatchGenerateOptionsDto
 
 internal sealed class LoopbackCoveApiClient : IDisposable
 {
+    internal static readonly string[] ScopedLoopbackPermissions =
+    [
+        "system.read",
+        "videos.read",
+        "videos.write",
+        "videos.scrape",
+        "tags.write",
+        "performers.write",
+        "studios.write",
+        "jobs.run",
+    ];
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -79,6 +91,11 @@ internal sealed class LoopbackCoveApiClient : IDisposable
         CancellationToken ct)
     {
         var baseUri = ResolveLoopbackBaseUri(sp);
+
+        // Verify a scoped loopback token is available (fail closed if no Admin/Owner user exists)
+        var token = await GetOrMintTokenAsync(sp, forceRefresh: false, ct);
+        if (string.IsNullOrEmpty(token))
+            return (false, false, "Skipped metadata: no active Admin/Owner user available to mint a scoped loopback token.");
 
         // 1. Fetch available video scrapers and rank URL-capable match
         var scrapers = await SendJsonAsync<List<ScraperSummaryDto>>(
@@ -435,8 +452,7 @@ internal sealed class LoopbackCoveApiClient : IDisposable
 
             var users = await userService.ListAsync(ct);
             var adminUser = users.FirstOrDefault(u => u.IsActive && !u.IsLocked && !u.IsSystem &&
-                    u.Roles.Any(r => r.Equals("Owner", StringComparison.OrdinalIgnoreCase) || r.Equals("Admin", StringComparison.OrdinalIgnoreCase)))
-                ?? users.FirstOrDefault(u => u.IsActive && !u.IsLocked && !u.IsSystem);
+                    u.Roles.Any(r => r.Equals("Owner", StringComparison.OrdinalIgnoreCase) || r.Equals("Admin", StringComparison.OrdinalIgnoreCase)));
             if (adminUser == null)
                 return null;
 
@@ -450,7 +466,7 @@ internal sealed class LoopbackCoveApiClient : IDisposable
             var issued = await tokenService.CreateApiTokenAsync(
                 adminUser.Id,
                 "batch-downloader-ephemeral",
-                ["*"],
+                ScopedLoopbackPermissions,
                 expires,
                 CovePrincipal.System(),
                 ct);
