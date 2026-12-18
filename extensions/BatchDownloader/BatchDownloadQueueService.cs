@@ -1162,11 +1162,9 @@ public sealed class BatchDownloadQueueService
                         }
                     }
 
-                    var itemProgress = new QueueItemJobProgress((pct, msg) =>
-                    {
-                        _ = UpdateItemProgressAsync(itemId, pct, msg);
-                        jobProgress?.Report(pct / 100.0, msg ?? $"Downloading {nextItem.Label}");
-                    });
+                    // Cove.Core.Interfaces.IJobProgress uses a 0.0–1.0 fraction contract;
+                    // convert once at this adapter boundary to item percent (0.0–100.0) and forward 0.0–1.0 to the outer job.
+                    var itemProgress = CreateItemJobProgress(itemId, nextItem.Label, jobProgress);
 
                     var result = await scopedDownloader.DownloadAndImportAsync(
                         new DownloaderImportRequest(
@@ -1500,7 +1498,7 @@ public sealed class BatchDownloadQueueService
 
         try
         {
-            progress?.Report(99, "Applying metadata...");
+            progress?.Report(0.99, "Applying metadata...");
 
             // Apply inline metadata to empty fields first so imported media is immediately usable.
             var inline = await KariDownloadsBridge.TryGetInlineVideoMetadataAsync([item.Url, metaUrl, item.RawUrl], ct);
@@ -1885,7 +1883,13 @@ public sealed class BatchDownloadQueueService
             totalPages = tp;
         }
 
-        var filterTag = hasFilters ? $"-{filteredCount}-{page ?? 0}-{pageSize ?? 0}" : string.Empty;
+        var filterTag = string.Empty;
+        if (hasFilters && query != null)
+        {
+            var filterKey = $"{query.Status ?? ""}|{query.Since?.UtcTicks ?? 0}|{query.Mine}|{query.Actor ?? ""}|{filteredCount}|{page ?? 0}|{pageSize ?? 0}";
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(filterKey)))[..12].ToLowerInvariant();
+            filterTag = $"-{hash}";
+        }
         var etag = $"W/\"q-{_stateVersion}-{_lastUpdatedAt.UtcTicks}{filterTag}\"";
 
         return new BatchDownloadQueueStateDto
@@ -2001,7 +2005,22 @@ public sealed class BatchDownloadQueueService
         await _store.SetAsync(StoreKey, json, ct);
     }
 
-    private sealed class QueueItemJobProgress(Action<double, string?> onReport) : Cove.Core.Interfaces.IJobProgress
+    internal Cove.Core.Interfaces.IJobProgress CreateItemJobProgress(
+        string itemId,
+        string itemLabel,
+        Cove.Core.Interfaces.IJobProgress? outerJobProgress)
+    {
+        return new QueueItemJobProgress((fraction, msg) =>
+        {
+            var clampedFraction = double.IsNaN(fraction) || double.IsInfinity(fraction)
+                ? 0.0
+                : Math.Clamp(fraction, 0.0, 1.0);
+            _ = UpdateItemProgressAsync(itemId, clampedFraction * 100.0, msg);
+            outerJobProgress?.Report(clampedFraction, msg ?? $"Downloading {itemLabel}");
+        });
+    }
+
+    internal sealed class QueueItemJobProgress(Action<double, string?> onReport) : Cove.Core.Interfaces.IJobProgress
     {
         public void Report(double progress, string? subTask = null) => onReport(progress, subTask);
     }

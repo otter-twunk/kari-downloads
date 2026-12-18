@@ -20,7 +20,7 @@ internal static class AccessApiPolicy
 {
     public const string ReadPermission = "system.read";
     public const string QueueMutationPermission = "jobs.run";
-    public const string SessionMutationPermission = "system.settings";
+    public const string SessionMutationPermission = "system.settings.write";
 
     public static bool HasPermission(CovePrincipal? principal, string permission)
     {
@@ -218,10 +218,9 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                 return denied;
 
             var principal = http.RequestServices?.GetService<ICurrentPrincipalAccessor>()?.Current;
-            var hasFallbackUser = principal == null && http.User?.Identity?.IsAuthenticated == true;
-            var canRead = hasFallbackUser || AccessApiPolicy.HasPermission(principal, AccessApiPolicy.ReadPermission);
-            var canQueue = hasFallbackUser || AccessApiPolicy.HasPermission(principal, AccessApiPolicy.QueueMutationPermission);
-            var canManageSessions = hasFallbackUser || AccessApiPolicy.HasPermission(principal, AccessApiPolicy.SessionMutationPermission);
+            var canRead = AccessApiPolicy.HasPermission(principal, AccessApiPolicy.ReadPermission);
+            var canQueue = AccessApiPolicy.HasPermission(principal, AccessApiPolicy.QueueMutationPermission);
+            var canManageSessions = AccessApiPolicy.HasPermission(principal, AccessApiPolicy.SessionMutationPermission);
 
             return Results.Ok(new
             {

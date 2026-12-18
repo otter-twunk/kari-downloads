@@ -248,6 +248,25 @@ public sealed class BatchDownloaderTests
         var deniedSession = AccessApiPolicy.EnsureAuthorized(ctx, isMutation: true, AccessApiPolicy.SessionMutationPermission);
         Assert.NotNull(deniedSession);
         Assert.Equal(Microsoft.AspNetCore.Http.StatusCodes.Status403Forbidden, GetHttpStatusCode(deniedSession!));
+
+        // Principal with only system.settings.write passes session mutations and reports canManageSessions = true
+        var sessionAdminPrincipal = new Cove.Core.Auth.CovePrincipal
+        {
+            Kind = Cove.Core.Auth.PrincipalKind.User,
+            UserId = 8,
+            Username = "session-mgr",
+            Roles = new HashSet<string>(StringComparer.Ordinal),
+            Permissions = new HashSet<string>(StringComparer.Ordinal) { "system.settings.write" },
+        };
+        var sessionServices = new ServiceCollection()
+            .AddSingleton<Cove.Core.Auth.ICurrentPrincipalAccessor>(new TestPrincipalAccessor(sessionAdminPrincipal))
+            .BuildServiceProvider();
+        var sessionCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = sessionServices };
+        sessionCtx.Request.Host = new Microsoft.AspNetCore.Http.HostString("127.0.0.1", 5073);
+
+        Assert.Equal("system.settings.write", AccessApiPolicy.SessionMutationPermission);
+        Assert.True(AccessApiPolicy.HasPermission(sessionAdminPrincipal, AccessApiPolicy.SessionMutationPermission));
+        Assert.Null(AccessApiPolicy.EnsureAuthorized(sessionCtx, isMutation: true, AccessApiPolicy.SessionMutationPermission));
     }
 
     [Fact]
@@ -261,14 +280,69 @@ public sealed class BatchDownloaderTests
     }
 
     [Fact]
-    public void ProgressNormalization_UsesSingleZeroToHundredScaleWithoutGuessing()
+    public void ProgressNormalization_ClampsPercentValuesCleanly()
     {
-        Assert.Equal(0.5, BatchDownloadQueueService.NormalizeProgressPercent(0.5));
+        Assert.Equal(0.0, BatchDownloadQueueService.NormalizeProgressPercent(0.0));
         Assert.Equal(1.0, BatchDownloadQueueService.NormalizeProgressPercent(1.0));
         Assert.Equal(42.3, BatchDownloadQueueService.NormalizeProgressPercent(42.34));
         Assert.Equal(100.0, BatchDownloadQueueService.NormalizeProgressPercent(150.0));
         Assert.Equal(0.0, BatchDownloadQueueService.NormalizeProgressPercent(-5.0));
         Assert.Equal(0.0, BatchDownloadQueueService.NormalizeProgressPercent(double.NaN));
+    }
+
+    [Fact]
+    public async Task QueueItemJobProgress_ConvertsZeroToOneContractToItemPercentAndForwardsZeroToOneOuter()
+    {
+        var store = new InMemoryExtensionStore();
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        var outerReports = new List<(double Progress, string? SubTask)>();
+        var outerProgress = new BatchDownloadQueueService.QueueItemJobProgress((p, m) => outerReports.Add((p, m)));
+
+        var observedMidProgress = -1.0;
+        var downloaderService = new ControlledDownloaderService();
+        var scopeFactory = new FakeExtensionScopeFactory(downloaderService);
+
+        await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://example.test/prog1"], AutoStart = false },
+            downloaderService, scopeFactory, null, CancellationToken.None);
+
+        var queued = await queueService.GetStateAsync();
+        var itemId = queued.Items[0].Id;
+
+        // Drive DownloadAndImportAsync reporting Cove's 0-1 IJobProgress contract (0.0, 0.5, 0.97, 1.0)
+        downloaderService.OnDownloadWithProgress = async (_, progress, _) =>
+        {
+            progress?.Report(0.0, "Starting");
+            progress?.Report(0.5, "Halfway");
+            await Task.Delay(25);
+            var midState = await queueService.GetStateAsync();
+            observedMidProgress = midState.Items[0].Progress;
+            progress?.Report(0.97, "Finalizing");
+            await Task.Delay(25);
+            progress?.Report(1.0, "Done");
+            return new DownloaderImportResult("/library/prog1.mp4", 777);
+        };
+
+        await queueService.ResumeAsync();
+        await queueService.RunQueueProcessorLoopAsync(scopeFactory, outerProgress, CancellationToken.None);
+
+        Assert.Equal(50.0, observedMidProgress);
+        Assert.Contains(outerReports, r => Math.Abs(r.Progress - 0.5) < 0.001);
+        Assert.Contains(outerReports, r => Math.Abs(r.Progress - 0.97) < 0.001);
+        Assert.Contains(outerReports, r => Math.Abs(r.Progress - 1.0) < 0.001);
+
+        // Also test adapter directly for 0.0, 0.97, 1.0
+        var directOuter = new List<double>();
+        var adapter = queueService.CreateItemJobProgress(
+            itemId,
+            "Direct",
+            new BatchDownloadQueueService.QueueItemJobProgress((p, _) => directOuter.Add(p)));
+        adapter.Report(0.0, "zero");
+        adapter.Report(0.97, "almost");
+        adapter.Report(1.0, "full");
+        Assert.Equal([0.0, 0.97, 1.0], directOuter);
     }
 
     [Fact]
@@ -312,6 +386,11 @@ public sealed class BatchDownloaderTests
         Assert.Equal(2, changes.Changed.Count);
         Assert.False(string.IsNullOrWhiteSpace(changes.ETag));
 
+        // Different filter queries with identical filteredCount must NOT collide on ETag
+        var pendingOnly = await queueService.GetStateAsync(new BatchQueueQuery(Status: "Pending"));
+        var completedOnly = await queueService.GetStateAsync(new BatchQueueQuery(Status: "Completed"));
+        Assert.NotEqual(pendingOnly.ETag, completedOnly.ETag);
+
         // ETag changes after a mutation
         var (skippedOk, afterSkip) = await queueService.TrySkipItemAsync(full.Items[0].Id);
         Assert.True(skippedOk);
@@ -333,6 +412,7 @@ public sealed class BatchDownloaderTests
     private sealed class ControlledDownloaderService : IDownloaderService
     {
         public Func<DownloaderImportRequest, CancellationToken, Task<DownloaderImportResult?>>? OnDownload { get; set; }
+        public Func<DownloaderImportRequest, Cove.Core.Interfaces.IJobProgress?, CancellationToken, Task<DownloaderImportResult?>>? OnDownloadWithProgress { get; set; }
 
         public Task<IReadOnlyList<DownloaderMatchDto>> MatchUrlAsync(string url, CancellationToken ct)
         {
@@ -355,6 +435,8 @@ public sealed class BatchDownloaderTests
             Cove.Core.Interfaces.IJobProgress? progress,
             CancellationToken ct)
         {
+            if (OnDownloadWithProgress != null)
+                return await OnDownloadWithProgress(request, progress, ct);
             if (OnDownload != null)
                 return await OnDownload(request, ct);
 

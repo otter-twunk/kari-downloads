@@ -37,13 +37,13 @@
         },
         {
           "type": "paragraph",
-          "text": "Endpoints require real Cove permissions: system.read for read/inspect routes, jobs.run for queue and Save for Later mutations, and system.settings for session vault mutations."
+          "text": "Endpoints require real Cove permissions: system.read for read/inspect routes, jobs.run for queue and Save for Later mutations, and system.settings.write for session vault mutations."
         }
       ]
     },
     {
       "id": "api-endpoints",
-      "title": "Automation API (v0.1.13)",
+      "title": "Automation API (v0.1.14)",
       "order": 30,
       "blocks": [
         {
@@ -74,13 +74,13 @@
             ["GET /api/ext/batch-downloader/saved/export", "system.read", "Export saved links as JSON (?format=json) or URL list (?format=txt)"],
             ["GET /api/ext/batch-downloader/access/capabilities", "system.read", "Return access/session v2 capabilities"],
             ["GET /api/ext/batch-downloader/sessions/v2", "system.read", "List redacted v2 site session statuses"],
-            ["POST /api/ext/batch-downloader/sessions/v2", "system.settings", "Push encrypted v2 site session (64 KiB cap -> 413)"],
-            ["POST /api/ext/batch-downloader/sessions/v2/import-netscape", "system.settings", "Import Netscape cookies.txt into encrypted v2 session vault"],
-            ["POST /api/ext/batch-downloader/sessions/v2/{siteKey}/test", "system.settings", "Run controlled session probe for a site"],
-            ["DELETE /api/ext/batch-downloader/sessions/v2/{siteKey}", "system.settings", "Delete v2 site session (204 No Content, 404 if missing)"],
+            ["POST /api/ext/batch-downloader/sessions/v2", "system.settings.write", "Push encrypted v2 site session (64 KiB cap -> 413)"],
+            ["POST /api/ext/batch-downloader/sessions/v2/import-netscape", "system.settings.write", "Import Netscape cookies.txt into encrypted v2 session vault"],
+            ["POST /api/ext/batch-downloader/sessions/v2/{siteKey}/test", "system.settings.write", "Run controlled session probe for a site"],
+            ["DELETE /api/ext/batch-downloader/sessions/v2/{siteKey}", "system.settings.write", "Delete v2 site session (204 No Content, 404 if missing)"],
             ["GET /api/ext/batch-downloader/sessions", "system.read", "List v1 redacted site session statuses"],
-            ["POST /api/ext/batch-downloader/sessions", "system.settings", "Push v1 scoped site session (CSRF + permission protected)"],
-            ["DELETE /api/ext/batch-downloader/sessions/{siteKey}", "system.settings", "Delete v1 site session (404 if missing)"],
+            ["POST /api/ext/batch-downloader/sessions", "system.settings.write", "Push v1 scoped site session (CSRF + permission protected)"],
+            ["DELETE /api/ext/batch-downloader/sessions/{siteKey}", "system.settings.write", "Delete v1 site session (404 if missing)"],
             ["GET /api/ext/batch-downloader/metadata-repairs", "system.read", "List pending/completed post-import metadata repair jobs"]
           ]
         }

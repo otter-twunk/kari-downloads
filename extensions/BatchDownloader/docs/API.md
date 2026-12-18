@@ -2,7 +2,7 @@
 
 > **Audience**: Native clients (e.g. iOS / Swift), Shortcuts, CLI tools, browser helpers, and autonomous coding agents.  
 > **Extension ID**: `karinauts.tools.batch-downloader`  
-> **Extension Version**: `0.1.13`  
+> **Extension Version**: `0.1.14`  
 > **Base Path**: `/api/ext/batch-downloader`
 
 ---
@@ -15,7 +15,7 @@ All routes require an authenticated Cove principal (Session Cookie or `Authoriza
 | :--- | :--- |
 | Read & Inspect (`GET /info`, `POST /match`, `GET /queue`, `GET /queue/changes`, `GET /saved`, `GET /saved/export`, `GET /sessions`, `GET /sessions/v2`, `GET /access/capabilities`, `GET /metadata-repairs`) | `system.read` |
 | Queue & Save-for-Later Mutations (`POST /queue*`, `DELETE /queue/{itemId}`, `POST/PATCH/DELETE /saved*`) | `jobs.run` |
-| Session Vault Mutations (`POST/DELETE /sessions`, `POST/DELETE /sessions/v2*`) | `system.settings` |
+| Session Vault Mutations (`POST/DELETE /sessions`, `POST/DELETE /sessions/v2*`) | `system.settings.write` |
 
 Unauthorized calls return `401` (`{ "code": "AUTHENTICATION_REQUIRED" }`). Authenticated principals lacking the required permission return `403` (`{ "code": "PERMISSION_DENIED", "requiredPermission": "..." }`).
 
@@ -49,13 +49,13 @@ Unauthorized calls return `401` (`{ "code": "AUTHENTICATION_REQUIRED" }`). Authe
 | `GET /saved/export` | `system.read` | `?format=json` (default) or `?format=txt`. |
 | `GET /access/capabilities` | `system.read` | Session/access v2 protocol capabilities and supported site keys. |
 | `GET /sessions/v2` | `system.read` | Redacted v2 site session statuses (never raw cookies). |
-| `POST /sessions/v2` | `system.settings` | Push encrypted v2 session (64 KiB cap → `413`). |
-| `POST /sessions/v2/import-netscape` | `system.settings` | Import Netscape `cookies.txt` or Cookie-Editor JSON (80 KiB cap → `413`). |
-| `POST /sessions/v2/{siteKey}/test` | `system.settings` | Controlled single-request probe to validate a stored session. |
-| `DELETE /sessions/v2/{siteKey}` | `system.settings` | Delete v2 session (`204 No Content`, `404` `SESSION_NOT_FOUND` if missing). |
+| `POST /sessions/v2` | `system.settings.write` | Push encrypted v2 session (64 KiB cap → `413`). |
+| `POST /sessions/v2/import-netscape` | `system.settings.write` | Import Netscape `cookies.txt` or Cookie-Editor JSON (80 KiB cap → `413`). |
+| `POST /sessions/v2/{siteKey}/test` | `system.settings.write` | Controlled single-request probe to validate a stored session. |
+| `DELETE /sessions/v2/{siteKey}` | `system.settings.write` | Delete v2 session (`204 No Content`, `404` `SESSION_NOT_FOUND` if missing). |
 | `GET /sessions` | `system.read` | Legacy v1 redacted session list. |
-| `POST /sessions` | `system.settings` | Legacy v1 session push (CSRF + permission protected). |
-| `DELETE /sessions/{siteKey}` | `system.settings` | Legacy v1 session delete (`404` if missing). |
+| `POST /sessions` | `system.settings.write` | Legacy v1 session push (CSRF + permission protected). |
+| `DELETE /sessions/{siteKey}` | `system.settings.write` | Legacy v1 session delete (`404` if missing). |
 | `GET /metadata-repairs` | `system.read` | Lists pending/completed post-import metadata repair jobs. |
 
 ---
