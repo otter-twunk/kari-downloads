@@ -51,6 +51,8 @@
         <ProjectReference Include="..\..\extensions\ThisvidScraper\ThisvidScraper.csproj" />
         <ProjectReference Include="..\..\extensions\ExtensionUpdater\ExtensionUpdater.csproj" />
         <ProjectReference Include="..\..\extensions\XcomDownloader\XcomDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\XvideosDownloader\XvideosDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\XvideosScraper\XvideosScraper.csproj" />
     <!-- EXTENSION_PROJECT_REFERENCES -->
   </ItemGroup>
 

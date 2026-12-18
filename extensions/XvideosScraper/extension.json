@@ -1,0 +1,37 @@
+{
+  "id": "karinauts.scrapers.xvideos",
+  "name": "XVideos Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from xvideos.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "XvideosScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "xvideos.com",
+      "*.xvideos.com",
+      "xvideos2.com",
+      "*.xvideos2.com",
+      "xvideos3.com",
+      "*.xvideos3.com",
+      "xvideos-cdn.com",
+      "*.xvideos-cdn.com"
+    ],
+    "scraperRuntime": [
+      "xvideos.com",
+      "*.xvideos.com",
+      "xvideos2.com",
+      "*.xvideos2.com",
+      "xvideos3.com",
+      "*.xvideos3.com"
+    ],
+    "downloaderRuntime": []
+  }
+}

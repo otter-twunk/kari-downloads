@@ -126,6 +126,18 @@
       "id": "karinauts.downloaders.xcom",
       "path": "extensions/XcomDownloader",
       "tagPrefix": "xcom-downloader/"
+    },
+    {
+      "name": "XvideosDownloader",
+      "id": "karinauts.downloaders.xvideos",
+      "path": "extensions/XvideosDownloader",
+      "tagPrefix": "xvideos-downloader/"
+    },
+    {
+      "name": "XvideosScraper",
+      "id": "karinauts.scrapers.xvideos",
+      "path": "extensions/XvideosScraper",
+      "tagPrefix": "xvideos-scraper/"
     }
   ]
 }

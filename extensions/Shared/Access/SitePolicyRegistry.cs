@@ -239,7 +239,31 @@ internal static class SitePolicyRegistry
             },
             CookiePrefixes: ["kt_"],
             PageInterval: TimeSpan.FromMilliseconds(350),
-            MediaConcurrency: 2)
+            MediaConcurrency: 2),
+
+        new(
+            SiteKey: "xvideos.com",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "xvideos.com", "www.xvideos.com", "m.xvideos.com",
+                "xvideos2.com", "www.xvideos2.com",
+                "xvideos3.com", "www.xvideos3.com"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "xvideos.com", "xvideos2.com", "xvideos3.com"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "xvideos.com", "xvideos-cdn.com"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "session_token", "xv_age_verified"
+            },
+            CookiePrefixes: ["xv_"],
+            PageInterval: TimeSpan.FromMilliseconds(350),
+            MediaConcurrency: 4)
     ];
 
     private static readonly Dictionary<string, SitePolicy> BySiteKey =

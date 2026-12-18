@@ -1,5 +1,7 @@
 <Solution>
   <Folder Name="/extensions/">
+    <Project Path="extensions/XvideosScraper/XvideosScraper.csproj" />
+    <Project Path="extensions/XvideosDownloader/XvideosDownloader.csproj" />
     <Project Path="extensions/XcomDownloader/XcomDownloader.csproj" />
     <Project Path="extensions/ExtensionUpdater/ExtensionUpdater.csproj" />
     <Project Path="extensions/ThisvidScraper/ThisvidScraper.csproj" />
