@@ -458,7 +458,16 @@ public sealed class Gay0dayDownloaderExtension : CoveExtensionBase, IDownloaderP
         if (string.IsNullOrWhiteSpace(text))
             return null;
 
-        var numMatch = Regex.Match(text, @"(\d{3,4})p?", RegexOptions.IgnoreCase);
+        var trimmed = text.Trim();
+        var isUrl = trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains('/');
+
+        var pattern = isUrl
+            ? @"(?<!\d)(2160|1440|1080|720|540|480|360|240|144)p(?![a-z0-9])"
+            : @"(?<!\d)(2160|1440|1080|720|540|480|360|240|144)p?(?!\d)";
+
+        var numMatch = Regex.Match(trimmed, pattern, RegexOptions.IgnoreCase);
         if (numMatch.Success && int.TryParse(numMatch.Groups[1].Value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var h))
             return h;
 

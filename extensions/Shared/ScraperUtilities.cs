@@ -81,12 +81,42 @@ internal static class ScraperUtilities
         return await response.Content.ReadAsStringAsync(ct);
     }
 
+    private static readonly Regex Html5NamedEntityRegex = new(
+        @"&(comma|period|colon|semi|excl|quest|lpar|rpar|sol|apos|plus|equals|num|dollar|percnt|commat|ast|lowbar|hyphen|dash);",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static string? CleanText(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
             return null;
 
         var decoded = WebUtility.HtmlDecode(value);
+        if (decoded.Contains('&'))
+        {
+            decoded = Html5NamedEntityRegex.Replace(decoded, m => m.Groups[1].Value.ToLowerInvariant() switch
+            {
+                "comma" => ",",
+                "period" => ".",
+                "colon" => ":",
+                "semi" => ";",
+                "excl" => "!",
+                "quest" => "?",
+                "lpar" => "(",
+                "rpar" => ")",
+                "sol" => "/",
+                "apos" => "'",
+                "plus" => "+",
+                "equals" => "=",
+                "num" => "#",
+                "dollar" => "$",
+                "percnt" => "%",
+                "commat" => "@",
+                "ast" => "*",
+                "lowbar" => "_",
+                "hyphen" or "dash" => "-",
+                _ => m.Value
+            });
+        }
         var stripped = HtmlTagRegex.Replace(decoded, " ");
         var normalized = WhitespaceRegex.Replace(stripped, " ").Trim();
         return string.IsNullOrWhiteSpace(normalized) ? null : normalized;

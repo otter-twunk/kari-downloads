@@ -1,0 +1,48 @@
+{
+  "id": "karinauts.downloaders.gayforfans",
+  "name": "GayForFans Downloader",
+  "version": "0.1.0",
+  "description": "Downloads HLS video streams and inline metadata from gayforfans.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "downloader",
+    "video",
+    "metadata"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "GayforfansDownloader.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "gayforfans.com",
+      "*.gayforfans.com",
+      "*.gff.network"
+    ],
+    "scraperRuntime": [],
+    "downloaderRuntime": [
+      "gayforfans.com",
+      "*.gayforfans.com",
+      "*.gff.network"
+    ]
+  },
+  "externalDependencies": [
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg",
+      "description": "Optional FFmpeg/FFprobe used to remux downloads to the Cove media output spec (faststart MP4, hvc1, AAC). Cove's bundled FFmpeg is found automatically; without it files are kept as downloaded.",
+      "required": false,
+      "configurationKeys": [
+        "ffmpegPath"
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "name": "ffmpegPath",
+      "displayName": "FFmpeg executable path",
+      "type": "STRING",
+      "description": "Path to ffmpeg executable. Defaults to Cove's bundled FFmpeg, then ffmpeg on PATH. FFprobe is expected next to it."
+    }
+  ]
+}

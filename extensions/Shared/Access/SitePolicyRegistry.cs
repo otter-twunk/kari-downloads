@@ -263,7 +263,120 @@ internal static class SitePolicyRegistry
             },
             CookiePrefixes: ["xv_"],
             PageInterval: TimeSpan.FromMilliseconds(350),
-            MediaConcurrency: 4)
+            MediaConcurrency: 4),
+
+        new(
+            SiteKey: "xhamster.com",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "xhamster.com", "www.xhamster.com", "m.xhamster.com",
+                "xhamster2.com", "xhamster3.com", "xhamster4.com",
+                "xhamster18.com", "xhamster19.com", "xhamster.desi", "xh.video"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "xhamster.com", "xhamster2.com", "xhamster3.com", "xhamster4.com",
+                "xhamster18.com", "xhamster19.com", "xhamster.desi", "xh.video"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "xhamster.com", "xhcdn.com"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "prs", "lang", "video_quality"
+            },
+            CookiePrefixes: ["xh_"],
+            PageInterval: TimeSpan.FromMilliseconds(500),
+            MediaConcurrency: 3),
+
+        new(
+            SiteKey: "gayforfans.com",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "gayforfans.com", "www.gayforfans.com"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "gayforfans.com"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "gayforfans.com", "gff.network"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "PHPSESSID", "age_verified"
+            },
+            CookiePrefixes: ["gff_"],
+            PageInterval: TimeSpan.FromMilliseconds(400),
+            MediaConcurrency: 3),
+
+        new(
+            SiteKey: "icegaytube.tv",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "icegaytube.tv", "www.icegaytube.tv"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "icegaytube.tv"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "icegaytube.tv"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "PHPSESSID", "age_verified"
+            },
+            CookiePrefixes: [],
+            PageInterval: TimeSpan.FromMilliseconds(400),
+            MediaConcurrency: 3),
+
+        new(
+            SiteKey: "allboner.com",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "allboner.com", "www.allboner.com"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "allboner.com"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "allboner.com", "mjedge.net"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "PHPSESSID", "age_verified", "kt_member", "kt_ips", "kt_tcookie"
+            },
+            CookiePrefixes: ["kt_"],
+            PageInterval: TimeSpan.FromMilliseconds(500),
+            MediaConcurrency: 2),
+
+        new(
+            SiteKey: "tnaflix.com",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "tnaflix.com", "www.tnaflix.com", "player.tnaflix.com"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "tnaflix.com"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "tnaflix.com"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "PHPSESSID", "age_verified"
+            },
+            CookiePrefixes: [],
+            PageInterval: TimeSpan.FromMilliseconds(500),
+            MediaConcurrency: 2)
     ];
 
     private static readonly Dictionary<string, SitePolicy> BySiteKey =

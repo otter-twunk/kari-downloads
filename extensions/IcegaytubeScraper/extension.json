@@ -1,0 +1,27 @@
+{
+  "id": "karinauts.scrapers.icegaytube",
+  "name": "Ice Gay Tube Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from icegaytube.tv.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "IcegaytubeScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "icegaytube.tv",
+      "*.icegaytube.tv"
+    ],
+    "scraperRuntime": [
+      "icegaytube.tv",
+      "*.icegaytube.tv"
+    ],
+    "downloaderRuntime": []
+  }
+}

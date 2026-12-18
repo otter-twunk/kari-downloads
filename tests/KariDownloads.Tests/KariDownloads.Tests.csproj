@@ -53,6 +53,16 @@
         <ProjectReference Include="..\..\extensions\XcomDownloader\XcomDownloader.csproj" />
         <ProjectReference Include="..\..\extensions\XvideosDownloader\XvideosDownloader.csproj" />
         <ProjectReference Include="..\..\extensions\XvideosScraper\XvideosScraper.csproj" />
+        <ProjectReference Include="..\..\extensions\XhamsterDownloader\XhamsterDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\XhamsterScraper\XhamsterScraper.csproj" />
+        <ProjectReference Include="..\..\extensions\GayforfansDownloader\GayforfansDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\GayforfansScraper\GayforfansScraper.csproj" />
+        <ProjectReference Include="..\..\extensions\IcegaytubeDownloader\IcegaytubeDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\IcegaytubeScraper\IcegaytubeScraper.csproj" />
+        <ProjectReference Include="..\..\extensions\AllbonerDownloader\AllbonerDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\AllbonerScraper\AllbonerScraper.csproj" />
+        <ProjectReference Include="..\..\extensions\TnaflixDownloader\TnaflixDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\TnaflixScraper\TnaflixScraper.csproj" />
     <!-- EXTENSION_PROJECT_REFERENCES -->
   </ItemGroup>
 

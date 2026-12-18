@@ -1,0 +1,27 @@
+{
+  "id": "karinauts.scrapers.gayforfans",
+  "name": "GayForFans Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from gayforfans.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "GayforfansScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "gayforfans.com",
+      "*.gayforfans.com"
+    ],
+    "scraperRuntime": [
+      "gayforfans.com",
+      "*.gayforfans.com"
+    ],
+    "downloaderRuntime": []
+  }
+}

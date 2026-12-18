@@ -1,5 +1,15 @@
 <Solution>
   <Folder Name="/extensions/">
+    <Project Path="extensions/TnaflixScraper/TnaflixScraper.csproj" />
+    <Project Path="extensions/TnaflixDownloader/TnaflixDownloader.csproj" />
+    <Project Path="extensions/AllbonerScraper/AllbonerScraper.csproj" />
+    <Project Path="extensions/AllbonerDownloader/AllbonerDownloader.csproj" />
+    <Project Path="extensions/IcegaytubeScraper/IcegaytubeScraper.csproj" />
+    <Project Path="extensions/IcegaytubeDownloader/IcegaytubeDownloader.csproj" />
+    <Project Path="extensions/GayforfansScraper/GayforfansScraper.csproj" />
+    <Project Path="extensions/GayforfansDownloader/GayforfansDownloader.csproj" />
+    <Project Path="extensions/XhamsterScraper/XhamsterScraper.csproj" />
+    <Project Path="extensions/XhamsterDownloader/XhamsterDownloader.csproj" />
     <Project Path="extensions/XvideosScraper/XvideosScraper.csproj" />
     <Project Path="extensions/XvideosDownloader/XvideosDownloader.csproj" />
     <Project Path="extensions/XcomDownloader/XcomDownloader.csproj" />

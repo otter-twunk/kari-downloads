@@ -1,0 +1,55 @@
+{
+  "id": "karinauts.scrapers.xhamster",
+  "name": "xHamster Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from xhamster.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "XhamsterScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "xhamster.com",
+      "*.xhamster.com",
+      "xhamster2.com",
+      "*.xhamster2.com",
+      "xhamster3.com",
+      "*.xhamster3.com",
+      "xhamster4.com",
+      "*.xhamster4.com",
+      "xhamster18.com",
+      "*.xhamster18.com",
+      "xhamster19.com",
+      "*.xhamster19.com",
+      "xhamster.desi",
+      "*.xhamster.desi",
+      "xh.video",
+      "*.xh.video"
+    ],
+    "scraperRuntime": [
+      "xhamster.com",
+      "*.xhamster.com",
+      "xhamster2.com",
+      "*.xhamster2.com",
+      "xhamster3.com",
+      "*.xhamster3.com",
+      "xhamster4.com",
+      "*.xhamster4.com",
+      "xhamster18.com",
+      "*.xhamster18.com",
+      "xhamster19.com",
+      "*.xhamster19.com",
+      "xhamster.desi",
+      "*.xhamster.desi",
+      "xh.video",
+      "*.xh.video"
+    ],
+    "downloaderRuntime": []
+  }
+}

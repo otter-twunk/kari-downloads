@@ -1,0 +1,27 @@
+{
+  "id": "karinauts.scrapers.allboner",
+  "name": "AllBoner Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from allboner.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "AllbonerScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "allboner.com",
+      "*.allboner.com"
+    ],
+    "scraperRuntime": [
+      "allboner.com",
+      "*.allboner.com"
+    ],
+    "downloaderRuntime": []
+  }
+}

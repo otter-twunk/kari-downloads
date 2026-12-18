@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>GayforfansScraper</AssemblyName>
+    <RootNamespace>GayforfansScraper</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\DownloaderUtilities.cs" Link="Shared\DownloaderUtilities.cs" />
+    <Compile Include="..\Shared\ScraperUtilities.cs" Link="Shared\ScraperUtilities.cs" />
+    <Compile Include="..\Shared\KariDownloadsBridge.cs" Link="Shared\KariDownloadsBridge.cs" />
+    <Compile Include="..\Shared\SiteRequestGate.cs" Link="Shared\SiteRequestGate.cs" />
+    <Compile Include="..\Shared\Access\*.cs" Link="Shared\Access\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

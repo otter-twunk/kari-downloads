@@ -138,6 +138,66 @@
       "id": "karinauts.scrapers.xvideos",
       "path": "extensions/XvideosScraper",
       "tagPrefix": "xvideos-scraper/"
+    },
+    {
+      "name": "XhamsterDownloader",
+      "id": "karinauts.downloaders.xhamster",
+      "path": "extensions/XhamsterDownloader",
+      "tagPrefix": "xhamster-downloader/"
+    },
+    {
+      "name": "XhamsterScraper",
+      "id": "karinauts.scrapers.xhamster",
+      "path": "extensions/XhamsterScraper",
+      "tagPrefix": "xhamster-scraper/"
+    },
+    {
+      "name": "GayforfansDownloader",
+      "id": "karinauts.downloaders.gayforfans",
+      "path": "extensions/GayforfansDownloader",
+      "tagPrefix": "gayforfans-downloader/"
+    },
+    {
+      "name": "GayforfansScraper",
+      "id": "karinauts.scrapers.gayforfans",
+      "path": "extensions/GayforfansScraper",
+      "tagPrefix": "gayforfans-scraper/"
+    },
+    {
+      "name": "IcegaytubeDownloader",
+      "id": "karinauts.downloaders.icegaytube",
+      "path": "extensions/IcegaytubeDownloader",
+      "tagPrefix": "icegaytube-downloader/"
+    },
+    {
+      "name": "IcegaytubeScraper",
+      "id": "karinauts.scrapers.icegaytube",
+      "path": "extensions/IcegaytubeScraper",
+      "tagPrefix": "icegaytube-scraper/"
+    },
+    {
+      "name": "AllbonerDownloader",
+      "id": "karinauts.downloaders.allboner",
+      "path": "extensions/AllbonerDownloader",
+      "tagPrefix": "allboner-downloader/"
+    },
+    {
+      "name": "AllbonerScraper",
+      "id": "karinauts.scrapers.allboner",
+      "path": "extensions/AllbonerScraper",
+      "tagPrefix": "allboner-scraper/"
+    },
+    {
+      "name": "TnaflixDownloader",
+      "id": "karinauts.downloaders.tnaflix",
+      "path": "extensions/TnaflixDownloader",
+      "tagPrefix": "tnaflix-downloader/"
+    },
+    {
+      "name": "TnaflixScraper",
+      "id": "karinauts.scrapers.tnaflix",
+      "path": "extensions/TnaflixScraper",
+      "tagPrefix": "tnaflix-scraper/"
     }
   ]
 }

@@ -1,0 +1,27 @@
+{
+  "id": "karinauts.scrapers.tnaflix",
+  "name": "TNAFlix Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from tnaflix.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "TnaflixScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "tnaflix.com",
+      "*.tnaflix.com"
+    ],
+    "scraperRuntime": [
+      "tnaflix.com",
+      "*.tnaflix.com"
+    ],
+    "downloaderRuntime": []
+  }
+}

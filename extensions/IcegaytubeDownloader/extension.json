@@ -1,0 +1,46 @@
+{
+  "id": "karinauts.downloaders.icegaytube",
+  "name": "Ice Gay Tube Downloader",
+  "version": "0.1.0",
+  "description": "Downloads video media and inline metadata from icegaytube.tv.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "downloader",
+    "video",
+    "metadata"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "IcegaytubeDownloader.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "icegaytube.tv",
+      "*.icegaytube.tv"
+    ],
+    "scraperRuntime": [],
+    "downloaderRuntime": [
+      "icegaytube.tv",
+      "*.icegaytube.tv"
+    ]
+  },
+  "externalDependencies": [
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg",
+      "description": "Optional FFmpeg/FFprobe used to remux downloads to the Cove media output spec (faststart MP4, hvc1, AAC). Cove's bundled FFmpeg is found automatically; without it files are kept as downloaded.",
+      "required": false,
+      "configurationKeys": [
+        "ffmpegPath"
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "name": "ffmpegPath",
+      "displayName": "FFmpeg executable path",
+      "type": "STRING",
+      "description": "Path to ffmpeg executable. Defaults to Cove's bundled FFmpeg, then ffmpeg on PATH. FFprobe is expected next to it."
+    }
+  ]
+}
