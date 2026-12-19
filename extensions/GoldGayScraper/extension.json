@@ -1,0 +1,27 @@
+{
+  "id": "karinauts.scrapers.gold-gay",
+  "name": "Gold Gay Tube Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video metadata and search candidates from gold-gay.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "GoldGayScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "gold-gay.com",
+      "*.gold-gay.com"
+    ],
+    "scraperRuntime": [
+      "gold-gay.com",
+      "*.gold-gay.com"
+    ],
+    "downloaderRuntime": []
+  }
+}

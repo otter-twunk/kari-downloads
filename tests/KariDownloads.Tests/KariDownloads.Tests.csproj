@@ -64,6 +64,8 @@
         <ProjectReference Include="..\..\extensions\TnaflixDownloader\TnaflixDownloader.csproj" />
         <ProjectReference Include="..\..\extensions\TnaflixScraper\TnaflixScraper.csproj" />
         <ProjectReference Include="..\..\extensions\PlaybackStatsMaintainer\PlaybackStatsMaintainer.csproj" />
+        <ProjectReference Include="..\..\extensions\GoldGayDownloader\GoldGayDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\GoldGayScraper\GoldGayScraper.csproj" />
     <!-- EXTENSION_PROJECT_REFERENCES -->
   </ItemGroup>
 

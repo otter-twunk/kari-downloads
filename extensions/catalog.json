@@ -204,6 +204,18 @@
       "id": "karinauts.tools.playback-stats-maintainer",
       "path": "extensions/PlaybackStatsMaintainer",
       "tagPrefix": "playback-stats-maintainer/"
+    },
+    {
+      "name": "GoldGayDownloader",
+      "id": "karinauts.downloaders.gold-gay",
+      "path": "extensions/GoldGayDownloader",
+      "tagPrefix": "gold-gay-downloader/"
+    },
+    {
+      "name": "GoldGayScraper",
+      "id": "karinauts.scrapers.gold-gay",
+      "path": "extensions/GoldGayScraper",
+      "tagPrefix": "gold-gay-scraper/"
     }
   ]
 }
