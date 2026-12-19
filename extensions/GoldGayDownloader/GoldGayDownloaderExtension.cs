@@ -18,15 +18,31 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
     public const string DefaultStudioName = "Gold Gay Tube";
 
     private static readonly Regex GalleryPathRegex = new(
-        @"^/gal_id=(?<id>\d+)/?$",
+        @"/(?:[^/?#]+/)*gal_id=(?<id>\d+)/?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex GalleryQueryRegex = new(
+        @"(?:^|[?&])gal_id=(?<id>\d+)(?:&|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex MainH1Regex = new(
         @"(?is)<main\b[^>]*>.*?<h1\b[^>]*>(?<title>.*?)</h1>",
         RegexOptions.Compiled);
 
+    private static readonly Regex AnyH1Regex = new(
+        @"(?is)<h1\b[^>]*>(?<title>.*?)</h1>",
+        RegexOptions.Compiled);
+
+    private static readonly Regex HtmlTitleTagRegex = new(
+        @"(?is)<title\b[^>]*>(?<title>.*?)</title>",
+        RegexOptions.Compiled);
+
     private static readonly Regex TitleSuffixRegex = new(
-        @"\s*[-–|]\s*Gold\s+Gay\s*Tube\s*$",
+        @"\s*[-–|]\s*(?:www\.)?Gold\s*Gay\s*Tube(?:\.com)?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex WatchDescriptionTitleRegex = new(
+        @"^Watch\s+(?<title>.+?)\s+video\s*[-–|]\s*(?:www\.)?gold-gay\.com\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SourceTagRegex = new(
@@ -97,7 +113,8 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
             DownloaderEntity.Video,
             [
                 "https://gold-gay.com/gal_id=*",
-                "https://www.gold-gay.com/gal_id=*"
+                "https://www.gold-gay.com/gal_id=*",
+                "https://m.gold-gay.com/gal_id=*"
             ],
             DownloaderCapabilities.InlineMetadata
                 | DownloaderCapabilities.MultiQuality
@@ -145,8 +162,10 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
         if (!parsed.IsHls)
         {
             originalFilename = safeBase + ".mp4";
-            host.ReportProgress(15.0, "Downloading MP4 from Gold Gay Tube...");
-            downloadedPath = await DownloaderUtilities.DownloadToTempFileAsync(
+            host.ReportProgress(15.0, "Downloading MP4 from Gold Gay Tube (multi-connection)...");
+            // AhaCDN throttles single MP4 connections via nginx limit_rate (~263 KB/s) after a ~2.7 MB burst.
+            // Parallel 2 MB HTTP Range chunks keep each request inside the unthrottled burst window.
+            downloadedPath = await DownloaderUtilities.DownloadToTempFileParallelAsync(
                 client,
                 parsed.StreamUrl,
                 host,
@@ -154,7 +173,9 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
                 ct,
                 headers,
                 startProgress: 15.0,
-                endProgress: 92.0);
+                endProgress: 92.0,
+                maxConcurrency: 8,
+                chunkSizeBytes: 2 * 1024 * 1024);
         }
         else
         {
@@ -170,6 +191,7 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
                 qualityId: request.QualityId,
                 maxHeight: request.MaxHeight,
                 ffmpegBinary: FfmpegLocator.Resolve(_configuration, ExtensionId),
+                maxConcurrency: 8,
                 progressStart: 18.0,
                 progressEnd: 92.0,
                 progressLabel: "Gold Gay Tube segment",
@@ -184,7 +206,8 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
                 InlineVideoMetadata: parsed.Metadata),
             host,
             FfmpegLocator.Resolve(_configuration, ExtensionId),
-            ct);
+            ct,
+            requestUrl: request.Url);
     }
 
     internal static bool TryParseGalleryUrl(string? url, out string canonicalUrl, out string galleryId)
@@ -198,6 +221,9 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
             return false;
 
         var m = GalleryPathRegex.Match(uri.AbsolutePath);
+        if (!m.Success && !string.IsNullOrEmpty(uri.Query))
+            m = GalleryQueryRegex.Match(uri.Query);
+
         if (!m.Success)
             return false;
 
@@ -240,27 +266,7 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
             break;
         }
 
-        string? mainH1 = null;
-        var h1Match = MainH1Regex.Match(html);
-        if (h1Match.Success)
-        {
-            var cleaned = ScraperUtilities.CleanText(DownloaderUtilities.CleanHtmlFragment(h1Match.Groups["title"].Value));
-            if (!string.IsNullOrWhiteSpace(cleaned)
-                && !cleaned.Equals("Free gay porn videos", StringComparison.OrdinalIgnoreCase))
-            {
-                mainH1 = cleaned;
-            }
-        }
-
-        var rawTitle = mainH1
-            ?? structured.Title
-            ?? DownloaderUtilities.ExtractMetaContent(html, "og:title")
-            ?? DownloaderUtilities.ExtractHtmlTitle(html)
-            ?? $"Gold Gay Tube Video {galleryId}";
-
-        var title = TitleSuffixRegex.Replace(rawTitle, string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(title))
-            title = rawTitle.Trim();
+        var title = ExtractVideoTitle(html, structured, galleryId);
 
         var poster = VideoPosterRegex.Match(html) is { Success: true } pm
             ? WebUtility.HtmlDecode(pm.Groups["poster"].Value)
@@ -305,6 +311,57 @@ public sealed class GoldGayDownloaderExtension : CoveExtensionBase, IDownloaderP
         };
 
         return new ParsedGoldGayPage(title, galleryId, streamUrl, isHls, metadata);
+    }
+
+    internal static string ExtractVideoTitle(string html, ScraperUtilities.StructuredPageMetadata structured, string galleryId)
+    {
+        static bool IsBoilerplateTitle(string? candidate) =>
+            string.IsNullOrWhiteSpace(candidate)
+            || candidate.Equals("Free gay porn videos", StringComparison.OrdinalIgnoreCase)
+            || candidate.Equals("Gold Gay Tube", StringComparison.OrdinalIgnoreCase)
+            || candidate.Equals("Gold GayTube", StringComparison.OrdinalIgnoreCase)
+            || candidate.Equals("Gold Gay Tube - Free Gay Porn Videos", StringComparison.OrdinalIgnoreCase);
+
+        static string? CleanCandidate(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+            var cleaned = ScraperUtilities.CleanText(DownloaderUtilities.CleanHtmlFragment(raw));
+            if (string.IsNullOrWhiteSpace(cleaned))
+                return null;
+            cleaned = TitleSuffixRegex.Replace(cleaned, string.Empty).Trim();
+            return IsBoilerplateTitle(cleaned) ? null : cleaned;
+        }
+
+        var mainH1Match = MainH1Regex.Match(html);
+        if (mainH1Match.Success && CleanCandidate(mainH1Match.Groups["title"].Value) is { } mainTitle)
+            return mainTitle;
+
+        foreach (Match h1 in AnyH1Regex.Matches(html))
+        {
+            if (CleanCandidate(h1.Groups["title"].Value) is { } h1Title)
+                return h1Title;
+        }
+
+        if (CleanCandidate(structured.Title) is { } structuredTitle)
+            return structuredTitle;
+
+        var titleTagMatch = HtmlTitleTagRegex.Match(html);
+        if (titleTagMatch.Success && CleanCandidate(titleTagMatch.Groups["title"].Value) is { } pageTitle)
+            return pageTitle;
+
+        if (CleanCandidate(DownloaderUtilities.ExtractMetaContent(html, "og:title")) is { } ogTitle)
+            return ogTitle;
+
+        var desc = structured.Description ?? DownloaderUtilities.ExtractMetaContent(html, "description");
+        if (!string.IsNullOrWhiteSpace(desc))
+        {
+            var descMatch = WatchDescriptionTitleRegex.Match(desc.Trim());
+            if (descMatch.Success && CleanCandidate(descMatch.Groups["title"].Value) is { } descTitle)
+                return descTitle;
+        }
+
+        return $"Gold Gay Tube Video {galleryId}";
     }
 
     private static string? ExtractChannelTitle(string html, string detailsBlock)

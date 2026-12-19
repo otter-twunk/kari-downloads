@@ -196,4 +196,109 @@ public sealed class GoldGayDownloaderTests
         Assert.Equal(GoldGayDownloaderExtension.DefaultStudioName, result.InlineVideoMetadata.StudioName);
         Assert.Contains("fitness", result.InlineVideoMetadata.TagNames);
     }
+
+    [Fact]
+    public async Task DownloadToTempFileParallelAsync_AssemblesMultiChunk206RangesByteForByte()
+    {
+        var payload = new byte[900 * 1024]; // 900 KB across 4 x 256 KB chunks
+        for (var i = 0; i < payload.Length; i++)
+            payload[i] = (byte)((i * 31 + 7) & 0xFF);
+
+        var rangeRequests = 0;
+        using var handler = new RangeStubHandler(payload, () => Interlocked.Increment(ref rangeRequests));
+        using var client = new HttpClient(handler);
+        using var host = new FakeDownloaderHost();
+
+        var path = await KariDownloads.Shared.DownloaderUtilities.DownloadToTempFileParallelAsync(
+            client,
+            "https://ip123.ahcdn.com/video.mp4",
+            host,
+            "parallel-test.mp4",
+            CancellationToken.None,
+            maxConcurrency: 4,
+            chunkSizeBytes: 256 * 1024);
+
+        Assert.True(File.Exists(path));
+        Assert.Equal(payload, await File.ReadAllBytesAsync(path));
+        Assert.True(rangeRequests >= 4, $"Expected at least 4 range requests, got {rangeRequests}");
+    }
+
+    [Fact]
+    public async Task DownloadAsync_SkipsSiteLogoH1_AndExtractsTitleFromFallback()
+    {
+        const string pageUrl = "https://www.gold-gay.com/gal_id=12345";
+        const string mediaUrl = "https://vcdn03.gold-gay.com/video.mp4";
+        const string html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>Fallback Scene Title - Gold GayTube</title>
+                <meta name="description" content="Watch Fallback Scene Title video - www.gold-gay.com">
+            </head>
+            <body>
+                <header><div class="logo"><h1>Free gay porn videos</h1></div></header>
+                <div class="player">
+                    <video poster="https://icdn05.gold-gay.com/thumb.jpg">
+                        <source src="https://vcdn03.gold-gay.com/video.mp4" type="video/mp4">
+                    </video>
+                </div>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html)
+            .MapBytes(mediaUrl, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        var extension = new GoldGayDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                GoldGayDownloaderExtension.PrimaryDownloaderId,
+                pageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["gold-gay.com", "*.gold-gay.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("Fallback Scene Title.mp4", result.OriginalFilename);
+        Assert.NotNull(result.InlineVideoMetadata);
+        Assert.Equal("Fallback Scene Title", result.InlineVideoMetadata.Title);
+    }
+
+    private sealed class RangeStubHandler(byte[] data, Action onRequest) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onRequest();
+            var range = request.Headers.Range?.Ranges.FirstOrDefault();
+            if (range is not null)
+            {
+                var from = range.From ?? 0;
+                var to = Math.Min(range.To ?? (data.Length - 1), data.Length - 1);
+                var len = (int)(to - from + 1);
+                var slice = new byte[len];
+                Buffer.BlockCopy(data, (int)from, slice, 0, len);
+
+                var resp = new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent)
+                {
+                    RequestMessage = request,
+                    Content = new ByteArrayContent(slice)
+                };
+                resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("video/mp4");
+                resp.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, data.Length);
+                return Task.FromResult(resp);
+            }
+
+            var full = new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new ByteArrayContent(data)
+            };
+            full.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("video/mp4");
+            return Task.FromResult(full);
+        }
+    }
 }

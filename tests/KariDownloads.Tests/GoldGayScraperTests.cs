@@ -152,4 +152,72 @@ public sealed class GoldGayScraperTests
         Assert.Equal("2026-12-01", results[1].Date);
         Assert.Contains("https://www.gold-gay.com/gal_id=2853339", results[1].Urls);
     }
+
+    [Fact]
+    public async Task ScrapeVideoAsync_FallsBackToByNameSearch_AndScansAllCandidateUrls()
+    {
+        const string searchUrl = "https://www.gold-gay.com/s.php?query=Volleyball%20lad";
+        const string pageUrl = "https://www.gold-gay.com/gal_id=2853740";
+        const string searchHtml = """
+            <article class="thumb-item js-thumb">
+                <a href="/gal_id=2853740" title="Volleyball lad">
+                    <img data-src="https://icdn05.gold-gay.com/thumb.jpg">
+                    <h3 class="thumb-item__title">Volleyball lad</h3>
+                </a>
+            </article>
+            """;
+        const string pageHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>Volleyball lad - Gold GayTube</title>
+                <meta name="description" content="Watch Volleyball lad video - www.gold-gay.com">
+            </head>
+            <body>
+                <header><div class="logo"><h1>Free gay porn videos</h1></div></header>
+                <main>
+                    <h1>Volleyball lad</h1>
+                    <video poster="https://icdn05.gold-gay.com/thumb.jpg"></video>
+                    <div class="b-video-details">
+                        <div class="date-added">Added: <span>2026-12-18</span></div>
+                        <div>Tags: <a href="/s.php?query=volleyball">volleyball</a></div>
+                        <div class="clearfix"></div>
+                    </div>
+                </main>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(searchUrl, searchHtml)
+            .MapHtml(pageUrl, pageHtml);
+
+        var extension = new GoldGayScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        // ByName fallback (no URL provided)
+        var byName = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                GoldGayScraperExtension.PrimaryScraperId,
+                new VideoScrapeInput { Title = "Volleyball lad" },
+                new ScraperPermissions(["gold-gay.com", "*.gold-gay.com"])),
+            CancellationToken.None);
+
+        Assert.NotNull(byName);
+        Assert.Equal("Volleyball lad", byName.Title);
+        Assert.Equal("2853740", byName.Code);
+        Assert.Equal("2026-12-18", byName.Date);
+
+        // Multi-URL list where gold-gay.com is the second entry
+        var bySecondUrl = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                GoldGayScraperExtension.PrimaryScraperId,
+                new VideoScrapeInput { Urls = ["https://example.com/other", "https://m.gold-gay.com/gal_id=2853740"] },
+                new ScraperPermissions(["gold-gay.com", "*.gold-gay.com"])),
+            CancellationToken.None);
+
+        Assert.NotNull(bySecondUrl);
+        Assert.Equal("Volleyball lad", bySecondUrl.Title);
+        Assert.Equal("2853740", bySecondUrl.Code);
+    }
 }

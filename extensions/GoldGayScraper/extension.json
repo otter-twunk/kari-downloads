@@ -1,7 +1,7 @@
 {
   "id": "karinauts.scrapers.gold-gay",
   "name": "Gold Gay Tube Scraper",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Scrapes video metadata and search candidates from gold-gay.com.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
