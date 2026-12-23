@@ -89,7 +89,7 @@ public sealed class ExtensionUpdaterService
     private static HttpClient CreateDefaultHttpClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoveExtensionUpdater", "0.3.0"));
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoveExtensionUpdater", "0.3.1"));
         return client;
     }
 
@@ -462,7 +462,7 @@ public sealed class ExtensionUpdaterService
                     DownloadUrl = $"local-cache://{source.Id}/{fileName}",
                     FileName = fileName,
                     Sha256 = GetString(elem, "sha256"),
-                    UpdatedAt = GetString(elem, "updatedAt"),
+                    UpdatedAt = GetString(elem, "updatedAt") ?? (exists ? File.GetLastWriteTimeUtc(zipPath).ToString("O") : null),
                     Error = exists ? null : $"Cached package '{fileName}' not found on disk.",
                 });
             }
@@ -833,6 +833,8 @@ public sealed class ExtensionUpdaterService
         using var doc = await JsonDocument.ParseAsync(entryStream, cancellationToken: ct);
         var root = doc.RootElement;
 
+        var etag = res.Headers.ETag?.Tag;
+        var lastModified = res.Content.Headers.LastModified;
         var discovered = new DiscoveredExtensionItem
         {
             SourceId = source.Id,
@@ -845,10 +847,9 @@ public sealed class ExtensionUpdaterService
             Categories = GetStringList(root, "categories"),
             Description = GetString(root, "description"),
             DownloadUrl = source.Url,
+            UpdatedAt = lastModified?.UtcDateTime.ToString("O"),
         };
 
-        var etag = res.Headers.ETag?.Tag;
-        var lastModified = res.Content.Headers.LastModified;
         if (!string.IsNullOrWhiteSpace(etag) || lastModified.HasValue)
         {
             _zipCache[source.Url] = new CachedZipEntry(etag, lastModified, discovered);

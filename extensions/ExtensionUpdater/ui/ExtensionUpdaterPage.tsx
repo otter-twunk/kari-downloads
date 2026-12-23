@@ -15,6 +15,7 @@ import {
   FileJson,
   RotateCcw,
   Search,
+  Calendar,
 } from "@cove/runtime/lucide-react";
 
 type SourceKind = "local-cache" | "manifest-feed" | "static-zip" | "gitea-release" | "github-release";
@@ -84,6 +85,22 @@ export function compareSemver(a?: string | null, b?: string | null): number {
 
 function getItemKey(item: DiscoveredItem, idx?: number): string {
   return `${item.sourceId}:${item.extensionId || item.downloadUrl || idx || ""}`;
+}
+
+export function formatReleaseDate(value?: string | null): { label: string; full: string } | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const label = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  }).format(date);
+  const full = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date);
+  return { label, full };
 }
 
 function inferItemCategory(item: DiscoveredItem): "downloaders" | "scrapers" | "tools" {
@@ -813,6 +830,7 @@ export function ExtensionUpdaterPage() {
             {filteredItems.map(({ key, item, installed, hasUpdate, isUpToDate, category }) => {
               const log = statusLog[key];
               const isInstalling = updatingKey === key;
+              const releaseDate = formatReleaseDate(item.updatedAt);
               return (
                 <div key={key} className="p-4 flex flex-wrap items-center justify-between gap-4">
                   <div className="min-w-0 flex-1">
@@ -843,6 +861,16 @@ export function ExtensionUpdaterPage() {
                       {!installed && item.remoteVersion && (
                         <span className="text-xs px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400">
                           Available: v{item.remoteVersion}
+                        </span>
+                      )}
+                      {releaseDate && (
+                        <span
+                          className="text-[11px] px-1.5 py-0.5 rounded flex items-center gap-1"
+                          style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                          title={`Released: ${releaseDate.full}`}
+                        >
+                          <Calendar className="w-3 h-3 shrink-0" />
+                          {releaseDate.label}
                         </span>
                       )}
                       {item.minCoveVersion && (
