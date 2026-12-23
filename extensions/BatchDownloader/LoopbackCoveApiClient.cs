@@ -486,9 +486,15 @@ internal sealed class LoopbackCoveApiClient : IDisposable
                 return null;
 
             var users = await userService.ListAsync(ct);
-            var adminUser = users.FirstOrDefault(u => u.IsActive && !u.IsLocked && !u.IsSystem &&
-                    u.Roles.Any(r => r.Equals("Owner", StringComparison.OrdinalIgnoreCase) || r.Equals("Admin", StringComparison.OrdinalIgnoreCase)));
-            if (adminUser == null)
+            // Cove 1.9.0+ creates a passwordless Owner account at first start that cannot authenticate tokens
+            // until a password is set; prefer an Admin/Owner account with a password configured.
+            var eligibleAdmins = users
+                .Where(u => u.IsActive && !u.IsLocked && !u.IsSystem &&
+                    u.Roles.Any(r => r.Equals("Owner", StringComparison.OrdinalIgnoreCase) || r.Equals("Admin", StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(u => u.HasPassword)
+                .ToList();
+            var adminUser = eligibleAdmins.FirstOrDefault(u => u.HasPassword) ?? eligibleAdmins.FirstOrDefault();
+            if (adminUser == null || !adminUser.HasPassword)
                 return null;
 
             if (_activeTokenId.HasValue)
@@ -498,18 +504,25 @@ internal sealed class LoopbackCoveApiClient : IDisposable
             }
 
             var expires = now.AddHours(6).UtcDateTime;
-            var issued = await tokenService.CreateApiTokenAsync(
-                adminUser.Id,
-                "batch-downloader-ephemeral",
-                ScopedLoopbackPermissions,
-                expires,
-                CovePrincipal.System(),
-                ct);
+            try
+            {
+                var issued = await tokenService.CreateApiTokenAsync(
+                    adminUser.Id,
+                    "batch-downloader-ephemeral",
+                    ScopedLoopbackPermissions,
+                    expires,
+                    CovePrincipal.System(),
+                    ct);
 
-            _activeTokenId = issued.Id;
-            _activeRawToken = issued.PlaintextToken;
-            _activeTokenExpiresAt = new DateTimeOffset(expires, TimeSpan.Zero);
-            return _activeRawToken;
+                _activeTokenId = issued.Id;
+                _activeRawToken = issued.PlaintextToken;
+                _activeTokenExpiresAt = new DateTimeOffset(expires, TimeSpan.Zero);
+                return _activeRawToken;
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
         }
         finally
         {
