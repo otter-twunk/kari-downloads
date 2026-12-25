@@ -239,23 +239,27 @@ internal static class SitePolicyRegistry
             },
             CookiePrefixes: ["kt_"],
             PageInterval: TimeSpan.FromMilliseconds(350),
-            MediaConcurrency: 2),
+            MediaConcurrency: 6),
 
         new(
             SiteKey: "xvideos.com",
             PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "xvideos.com", "www.xvideos.com", "m.xvideos.com",
-                "xvideos2.com", "www.xvideos2.com",
-                "xvideos3.com", "www.xvideos3.com"
+                "xvideos2.com", "www.xvideos2.com", "m.xvideos2.com",
+                "xvideos3.com", "www.xvideos3.com", "m.xvideos3.com",
+                "xvideos4.com", "www.xvideos4.com", "m.xvideos4.com",
+                "xvideos5.com", "www.xvideos5.com", "m.xvideos5.com",
+                "xvideos.es", "www.xvideos.es", "m.xvideos.es",
+                "xvideos.red", "www.xvideos.red", "m.xvideos.red"
             },
             AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                "xvideos.com", "xvideos2.com", "xvideos3.com"
+                "xvideos.com", "xvideos2.com", "xvideos3.com", "xvideos4.com", "xvideos5.com", "xvideos.es", "xvideos.red"
             },
             PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                "xvideos.com", "xvideos-cdn.com"
+                "xvideos.com", "xvideos-cdn.com", "cdn77.org", "xnxx-cdn.com", "red-cdn.com", "gold-cdn.com", "others-cdn.com"
             },
             ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
             {
@@ -263,7 +267,7 @@ internal static class SitePolicyRegistry
             },
             CookiePrefixes: ["xv_"],
             PageInterval: TimeSpan.FromMilliseconds(350),
-            MediaConcurrency: 4),
+            MediaConcurrency: 12),
 
         new(
             SiteKey: "xhamster.com",

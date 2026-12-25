@@ -221,4 +221,73 @@ public sealed class GayporntubeDownloaderTests
         Assert.Contains("Austin Wolf", parsed.PerformerNames);
         Assert.Contains("Sean Cody", parsed.PerformerNames);
     }
+
+    [Fact]
+    public async Task DownloadAsync_ParallelRangeResumesMidChunkTruncation()
+    {
+        // Build a deterministic 2.5 MB MP4-prefixed payload spanning 3 x 1 MB chunks.
+        const int totalSize = (2 * 1024 * 1024) + (512 * 1024);
+        var payload = new byte[totalSize];
+        payload[3] = 0x18;
+        payload[4] = (byte)'f';
+        payload[5] = (byte)'t';
+        payload[6] = (byte)'y';
+        payload[7] = (byte)'p';
+        for (var i = 8; i < totalSize; i++)
+            payload[i] = (byte)((i * 31) & 0xFF);
+
+        var truncatedChunk1Once = 0;
+        var chunk1ResumeSeen = 0;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(SamplePageUrl, RealisticVideoHtml)
+            .MapResponse(MediaStreamUrl, req =>
+            {
+                var range = req.Headers.Range?.Ranges.FirstOrDefault();
+                Assert.NotNull(range);
+                var from = (int)(range!.From ?? 0);
+                var to = (int)Math.Min(range.To ?? (totalSize - 1), totalSize - 1);
+                var length = to - from + 1;
+
+                // Simulate GayPornTube remote_control.php cutting off chunk 1 mid-response on first attempt.
+                byte[] slice;
+                if (from == 1024 * 1024 && Interlocked.Exchange(ref truncatedChunk1Once, 1) == 0)
+                {
+                    slice = payload.AsSpan(from, 512 * 1024).ToArray();
+                }
+                else
+                {
+                    if (from == (1024 * 1024) + (512 * 1024))
+                        Interlocked.Exchange(ref chunk1ResumeSeen, 1);
+                    slice = payload.AsSpan(from, length).ToArray();
+                }
+
+                var content = new ByteArrayContent(slice);
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("video/mp4");
+                content.Headers.ContentLength = slice.Length;
+                content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, totalSize);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent)
+                {
+                    RequestMessage = req,
+                    Content = content
+                };
+            });
+
+        var extension = new GayporntubeDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                GayporntubeDownloaderExtension.PrimaryDownloaderId,
+                SamplePageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["gayporntube.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal(1, Volatile.Read(ref chunk1ResumeSeen));
+        var downloadedBytes = await File.ReadAllBytesAsync(Path.Combine(harness.TempDirectory, result.LocalPath));
+        Assert.Equal(payload, downloadedBytes);
+    }
 }

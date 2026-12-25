@@ -151,6 +151,10 @@ internal static class HlsDownloadHelper
         {
             throw;
         }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        {
+            throw;
+        }
         catch
         {
             if (string.IsNullOrWhiteSpace(ffmpegBinary) || !IsFfmpegAvailable(ffmpegBinary))
@@ -394,8 +398,12 @@ internal static class HlsDownloadHelper
         var completedLock = new object();
         var completed = new Dictionary<int, byte[]>(maxWindow);
         Exception? workerError = null;
+        var startTick = Environment.TickCount64;
+        long totalBytesWritten = 0;
+        var lastReportTick = startTick;
+        var lastReportedPct = progressStart;
 
-        await using var output = new FileStream(destinationTsPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true);
+        await using var output = new FileStream(destinationTsPath, FileMode.Create, FileAccess.Write, FileShare.None, 262144, useAsync: true);
 
         var writerTask = Task.Run(async () =>
         {
@@ -417,11 +425,21 @@ internal static class HlsDownloadHelper
                         break;
 
                     await output.WriteAsync(data, token);
+                    totalBytesWritten += data.Length;
                     nextIndex++;
                     windowSlots.Release();
 
                     var pct = progressStart + (span * nextIndex / total);
-                    host.ReportProgress(pct, $"Downloading {label} {nextIndex}/{total}...");
+                    var now = Environment.TickCount64;
+                    if (nextIndex == total || nextIndex == 1 || pct - lastReportedPct >= 1.5 || now - lastReportTick >= 250)
+                    {
+                        lastReportedPct = pct;
+                        lastReportTick = now;
+                        var elapsedSec = Math.Max(0.1, (now - startTick) / 1000.0);
+                        var mbDone = totalBytesWritten / (1024.0 * 1024.0);
+                        var mbPerSec = mbDone / elapsedSec;
+                        host.ReportProgress(pct, $"Downloading {label} {nextIndex}/{total} ({mbDone:F1} MB, {mbPerSec:F1} MB/s)...");
+                    }
                 }
             }
         }, token);
@@ -496,13 +514,15 @@ internal static class HlsDownloadHelper
         Func<string, HttpRequestMessage>? createSegmentRequest,
         CancellationToken ct)
     {
+        const int maxAttempts = 5;
+        var segmentTimeout = TimeSpan.FromSeconds(25);
         Exception? lastError = null;
-        for (var attempt = 1; attempt <= 4; attempt++)
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             if (attempt > 1)
             {
-                var delayMs = (250 * (1 << (attempt - 1))) + Random.Shared.Next(50, 200);
+                var delayMs = (250 * (1 << Math.Min(attempt - 1, 4))) + Random.Shared.Next(50, 200);
                 await Task.Delay(delayMs, ct);
             }
 
@@ -511,7 +531,10 @@ internal static class HlsDownloadHelper
                 using var req = createSegmentRequest != null
                     ? createSegmentRequest(segmentUrl)
                     : CreateRequest(segmentUrl, headers);
-                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
+                using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                attemptCts.CancelAfter(segmentTimeout);
+
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, attemptCts.Token);
 
                 if (resp.StatusCode == HttpStatusCode.TooManyRequests)
                 {
@@ -530,19 +553,19 @@ internal static class HlsDownloadHelper
                 if (!resp.IsSuccessStatusCode)
                 {
                     var code = (int)resp.StatusCode;
-                    if (code is >= 500 and <= 504 && attempt < 4)
+                    if (code is >= 500 and <= 504 && attempt < maxAttempts)
                         continue;
 
                     resp.EnsureSuccessStatusCode();
                 }
 
-                return await resp.Content.ReadAsByteArrayAsync(ct);
+                return await resp.Content.ReadAsByteArrayAsync(attemptCts.Token);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
-            catch (Exception ex) when (attempt < 4)
+            catch (Exception ex) when (attempt < maxAttempts)
             {
                 lastError = ex;
             }
@@ -635,6 +658,8 @@ internal static class HlsDownloadHelper
         psi.ArgumentList.Add("1");
         psi.ArgumentList.Add("-reconnect_delay_max");
         psi.ArgumentList.Add("5");
+        psi.ArgumentList.Add("-rw_timeout");
+        psi.ArgumentList.Add("30000000");
         psi.ArgumentList.Add("-analyzeduration");
         psi.ArgumentList.Add("5000000");
         psi.ArgumentList.Add("-probesize");
@@ -663,7 +688,7 @@ internal static class HlsDownloadHelper
 
         var readErrorTask = Task.Run(async () =>
         {
-            while (!process.HasExited && !ct.IsCancellationRequested)
+            while (!ct.IsCancellationRequested)
             {
                 var line = await process.StandardError.ReadLineAsync(ct);
                 if (line == null)
@@ -729,7 +754,22 @@ internal static class HlsDownloadHelper
         if (headers != null)
         {
             foreach (var (k, v) in headers)
+            {
+                if (string.IsNullOrWhiteSpace(v))
+                    continue;
+
+                if (string.Equals(k, "Referer", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Uri.TryCreate(v.Trim(), UriKind.Absolute, out var refUri)
+                        && (refUri.Scheme == Uri.UriSchemeHttps || refUri.Scheme == Uri.UriSchemeHttp))
+                    {
+                        result[k] = refUri.AbsoluteUri;
+                    }
+                    continue;
+                }
+
                 result[k] = v;
+            }
         }
 
         return result;

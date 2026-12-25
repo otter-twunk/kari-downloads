@@ -109,6 +109,10 @@ public sealed class XvideosDownloaderTests
     [InlineData("https://m.xvideos.com/video76943861/legacy_numeric", true)]
     [InlineData("https://www.xvideos.com/embedframe/uvphhfo3833", true)]
     [InlineData("https://www.xvideos2.com/video.uvphhfo3833/mirror_scene", true)]
+    [InlineData("https://www.xvideos4.com/video.uvphhfo3833/mirror_scene", true)]
+    [InlineData("https://www.xvideos.es/video.uvphhfo3833/spanish_mirror", true)]
+    [InlineData("https://www.xvideos.red/video.uvphhfo3833/red_mirror", true)]
+    [InlineData("https://www.xvideos.com/prof-video-click/model/sample_user/video.uvphhfo3833/profile_scene", true)]
     [InlineData("https://www.xvideos.com/", false)]
     [InlineData("https://www.xvideos.com/tags/hd", false)]
     [InlineData("https://example.com/video.uvphhfo3833/other", false)]
@@ -204,6 +208,82 @@ public sealed class XvideosDownloaderTests
 
         Assert.NotNull(cappedResult);
         Assert.Equal("SEG720", await File.ReadAllTextAsync(Path.Combine(harness.TempDirectory, cappedResult.LocalPath)));
+    }
+
+    [Fact]
+    public async Task DownloadAsync_FallsBackToMp4_WhenHlsFails()
+    {
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(MainPageUrl, SampleMainHtml)
+            .MapHtml(EmbedUrl, SampleEmbedHtml)
+            .MapResponse(HlsMasterUrl, req => new HttpResponseMessage(System.Net.HttpStatusCode.NotFound) { RequestMessage = req })
+            .MapBytes(Mp4HighUrl, Encoding.UTF8.GetBytes("MP4HIGH_FALLBACK"), "video/mp4");
+
+        var extension = new XvideosDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                XvideosDownloaderExtension.PrimaryDownloaderId,
+                MainPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["xvideos.com", "xvideos-cdn.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("Sample Hotel Scene.mp4", result.OriginalFilename);
+        Assert.Equal("MP4HIGH_FALLBACK", await File.ReadAllTextAsync(Path.Combine(harness.TempDirectory, result.LocalPath)));
+    }
+
+    [Fact]
+    public async Task DownloadAsync_RetriesTransientEmbedFailure_AndUnescapesJsUrls()
+    {
+        const string escapedEmbedHtml = """
+            <!doctype html>
+            <html><body><script>
+                html5player.setVideoTitle("Caf\u00e9 Scene");
+                html5player.setEncodedIdVideo('uvphhfo3833');
+                html5player.setVideoURL('/video.uvphhfo3833/café_scene');
+                html5player.setVideoHLS('https:\/\/hls-cdn77.xvideos-cdn.com\/token123\/9734a8cf\/0\/hls.m3u8');
+                html5player.setVideoUrlHigh('https:\/\/mp4-cdn77.xvideos-cdn.com\/9734a8cf\/0\/video_360p.mp4?secure=high');
+            </script></body></html>
+            """;
+
+        var embedCalls = 0;
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(MainPageUrl, SampleMainHtml)
+            .MapResponse(EmbedUrl, req =>
+            {
+                embedCalls++;
+                if (embedCalls == 1)
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway) { RequestMessage = req };
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    RequestMessage = req,
+                    Content = new StringContent(escapedEmbedHtml, Encoding.UTF8, "text/html")
+                };
+            })
+            .MapBytes(HlsMasterUrl, Encoding.UTF8.GetBytes(SampleMasterM3u8), "application/vnd.apple.mpegurl")
+            .MapBytes(Hls1080Url, Encoding.UTF8.GetBytes(Sample1080M3u8), "application/vnd.apple.mpegurl")
+            .MapBytes(Hls1080Seg0, Encoding.UTF8.GetBytes("SEG0"), "video/mp2t")
+            .MapBytes(Hls1080Seg1, Encoding.UTF8.GetBytes("SEG1"), "video/mp2t");
+
+        var extension = new XvideosDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                XvideosDownloaderExtension.PrimaryDownloaderId,
+                MainPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["xvideos.com", "xvideos-cdn.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.True(embedCalls >= 2);
+        Assert.Equal("SEG0SEG1", await File.ReadAllTextAsync(Path.Combine(harness.TempDirectory, result.LocalPath)));
     }
 
     private static FakeDownloaderHost CreateFixtureHarness()

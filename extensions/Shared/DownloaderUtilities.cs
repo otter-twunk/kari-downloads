@@ -357,9 +357,10 @@ internal static class DownloaderUtilities
 
     /// <summary>
     /// Downloads a remote media file to <paramref name="host"/>.TempDirectory using parallel HTTP Range requests
-    /// when the server supports <c>206 Partial Content</c>. Overcomes per-connection CDN throttling (such as
-    /// AhaCDN <c>limit_rate</c> with per-request burst windows) while seamlessly falling back to single-stream
-    /// download when the server returns <c>200 OK</c> or the file fits in a single chunk.
+    /// when the server supports <c>206 Partial Content</c>. Overcomes per-connection CDN/PHP throttling (such as
+    /// AhaCDN <c>limit_rate</c> or GayPornTube <c>remote_control.php</c> ~60s execution cutoffs) with per-read
+    /// idle timeouts and mid-chunk byte-offset resume, while seamlessly falling back to single-stream download
+    /// when the server returns <c>200 OK</c> or the file fits in a single chunk.
     /// </summary>
     public static async Task<string> DownloadToTempFileParallelAsync(
         HttpClient client,
@@ -372,13 +373,17 @@ internal static class DownloaderUtilities
         double endProgress = 95.0,
         int maxConcurrency = 8,
         long chunkSizeBytes = 2 * 1024 * 1024,
-        RequestSessionContext? sessionOverride = null)
+        RequestSessionContext? sessionOverride = null,
+        TimeSpan? idleReadTimeout = null,
+        int maxAttemptsPerChunk = 6)
     {
         Directory.CreateDirectory(host.TempDirectory);
         var sanitizedLocalName = SanitizeFileName(localFileName, "downloaded.bin");
         var destinationPath = Path.Combine(host.TempDirectory, sanitizedLocalName);
         var effectiveConcurrency = Math.Clamp(maxConcurrency, 1, 16);
         var effectiveChunkSize = Math.Max(256 * 1024L, chunkSizeBytes);
+        var effectiveIdleTimeout = idleReadTimeout is { } t && t > TimeSpan.Zero ? t : TimeSpan.FromSeconds(20);
+        var effectiveMaxAttempts = Math.Clamp(maxAttemptsPerChunk, 1, 10);
 
         var mediaUri = new Uri(mediaUrl);
         var session = sessionOverride != null &&
@@ -386,97 +391,381 @@ internal static class DownloaderUtilities
             ? sessionOverride
             : await KariDownloadsBridge.GetSessionHeadersForUriAsync(mediaUri, AccessOperation.Media, ct);
 
-        using var initialRequest = new HttpRequestMessage(HttpMethod.Get, mediaUri);
-        EffectiveHeaders.Apply(initialRequest, headers, session, EffectiveHeaders.DefaultUserAgent);
-        initialRequest.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, effectiveChunkSize - 1);
-
-        using var initialResponse = await client.SendAsync(initialRequest, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (initialResponse.StatusCode == HttpStatusCode.TooManyRequests ||
-            initialResponse.StatusCode == HttpStatusCode.Unauthorized ||
-            initialResponse.StatusCode == HttpStatusCode.Forbidden ||
-            initialResponse.Headers.Contains("cf-mitigated"))
+        HttpResponseMessage? initialResponse = null;
+        Exception? initialError = null;
+        for (var initAttempt = 1; initAttempt <= Math.Min(3, effectiveMaxAttempts); initAttempt++)
         {
-            var siteKey = KariDownloadsBridge.NormalizeSiteKey(mediaUri.IdnHost) ?? mediaUri.IdnHost;
-            var failure = AccessClassifier.Classify(initialResponse, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
-            if (failure != null)
-            {
-                if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired or AccessKind.LoginRequired)
-                {
-                    var legacyKind = failure.Kind switch
-                    {
-                        AccessKind.RateLimited => SiteBarrierKind.RateLimited,
-                        AccessKind.ChallengeRequired => SiteBarrierKind.ChallengeRequired,
-                        _ => SiteBarrierKind.LoginRequired
-                    };
-                    await KariDownloadsBridge.ReportBarrierAsync(mediaUrl, legacyKind, AccessWire.FormatUserMessage(failure), failure.RetryAt, ct);
-                }
-                throw AccessWire.ToCompatibleException(failure);
-            }
-        }
-        initialResponse.EnsureSuccessStatusCode();
+            ct.ThrowIfCancellationRequested();
+            if (initAttempt > 1)
+                await Task.Delay(TimeSpan.FromMilliseconds(300 * initAttempt + Random.Shared.Next(50, 200)), ct);
 
-        var mediaType = initialResponse.Content.Headers.ContentType?.MediaType;
-        if (!string.IsNullOrWhiteSpace(mediaType) &&
-            (mediaType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
-             mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
-             mediaType.Equals("text/plain", StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new InvalidDataException($"NON_MEDIA_RESPONSE ({mediaType})");
-        }
-
-        var contentRange = initialResponse.Content.Headers.ContentRange;
-        var canParallel = initialResponse.StatusCode == HttpStatusCode.PartialContent
-            && contentRange is { HasLength: true, Length: > 0 }
-            && contentRange.Length.Value > effectiveChunkSize;
-
-        if (!canParallel)
-        {
-            var totalBytes = initialResponse.Content.Headers.ContentLength;
-            await using var input = await initialResponse.Content.ReadAsStreamAsync(ct);
             try
             {
-                await using var output = new FileStream(
+                using var initialRequest = new HttpRequestMessage(HttpMethod.Get, mediaUri);
+                EffectiveHeaders.Apply(initialRequest, headers, session, EffectiveHeaders.DefaultUserAgent);
+                initialRequest.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, effectiveChunkSize - 1);
+
+                using var initTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                initTimeoutCts.CancelAfter(effectiveIdleTimeout);
+
+                var resp = await client.SendAsync(initialRequest, HttpCompletionOption.ResponseHeadersRead, initTimeoutCts.Token);
+                if (resp.StatusCode == HttpStatusCode.TooManyRequests ||
+                    resp.StatusCode == HttpStatusCode.Unauthorized ||
+                    resp.StatusCode == HttpStatusCode.Forbidden ||
+                    resp.Headers.Contains("cf-mitigated"))
+                {
+                    var siteKey = KariDownloadsBridge.NormalizeSiteKey(mediaUri.IdnHost) ?? mediaUri.IdnHost;
+                    var failure = AccessClassifier.Classify(resp, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
+                    resp.Dispose();
+                    if (failure != null)
+                    {
+                        if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired or AccessKind.LoginRequired)
+                        {
+                            var legacyKind = failure.Kind switch
+                            {
+                                AccessKind.RateLimited => SiteBarrierKind.RateLimited,
+                                AccessKind.ChallengeRequired => SiteBarrierKind.ChallengeRequired,
+                                _ => SiteBarrierKind.LoginRequired
+                            };
+                            await KariDownloadsBridge.ReportBarrierAsync(mediaUrl, legacyKind, AccessWire.FormatUserMessage(failure), failure.RetryAt, ct);
+                        }
+                        throw AccessWire.ToCompatibleException(failure);
+                    }
+                    throw new HttpRequestException($"Initial media request rejected for {mediaUri}");
+                }
+
+                if ((int)resp.StatusCode is >= 500 and <= 504 && initAttempt < Math.Min(3, effectiveMaxAttempts))
+                {
+                    resp.Dispose();
+                    continue;
+                }
+
+                resp.EnsureSuccessStatusCode();
+                initialResponse = resp;
+                break;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (initAttempt < Math.Min(3, effectiveMaxAttempts) && !AccessWire.TryRead(ex, out _))
+            {
+                initialError = ex;
+            }
+        }
+
+        if (initialResponse is null)
+            throw new HttpRequestException($"Failed to start media download from {mediaUri}: {initialError?.Message}", initialError);
+
+        using (initialResponse)
+        {
+            var mediaType = initialResponse.Content.Headers.ContentType?.MediaType;
+            if (!string.IsNullOrWhiteSpace(mediaType) &&
+                (mediaType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
+                 mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+                 mediaType.Equals("text/plain", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidDataException($"NON_MEDIA_RESPONSE ({mediaType})");
+            }
+
+            var contentRange = initialResponse.Content.Headers.ContentRange;
+            var canParallel = initialResponse.StatusCode == HttpStatusCode.PartialContent
+                && contentRange is { HasLength: true, Length: > 0 }
+                && contentRange.Length.Value > effectiveChunkSize;
+
+            if (!canParallel)
+            {
+                var totalBytes = initialResponse.Content.Headers.ContentLength;
+                await using var input = await initialResponse.Content.ReadAsStreamAsync(ct);
+                try
+                {
+                    await using var output = new FileStream(
+                        destinationPath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        bufferSize: 64 * 1024,
+                        useAsync: true);
+
+                    var buffer = new byte[64 * 1024];
+                    long totalRead = 0;
+                    var lastReportedProgress = startProgress;
+                    var lastReportTick = Environment.TickCount64;
+                    int bytesRead;
+                    var sniffed = false;
+                    while ((bytesRead = await input.ReadAsync(buffer, ct)) > 0)
+                    {
+                        if (!sniffed)
+                        {
+                            sniffed = true;
+                            if (LooksLikeHtmlOrJsonError(buffer.AsSpan(0, bytesRead)))
+                                throw new InvalidDataException("NON_MEDIA_RESPONSE (HTML/JSON payload)");
+                        }
+
+                        await output.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
+                        totalRead += bytesRead;
+
+                        if (totalBytes is > 0)
+                        {
+                            var fraction = Math.Clamp((double)totalRead / totalBytes.Value, 0.0, 1.0);
+                            var progress = startProgress + (endProgress - startProgress) * fraction;
+                            var now = Environment.TickCount64;
+                            if (progress - lastReportedProgress >= 0.5 || now - lastReportTick >= 250)
+                            {
+                                lastReportedProgress = progress;
+                                lastReportTick = now;
+                                host.ReportProgress(progress, $"Downloaded {totalRead / 1024:N0} KB of {totalBytes.Value / 1024:N0} KB");
+                            }
+                        }
+                    }
+
+                    if (totalRead == 0 || (totalBytes is > 0 && totalRead != totalBytes.Value))
+                        throw new InvalidDataException("INCOMPLETE_MEDIA");
+                }
+                catch
+                {
+                    try { if (File.Exists(destinationPath)) File.Delete(destinationPath); } catch { }
+                    throw;
+                }
+
+                host.ReportProgress(endProgress, "Download complete.");
+                return destinationPath;
+            }
+
+            var totalLength = contentRange!.Length!.Value;
+            var resolvedUri = initialResponse.RequestMessage?.RequestUri is { IsAbsoluteUri: true } finalUri
+                ? finalUri
+                : mediaUri;
+            var startTick = Environment.TickCount64;
+            long totalWritten = 0;
+            var lastTick = startTick;
+            var lastPct = startProgress;
+            var progressLock = new object();
+
+            void ReportParallelProgress(long written)
+            {
+                var fraction = Math.Clamp((double)written / totalLength, 0.0, 1.0);
+                var progress = startProgress + (endProgress - startProgress) * fraction;
+                var now = Environment.TickCount64;
+                lock (progressLock)
+                {
+                    if (progress - lastPct < 0.5 && now - lastTick < 250)
+                        return;
+                    lastPct = progress;
+                    lastTick = now;
+                }
+
+                var elapsedSec = Math.Max(0.1, (now - startTick) / 1000.0);
+                var mbPerSec = written / (1024.0 * 1024.0) / elapsedSec;
+                host.ReportProgress(
+                    progress,
+                    $"Downloaded {written / (1024.0 * 1024.0):F1} MB of {totalLength / (1024.0 * 1024.0):F1} MB ({mbPerSec:F1} MB/s)");
+            }
+
+            try
+            {
+                using var fileHandle = File.OpenHandle(
                     destinationPath,
                     FileMode.Create,
                     FileAccess.Write,
                     FileShare.None,
-                    bufferSize: 64 * 1024,
-                    useAsync: true);
+                    FileOptions.Asynchronous,
+                    preallocationSize: totalLength);
 
-                var buffer = new byte[64 * 1024];
-                long totalRead = 0;
-                var lastReportedProgress = startProgress;
-                var lastReportTick = Environment.TickCount64;
-                int bytesRead;
-                var sniffed = false;
-                while ((bytesRead = await input.ReadAsync(buffer, ct)) > 0)
+                // Stream chunk 0 from the initial 206 response directly to offset 0.
+                // If chunk 0 terminates early or stalls after delivering partial bytes, keep what was written
+                // and let the parallel range loop resume seamlessly from firstChunkWritten.
+                long firstChunkWritten = 0;
+                try
                 {
-                    if (!sniffed)
+                    await using var firstStream = await initialResponse.Content.ReadAsStreamAsync(ct);
+                    var buffer = new byte[64 * 1024];
+                    var sniffed = false;
+                    while (true)
                     {
-                        sniffed = true;
-                        if (LooksLikeHtmlOrJsonError(buffer.AsSpan(0, bytesRead)))
-                            throw new InvalidDataException("NON_MEDIA_RESPONSE (HTML/JSON payload)");
-                    }
+                        using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readTimeoutCts.CancelAfter(effectiveIdleTimeout);
+                        var read = await firstStream.ReadAsync(buffer, readTimeoutCts.Token);
+                        if (read == 0)
+                            break;
 
-                    await output.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
-                    totalRead += bytesRead;
-
-                    if (totalBytes is > 0)
-                    {
-                        var fraction = Math.Clamp((double)totalRead / totalBytes.Value, 0.0, 1.0);
-                        var progress = startProgress + (endProgress - startProgress) * fraction;
-                        var now = Environment.TickCount64;
-                        if (progress - lastReportedProgress >= 0.5 || now - lastReportTick >= 250)
+                        if (!sniffed)
                         {
-                            lastReportedProgress = progress;
-                            lastReportTick = now;
-                            host.ReportProgress(progress, $"Downloaded {totalRead / 1024:N0} KB of {totalBytes.Value / 1024:N0} KB");
+                            sniffed = true;
+                            if (LooksLikeHtmlOrJsonError(buffer.AsSpan(0, read)))
+                                throw new InvalidDataException("NON_MEDIA_RESPONSE (HTML/JSON payload)");
                         }
+
+                        var maxAllowed = totalLength - firstChunkWritten;
+                        if (read > maxAllowed)
+                            read = (int)maxAllowed;
+                        if (read <= 0)
+                            break;
+
+                        await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, read), firstChunkWritten, ct);
+                        firstChunkWritten += read;
+                        var currentTotal = Interlocked.Add(ref totalWritten, read);
+                        ReportParallelProgress(currentTotal);
                     }
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (InvalidDataException)
+                {
+                    throw;
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    // Chunk 0 stalled or ended early; remaining bytes (including offset 0 if 0 bytes read)
+                    // will be fetched by the resilient parallel range workers below.
+                }
 
-                if (totalRead == 0 || (totalBytes is > 0 && totalRead != totalBytes.Value))
-                    throw new InvalidDataException("INCOMPLETE_MEDIA");
+                // Build remaining chunk ranges starting after whatever chunk 0 actually delivered.
+                var ranges = new List<(long Start, long End)>();
+                for (var offset = firstChunkWritten; offset < totalLength; offset += effectiveChunkSize)
+                {
+                    var end = Math.Min(offset + effectiveChunkSize - 1, totalLength - 1);
+                    ranges.Add((offset, end));
+                }
+
+                using var semaphore = new SemaphoreSlim(effectiveConcurrency, effectiveConcurrency);
+                using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var batchToken = batchCts.Token;
+
+                var tasks = ranges.Select(range => Task.Run(async () =>
+                {
+                    await semaphore.WaitAsync(batchToken);
+                    try
+                    {
+                        var expectedBytes = range.End - range.Start + 1;
+                        long chunkWritten = 0;
+                        Exception? lastError = null;
+                        var failedAttempts = 0;
+
+                        while (chunkWritten < expectedBytes)
+                        {
+                            batchToken.ThrowIfCancellationRequested();
+                            var currentStart = range.Start + chunkWritten;
+                            var attemptStartWritten = chunkWritten;
+
+                            try
+                            {
+                                using var chunkReq = new HttpRequestMessage(HttpMethod.Get, resolvedUri);
+                                EffectiveHeaders.Apply(chunkReq, headers, session, EffectiveHeaders.DefaultUserAgent);
+                                chunkReq.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(currentStart, range.End);
+
+                                using var headerTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(batchToken);
+                                headerTimeoutCts.CancelAfter(effectiveIdleTimeout);
+
+                                using var chunkResp = await client.SendAsync(chunkReq, HttpCompletionOption.ResponseHeadersRead, headerTimeoutCts.Token);
+
+                                if (chunkResp.StatusCode == HttpStatusCode.TooManyRequests)
+                                {
+                                    failedAttempts++;
+                                    if (failedAttempts < effectiveMaxAttempts)
+                                    {
+                                        var retryAfterSec = chunkResp.Headers.RetryAfter?.Delta?.TotalSeconds ?? (0.5 * failedAttempts);
+                                        var delayMs = (int)Math.Min(10_000, Math.Max(400, retryAfterSec * 1000)) + Random.Shared.Next(100, 400);
+                                        await Task.Delay(delayMs, batchToken);
+                                        continue;
+                                    }
+
+                                    var siteKey = KariDownloadsBridge.NormalizeSiteKey(resolvedUri.IdnHost) ?? resolvedUri.IdnHost;
+                                    var failure = AccessClassifier.Classify(chunkResp, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
+                                    if (failure != null)
+                                    {
+                                        await KariDownloadsBridge.ReportBarrierAsync(mediaUrl, SiteBarrierKind.RateLimited, AccessWire.FormatUserMessage(failure), failure.RetryAt, batchToken);
+                                        throw AccessWire.ToCompatibleException(failure);
+                                    }
+                                }
+
+                                if (chunkResp.StatusCode == HttpStatusCode.Unauthorized ||
+                                    chunkResp.StatusCode == HttpStatusCode.Forbidden ||
+                                    chunkResp.Headers.Contains("cf-mitigated"))
+                                {
+                                    var siteKey = KariDownloadsBridge.NormalizeSiteKey(resolvedUri.IdnHost) ?? resolvedUri.IdnHost;
+                                    var failure = AccessClassifier.Classify(chunkResp, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
+                                    if (failure != null)
+                                        throw AccessWire.ToCompatibleException(failure);
+                                }
+
+                                chunkResp.EnsureSuccessStatusCode();
+                                if (chunkResp.StatusCode != HttpStatusCode.PartialContent)
+                                    throw new InvalidDataException($"UNEXPECTED_RANGE_STATUS ({(int)chunkResp.StatusCode})");
+
+                                await using var chunkStream = await chunkResp.Content.ReadAsStreamAsync(batchToken);
+                                var buffer = new byte[64 * 1024];
+                                var sniffFirstBytes = currentStart == 0;
+                                while (chunkWritten < expectedBytes)
+                                {
+                                    using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(batchToken);
+                                    readTimeoutCts.CancelAfter(effectiveIdleTimeout);
+
+                                    var read = await chunkStream.ReadAsync(buffer, readTimeoutCts.Token);
+                                    if (read == 0)
+                                        break;
+
+                                    if (sniffFirstBytes)
+                                    {
+                                        sniffFirstBytes = false;
+                                        if (LooksLikeHtmlOrJsonError(buffer.AsSpan(0, read)))
+                                            throw new InvalidDataException("NON_MEDIA_RESPONSE (HTML/JSON payload)");
+                                    }
+
+                                    if (chunkWritten + read > expectedBytes)
+                                        read = (int)(expectedBytes - chunkWritten);
+                                    if (read <= 0)
+                                        break;
+
+                                    await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, read), range.Start + chunkWritten, batchToken);
+                                    chunkWritten += read;
+                                    var currentTotal = Interlocked.Add(ref totalWritten, read);
+                                    ReportParallelProgress(currentTotal);
+                                }
+
+                                if (chunkWritten < expectedBytes)
+                                    throw new InvalidDataException($"INCOMPLETE_RANGE ({chunkWritten}/{expectedBytes})");
+                            }
+                            catch (OperationCanceledException) when (batchToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (!AccessWire.TryRead(ex, out _) && (ex is not InvalidDataException || ex.Message.StartsWith("INCOMPLETE_RANGE", StringComparison.Ordinal)))
+                            {
+                                // Mid-chunk resume: if we made forward progress before EOF/stall, don't burn
+                                // the full retry budget as aggressively, and keep all already-written bytes.
+                                var madeProgress = chunkWritten > attemptStartWritten;
+                                failedAttempts++;
+                                lastError = ex;
+
+                                var maxAllowedFailures = madeProgress ? effectiveMaxAttempts + 4 : effectiveMaxAttempts;
+                                if (failedAttempts >= maxAllowedFailures)
+                                    throw;
+
+                                var backoffMs = madeProgress
+                                    ? 200 + Random.Shared.Next(50, 200)
+                                    : Math.Min(5000, 300 * (1 << Math.Min(failedAttempts - 1, 4))) + Random.Shared.Next(50, 250);
+                                await Task.Delay(backoffMs, batchToken);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        await batchCts.CancelAsync();
+                        throw;
+                    }
+                    finally
+                    {
+                        semaphore.Release();
+                    }
+                }, batchToken)).ToArray();
+
+                await Task.WhenAll(tasks);
+
+                if (Volatile.Read(ref totalWritten) != totalLength)
+                    throw new InvalidDataException($"INCOMPLETE_MEDIA ({Volatile.Read(ref totalWritten)}/{totalLength})");
             }
             catch
             {
@@ -487,170 +776,6 @@ internal static class DownloaderUtilities
             host.ReportProgress(endProgress, "Download complete.");
             return destinationPath;
         }
-
-        var totalLength = contentRange!.Length!.Value;
-        var resolvedUri = initialResponse.RequestMessage?.RequestUri is { IsAbsoluteUri: true } finalUri
-            ? finalUri
-            : mediaUri;
-        var startTick = Environment.TickCount64;
-        long totalWritten = 0;
-        var lastTick = startTick;
-        var lastPct = startProgress;
-        var progressLock = new object();
-
-        void ReportParallelProgress(long written)
-        {
-            var fraction = Math.Clamp((double)written / totalLength, 0.0, 1.0);
-            var progress = startProgress + (endProgress - startProgress) * fraction;
-            var now = Environment.TickCount64;
-            lock (progressLock)
-            {
-                if (progress - lastPct < 0.5 && now - lastTick < 250)
-                    return;
-                lastPct = progress;
-                lastTick = now;
-            }
-
-            var elapsedSec = Math.Max(0.1, (now - startTick) / 1000.0);
-            var mbPerSec = written / (1024.0 * 1024.0) / elapsedSec;
-            host.ReportProgress(
-                progress,
-                $"Downloaded {written / (1024.0 * 1024.0):F1} MB of {totalLength / (1024.0 * 1024.0):F1} MB ({mbPerSec:F1} MB/s)");
-        }
-
-        try
-        {
-            using var fileHandle = File.OpenHandle(
-                destinationPath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                FileOptions.Asynchronous,
-                preallocationSize: totalLength);
-
-            // Stream chunk 0 from the initial 206 response directly to offset 0.
-            long firstChunkWritten = 0;
-            await using (var firstStream = await initialResponse.Content.ReadAsStreamAsync(ct))
-            {
-                var buffer = new byte[64 * 1024];
-                int read;
-                var sniffed = false;
-                while ((read = await firstStream.ReadAsync(buffer, ct)) > 0)
-                {
-                    if (!sniffed)
-                    {
-                        sniffed = true;
-                        if (LooksLikeHtmlOrJsonError(buffer.AsSpan(0, read)))
-                            throw new InvalidDataException("NON_MEDIA_RESPONSE (HTML/JSON payload)");
-                    }
-
-                    await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, read), firstChunkWritten, ct);
-                    firstChunkWritten += read;
-                    var currentTotal = Interlocked.Add(ref totalWritten, read);
-                    ReportParallelProgress(currentTotal);
-                }
-            }
-
-            if (firstChunkWritten == 0)
-                throw new InvalidDataException("INCOMPLETE_MEDIA");
-
-            // Build remaining chunk ranges starting after whatever chunk 0 actually delivered.
-            var ranges = new List<(long Start, long End)>();
-            for (var offset = firstChunkWritten; offset < totalLength; offset += effectiveChunkSize)
-            {
-                var end = Math.Min(offset + effectiveChunkSize - 1, totalLength - 1);
-                ranges.Add((offset, end));
-            }
-
-            using var semaphore = new SemaphoreSlim(effectiveConcurrency, effectiveConcurrency);
-            using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var batchToken = batchCts.Token;
-
-            var tasks = ranges.Select(range => Task.Run(async () =>
-            {
-                await semaphore.WaitAsync(batchToken);
-                try
-                {
-                    const int maxAttempts = 3;
-                    var expectedBytes = range.End - range.Start + 1;
-                    for (var attempt = 1; attempt <= maxAttempts; attempt++)
-                    {
-                        batchToken.ThrowIfCancellationRequested();
-                        long chunkWritten = 0;
-                        try
-                        {
-                            using var chunkReq = new HttpRequestMessage(HttpMethod.Get, resolvedUri);
-                            EffectiveHeaders.Apply(chunkReq, headers, session, EffectiveHeaders.DefaultUserAgent);
-                            chunkReq.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(range.Start, range.End);
-
-                            using var chunkResp = await client.SendAsync(chunkReq, HttpCompletionOption.ResponseHeadersRead, batchToken);
-                            if (chunkResp.StatusCode == HttpStatusCode.TooManyRequests ||
-                                chunkResp.StatusCode == HttpStatusCode.Unauthorized ||
-                                chunkResp.StatusCode == HttpStatusCode.Forbidden ||
-                                chunkResp.Headers.Contains("cf-mitigated"))
-                            {
-                                var siteKey = KariDownloadsBridge.NormalizeSiteKey(resolvedUri.IdnHost) ?? resolvedUri.IdnHost;
-                                var failure = AccessClassifier.Classify(chunkResp, string.Empty, AccessOperation.Media, siteKey, DateTimeOffset.UtcNow);
-                                if (failure != null)
-                                    throw AccessWire.ToCompatibleException(failure);
-                            }
-                            chunkResp.EnsureSuccessStatusCode();
-                            if (chunkResp.StatusCode != HttpStatusCode.PartialContent)
-                                throw new InvalidDataException($"UNEXPECTED_RANGE_STATUS ({(int)chunkResp.StatusCode})");
-
-                            await using var chunkStream = await chunkResp.Content.ReadAsStreamAsync(batchToken);
-                            var buffer = new byte[64 * 1024];
-                            int read;
-                            while ((read = await chunkStream.ReadAsync(buffer, batchToken)) > 0)
-                            {
-                                if (chunkWritten + read > expectedBytes)
-                                    read = (int)(expectedBytes - chunkWritten);
-                                if (read <= 0)
-                                    break;
-
-                                await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, read), range.Start + chunkWritten, batchToken);
-                                chunkWritten += read;
-                                var currentTotal = Interlocked.Add(ref totalWritten, read);
-                                ReportParallelProgress(currentTotal);
-                            }
-
-                            if (chunkWritten != expectedBytes)
-                                throw new InvalidDataException($"INCOMPLETE_RANGE ({chunkWritten}/{expectedBytes})");
-
-                            return;
-                        }
-                        catch (Exception ex) when (attempt < maxAttempts && !batchToken.IsCancellationRequested && !AccessWire.TryRead(ex, out _))
-                        {
-                            if (chunkWritten > 0)
-                                Interlocked.Add(ref totalWritten, -chunkWritten);
-                            await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), batchToken);
-                        }
-                    }
-                }
-                catch
-                {
-                    await batchCts.CancelAsync();
-                    throw;
-                }
-                finally
-                {
-                    semaphore.Release();
-                }
-            }, batchToken)).ToArray();
-
-            await Task.WhenAll(tasks);
-
-            if (Volatile.Read(ref totalWritten) != totalLength)
-                throw new InvalidDataException($"INCOMPLETE_MEDIA ({Volatile.Read(ref totalWritten)}/{totalLength})");
-        }
-        catch
-        {
-            try { if (File.Exists(destinationPath)) File.Delete(destinationPath); } catch { }
-            throw;
-        }
-
-        host.ReportProgress(endProgress, "Download complete.");
-        return destinationPath;
     }
 
     /// <summary>

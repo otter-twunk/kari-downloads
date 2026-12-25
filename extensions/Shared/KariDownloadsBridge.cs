@@ -127,6 +127,16 @@ internal static class KariDownloadsBridge
         if (host == "gayporntube.com" || host.EndsWith(".gayporntube.com", StringComparison.Ordinal))
             return "gayporntube.com";
 
+        if (host == "xvideos.com" || host.EndsWith(".xvideos.com", StringComparison.Ordinal) ||
+            host == "xvideos2.com" || host.EndsWith(".xvideos2.com", StringComparison.Ordinal) ||
+            host == "xvideos3.com" || host.EndsWith(".xvideos3.com", StringComparison.Ordinal) ||
+            host == "xvideos4.com" || host.EndsWith(".xvideos4.com", StringComparison.Ordinal) ||
+            host == "xvideos5.com" || host.EndsWith(".xvideos5.com", StringComparison.Ordinal) ||
+            host == "xvideos.es" || host.EndsWith(".xvideos.es", StringComparison.Ordinal) ||
+            host == "xvideos.red" || host.EndsWith(".xvideos.red", StringComparison.Ordinal) ||
+            host == "xvideos-cdn.com" || host.EndsWith(".xvideos-cdn.com", StringComparison.Ordinal))
+            return "xvideos.com";
+
         return host;
     }
 

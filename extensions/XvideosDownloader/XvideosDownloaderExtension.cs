@@ -14,8 +14,11 @@ namespace XvideosDownloader;
 
 public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderProvider
 {
+    public const string ExtensionId = "karinauts.downloaders.xvideos";
     public const string PrimaryDownloaderId = "karinauts.downloaders.xvideos.video";
     public const string DefaultStudioName = "XVideos";
+    private const int HlsMaxConcurrency = 12;
+    private const int Mp4MaxConcurrency = 6;
 
     private static readonly string[] SupportedDomains =
     [
@@ -23,11 +26,13 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         "xvideos2.com",
         "xvideos3.com",
         "xvideos4.com",
-        "xvideos5.com"
+        "xvideos5.com",
+        "xvideos.es",
+        "xvideos.red"
     ];
 
     private static readonly Regex EncodedVideoPathRegex = new(
-        @"^/video\.(?<id>[a-zA-Z0-9]+)(?:/(?:[^/]+/0/|0/)?(?<slug>[^/?#]+))?",
+        @"^/video\.(?<id>[a-zA-Z0-9]+)(?:/(?:(?:[^/]+/)*0/)?(?<slug>[^/?#]+))?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex LegacyNumericVideoPathRegex = new(
@@ -39,23 +44,23 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ProfVideoClickPathRegex = new(
-        @"^/prof-video-click/[^/]+/[^/]+/(?<id>[a-zA-Z0-9]+)(?:/(?<slug>[^/?#]+))?",
+        @"^/prof-video-click/[^/]+/[^/]+/(?:video\.)?(?<id>[a-zA-Z0-9]+)(?:/(?<slug>[^/?#]+))?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetVideoHlsRegex = new(
-        @"html5player\.setVideoHLS\(\s*['""](?<url>https?://[^'""]+)['""]\s*\)",
+        @"html5player\.setVideoHLS\(\s*['""](?<url>https?(?::\\?\/\\?\/)[^'""]+)['""]\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetVideoUrlHighRegex = new(
-        @"html5player\.setVideoUrlHigh\(\s*['""](?<url>https?://[^'""]+)['""]\s*\)",
+        @"html5player\.setVideoUrlHigh\(\s*['""](?<url>https?(?::\\?\/\\?\/)[^'""]+)['""]\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetVideoUrlLowRegex = new(
-        @"html5player\.setVideoUrlLow\(\s*['""](?<url>https?://[^'""]+)['""]\s*\)",
+        @"html5player\.setVideoUrlLow\(\s*['""](?<url>https?(?::\\?\/\\?\/)[^'""]+)['""]\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetVideoTitleRegex = new(
-        @"html5player\.setVideoTitle\(\s*'(?<val>(?:\\'|[^'])*)'\s*\)",
+        @"html5player\.setVideoTitle\(\s*(?:'(?<val>(?:\\'|[^'])*)'|""(?<val>(?:\\""|[^""])*)"")\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetEncodedIdRegex = new(
@@ -63,19 +68,19 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetThumbUrl169Regex = new(
-        @"html5player\.setThumbUrl169\(\s*['""](?<url>https?://[^'""]+)['""]\s*\)",
+        @"html5player\.setThumbUrl169\(\s*['""](?<url>https?(?::\\?\/\\?\/)[^'""]+)['""]\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetThumbUrlRegex = new(
-        @"html5player\.setThumbUrl\(\s*['""](?<url>https?://[^'""]+)['""]\s*\)",
+        @"html5player\.setThumbUrl\(\s*['""](?<url>https?(?::\\?\/\\?\/)[^'""]+)['""]\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetUploaderNameRegex = new(
-        @"html5player\.setUploaderName\(\s*'(?<val>(?:\\'|[^'])*)'\s*\)",
+        @"html5player\.setUploaderName\(\s*(?:'(?<val>(?:\\'|[^'])*)'|""(?<val>(?:\\""|[^""])*)"")\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SetVideoUrlPathRegex = new(
-        @"html5player\.setVideoURL\(\s*['""](?<path>/[^'""]+)['""]\s*\)",
+        @"html5player\.setVideoURL\(\s*['""](?<path>(?:\\\/|/)[^'""]+)['""]\s*\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex MainUploaderRegex = new(
@@ -134,9 +139,20 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
             "https://xvideos2.com/*",
             "https://*.xvideos2.com/*",
             "https://xvideos3.com/*",
-            "https://*.xvideos3.com/*"
+            "https://*.xvideos3.com/*",
+            "https://xvideos4.com/*",
+            "https://*.xvideos4.com/*",
+            "https://xvideos5.com/*",
+            "https://*.xvideos5.com/*",
+            "https://xvideos.es/*",
+            "https://*.xvideos.es/*",
+            "https://xvideos.red/*",
+            "https://*.xvideos.red/*"
         ],
-        DownloaderCapabilities.InlineMetadata | DownloaderCapabilities.MultiQuality);
+        DownloaderCapabilities.InlineMetadata
+            | DownloaderCapabilities.MultiQuality
+            | DownloaderCapabilities.RangeRequests
+            | DownloaderCapabilities.ResumeSupported);
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
@@ -182,39 +198,70 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         host.ReportProgress(5.0, "Inspecting XVideos video page...");
         var pageInfo = await InspectPageAsync(targetUrl, host, ct);
 
-        var selectedStream = SelectStream(pageInfo.Streams, request.QualityId, request.MaxHeight)
-            ?? throw new InvalidOperationException($"Could not locate a downloadable video stream for {targetUrl}");
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["Referer"] = pageInfo.CanonicalUrl
-        };
+        var orderedCandidates = OrderStreamsForSelection(pageInfo.Streams, request.QualityId, request.MaxHeight);
+        if (orderedCandidates.Count == 0)
+            throw new InvalidOperationException($"Could not locate a downloadable video stream for {targetUrl}");
 
         var client = CreateHttpClient(host);
-        string localPath;
-        string originalExtension;
+        string? localPath = null;
+        string originalExtension = ".mp4";
+        Exception? lastStreamError = null;
 
-        if (selectedStream.IsHls)
+        for (var i = 0; i < orderedCandidates.Count; i++)
         {
-            host.ReportProgress(12.0, $"Downloading XVideos HLS stream ({selectedStream.Label})...");
-            localPath = await DownloadHlsSegmentsAsync(client, selectedStream.Url, request.QualityId, request.MaxHeight, host, headers, ct);
-            originalExtension = Path.GetExtension(localPath) is { Length: > 0 } ext ? ext : ".ts";
+            var candidate = orderedCandidates[i];
+            var referer = Uri.TryCreate(candidate.Url, UriKind.Absolute, out var candidateUri)
+                ? EffectiveHeaders.SanitizeReferer(pageInfo.CanonicalUrl, candidateUri) ?? "https://www.xvideos.com/"
+                : "https://www.xvideos.com/";
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Referer"] = referer
+            };
+
+            try
+            {
+                if (candidate.IsHls)
+                {
+                    host.ReportProgress(12.0, $"Downloading XVideos HLS stream ({candidate.Label})...");
+                    localPath = await DownloadHlsSegmentsAsync(client, candidate.Url, request.QualityId, request.MaxHeight, host, headers, ct);
+                    originalExtension = Path.GetExtension(localPath) is { Length: > 0 } ext ? ext : ".ts";
+                }
+                else
+                {
+                    originalExtension = DownloaderUtilities.EnsureExtensionFromUrl(candidate.Url, ".mp4");
+                    var localFileName = "downloaded" + originalExtension;
+                    host.ReportProgress(15.0, $"Downloading XVideos MP4 stream ({candidate.Label})...");
+                    localPath = await DownloaderUtilities.DownloadToTempFileParallelAsync(
+                        client,
+                        candidate.Url,
+                        host,
+                        localFileName,
+                        ct,
+                        headers: headers,
+                        startProgress: 15.0,
+                        endProgress: 95.0,
+                        maxConcurrency: Mp4MaxConcurrency,
+                        chunkSizeBytes: 2 * 1024 * 1024);
+                }
+
+                break;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+            {
+                throw;
+            }
+            catch (Exception ex) when (i + 1 < orderedCandidates.Count)
+            {
+                lastStreamError = ex;
+            }
         }
-        else
-        {
-            originalExtension = DownloaderUtilities.EnsureExtensionFromUrl(selectedStream.Url, ".mp4");
-            var localFileName = "downloaded" + originalExtension;
-            host.ReportProgress(15.0, $"Downloading XVideos MP4 stream ({selectedStream.Label})...");
-            localPath = await DownloaderUtilities.DownloadToTempFileAsync(
-                client,
-                selectedStream.Url,
-                host,
-                localFileName,
-                ct,
-                headers: headers,
-                startProgress: 15.0,
-                endProgress: 95.0);
-        }
+
+        if (string.IsNullOrWhiteSpace(localPath))
+            throw new InvalidOperationException($"Failed to download XVideos stream for {targetUrl}: {lastStreamError?.Message}", lastStreamError);
 
         var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + originalExtension;
 
@@ -234,7 +281,7 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
                 TagNames = pageInfo.TagNames
             }),
             host,
-            FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.xvideos"),
+            FfmpegLocator.Resolve(_configuration, ExtensionId),
             ct,
             requestUrl: request.Url);
     }
@@ -362,7 +409,8 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
                 AccessOperation.Page,
                 ct,
                 headers,
-                parserVersion: "xvideos-downloader-v1");
+                parserVersion: "xvideos-downloader-v2",
+                hasRealContent: HasXvideosPlayerContent);
             embedHtml = embedDoc.Body;
         }
         else
@@ -373,7 +421,8 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
                 AccessOperation.Page,
                 ct,
                 headers,
-                parserVersion: "xvideos-downloader-v1");
+                parserVersion: "xvideos-downloader-v2",
+                hasRealContent: HasXvideosPlayerContent);
             mainHtml = mainDoc.Body;
             canonicalUrl = mainDoc.FinalUri.AbsoluteUri;
         }
@@ -388,27 +437,38 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
             var embedUri = new Uri($"https://www.xvideos.com/embedframe/{videoId}");
             var embedHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
             {
-                ["Referer"] = canonicalUrl
+                ["Referer"] = EffectiveHeaders.SanitizeReferer(canonicalUrl, embedUri) ?? "https://www.xvideos.com/"
             };
 
-            try
+            for (var embedAttempt = 1; embedAttempt <= 2; embedAttempt++)
             {
-                var embedDoc = await RequestExecutor.FetchDocumentAsync(
-                    client,
-                    embedUri,
-                    AccessOperation.Page,
-                    ct,
-                    embedHeaders,
-                    parserVersion: "xvideos-downloader-v1");
-                embedHtml = embedDoc.Body;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // Fall back to whatever stream URLs were discovered on the main page (e.g., JSON-LD contentUrl).
+                try
+                {
+                    var embedDoc = await RequestExecutor.FetchDocumentAsync(
+                        client,
+                        embedUri,
+                        AccessOperation.Page,
+                        ct,
+                        embedHeaders,
+                        parserVersion: "xvideos-downloader-v2",
+                        hasRealContent: HasXvideosPlayerContent);
+                    embedHtml = embedDoc.Body;
+                    break;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+                {
+                    throw;
+                }
+                catch
+                {
+                    if (embedAttempt < 2)
+                        await Task.Delay(350, ct);
+                    // On final failure, fall back to whatever stream URLs were discovered on the main page.
+                }
             }
         }
 
@@ -418,24 +478,18 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
 
         var candidates = new List<StreamCandidate>();
 
+        // Pass the HLS master URL directly to HlsDownloadHelper during DownloadAsync so we skip a
+        // redundant master-playlist round trip and preserve redirected base URIs for relative variants.
         if (!string.IsNullOrWhiteSpace(mergedStreams.HlsMasterUrl))
         {
-            var hlsVariants = await TryFetchHlsVariantsAsync(client, mergedStreams.HlsMasterUrl, canonicalUrl, ct);
-            if (hlsVariants.Count > 0)
-            {
-                candidates.AddRange(hlsVariants);
-            }
-            else
-            {
-                candidates.Add(new StreamCandidate(
-                    "hls-auto",
-                    "Auto (HLS)",
-                    mergedStreams.HlsMasterUrl,
-                    Width: null,
-                    Height: 1080,
-                    Bandwidth: null,
-                    IsHls: true));
-            }
+            candidates.Add(new StreamCandidate(
+                "hls-auto",
+                "Auto (HLS)",
+                mergedStreams.HlsMasterUrl,
+                Width: null,
+                Height: null,
+                Bandwidth: null,
+                IsHls: true));
         }
 
         if (!string.IsNullOrWhiteSpace(mergedStreams.Mp4HighUrl))
@@ -467,13 +521,15 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
 
         var orderedStreams = candidates
             .DistinctBy(c => c.Url, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(c => c.Height ?? 0)
+            .OrderByDescending(c => c.IsHls && c.Height is null ? 1 : 0)
+            .ThenByDescending(c => c.Height ?? 0)
             .ThenByDescending(c => c.Bandwidth ?? 0)
             .ThenBy(c => c.IsHls ? 1 : 0)
             .ToList();
 
         var parsed = ParsePageMetadata(mainHtml, embedHtml, canonicalUrl, videoRef.VideoId, orderedStreams);
-        _pageCache[normalizedUrl] = (parsed, DateTime.UtcNow.AddMinutes(3));
+        if (orderedStreams.Count > 0)
+            _pageCache[normalizedUrl] = (parsed, DateTime.UtcNow.AddMinutes(3));
         return parsed;
     }
 
@@ -482,9 +538,9 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         if (string.IsNullOrWhiteSpace(html))
             return PlayerStreamUrls.Empty;
 
-        var hls = ExtractRegexGroup(html, SetVideoHlsRegex, "url");
-        var high = ExtractRegexGroup(html, SetVideoUrlHighRegex, "url");
-        var low = ExtractRegexGroup(html, SetVideoUrlLowRegex, "url");
+        var hls = UnescapeJsUrl(ExtractRegexGroup(html, SetVideoHlsRegex, "url"));
+        var high = UnescapeJsUrl(ExtractRegexGroup(html, SetVideoUrlHighRegex, "url"));
+        var low = UnescapeJsUrl(ExtractRegexGroup(html, SetVideoUrlLowRegex, "url"));
 
         if (string.IsNullOrWhiteSpace(high))
         {
@@ -612,9 +668,24 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         IReadOnlyList<StreamCandidate> streams,
         string? qualityId,
         int? maxHeight)
+        => OrderStreamsForSelection(streams, qualityId, maxHeight).FirstOrDefault();
+
+    internal static List<StreamCandidate> OrderStreamsForSelection(
+        IReadOnlyList<StreamCandidate> streams,
+        string? qualityId,
+        int? maxHeight)
     {
         if (streams.Count == 0)
-            return null;
+            return [];
+
+        var ordered = new List<StreamCandidate>(streams.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddIfNew(StreamCandidate stream)
+        {
+            if (seen.Add(stream.Url))
+                ordered.Add(stream);
+        }
 
         if (!string.IsNullOrWhiteSpace(qualityId))
         {
@@ -622,28 +693,46 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
                 string.Equals(s.QualityId, qualityId, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(s.Label, qualityId, StringComparison.OrdinalIgnoreCase));
             if (exact is not null)
-                return exact;
+                AddIfNew(exact);
+
+            // If caller requested a specific HLS variant (e.g. "hls-720p") and we hold an adaptive
+            // master playlist ("hls-auto"), route to it so HlsDownloadHelper picks that variant.
+            if (exact is null && qualityId.StartsWith("hls-", StringComparison.OrdinalIgnoreCase))
+            {
+                var master = streams.FirstOrDefault(s => s.IsHls && s.Height is null);
+                if (master is not null)
+                    AddIfNew(master);
+            }
         }
 
         if (maxHeight is > 0)
         {
-            var withinCap = streams
+            // Prefer adaptive HLS master (Height == null) because HlsDownloadHelper enforces maxHeight
+            // across all variants (e.g. 720p/480p), beating low-res progressive MP4 fallbacks (360p).
+            foreach (var s in streams
                 .Where(s => s.Height is null || s.Height <= maxHeight)
-                .OrderByDescending(s => s.Height ?? 0)
-                .ThenByDescending(s => s.Bandwidth ?? 0)
-                .FirstOrDefault();
-            if (withinCap is not null)
-                return withinCap;
+                .OrderByDescending(s => s.IsHls && s.Height is null ? 1 : 0)
+                .ThenByDescending(s => s.Height ?? 0)
+                .ThenByDescending(s => s.Bandwidth ?? 0))
+            {
+                AddIfNew(s);
+            }
 
-            return streams
-                .OrderBy(s => s.Height ?? int.MaxValue)
-                .First();
+            foreach (var s in streams.OrderBy(s => s.Height ?? int.MaxValue))
+                AddIfNew(s);
+        }
+        else
+        {
+            foreach (var s in streams
+                .OrderByDescending(s => s.IsHls && s.Height is null ? 1 : 0)
+                .ThenByDescending(s => s.Height ?? 0)
+                .ThenByDescending(s => s.Bandwidth ?? 0))
+            {
+                AddIfNew(s);
+            }
         }
 
-        return streams
-            .OrderByDescending(s => s.Height ?? 0)
-            .ThenByDescending(s => s.Bandwidth ?? 0)
-            .First();
+        return ordered;
     }
 
     internal static ResolvedMediaPage ParsePageMetadata(
@@ -677,7 +766,12 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         var playerVideoPath = ExtractRegexGroup(primaryHtml, SetVideoUrlPathRegex, "path")
             ?? (embedHtml is not null ? ExtractRegexGroup(embedHtml, SetVideoUrlPathRegex, "path") : null);
         if (!string.IsNullOrWhiteSpace(playerVideoPath))
-            canonicalUrl = "https://www.xvideos.com" + playerVideoPath;
+        {
+            var unescapedPath = playerVideoPath.Replace("\\/", "/", StringComparison.Ordinal);
+            canonicalUrl = Uri.TryCreate("https://www.xvideos.com" + unescapedPath, UriKind.Absolute, out var canonicalUri)
+                ? canonicalUri.AbsoluteUri
+                : "https://www.xvideos.com" + unescapedPath;
+        }
 
         string? description = null;
         var descMatch = VideoDescriptionRegex.Match(primaryHtml);
@@ -691,11 +785,11 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
         if (string.IsNullOrWhiteSpace(description))
             description = structured.Description;
 
-        var posterUrl = ExtractRegexGroup(primaryHtml, SetThumbUrl169Regex, "url")
-            ?? (embedHtml is not null ? ExtractRegexGroup(embedHtml, SetThumbUrl169Regex, "url") : null)
+        var posterUrl = UnescapeJsUrl(ExtractRegexGroup(primaryHtml, SetThumbUrl169Regex, "url"))
+            ?? (embedHtml is not null ? UnescapeJsUrl(ExtractRegexGroup(embedHtml, SetThumbUrl169Regex, "url")) : null)
             ?? structured.ImageUrl
-            ?? ExtractRegexGroup(primaryHtml, SetThumbUrlRegex, "url")
-            ?? (embedHtml is not null ? ExtractRegexGroup(embedHtml, SetThumbUrlRegex, "url") : null);
+            ?? UnescapeJsUrl(ExtractRegexGroup(primaryHtml, SetThumbUrlRegex, "url"))
+            ?? (embedHtml is not null ? UnescapeJsUrl(ExtractRegexGroup(embedHtml, SetThumbUrlRegex, "url")) : null);
 
         var uploaderName = CleanHtmlFragment(ExtractRegexGroup(primaryHtml, MainUploaderRegex, "name"))
             ?? UnescapeJsSingleQuoted(ExtractRegexGroup(primaryHtml, SetUploaderNameRegex, "val"))
@@ -732,30 +826,6 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
             Streams: streams);
     }
 
-    private async Task<List<StreamCandidate>> TryFetchHlsVariantsAsync(
-        HttpClient client,
-        string hlsMasterUrl,
-        string refererUrl,
-        CancellationToken ct)
-    {
-        try
-        {
-            var masterText = await FetchTextAsync(client, hlsMasterUrl, refererUrl, ct);
-            if (masterText.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
-                return ParseHlsMasterPlaylist(masterText, hlsMasterUrl);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Fall back to Auto HLS or direct MP4 if the master manifest cannot be pre-fetched.
-        }
-
-        return [];
-    }
-
     private Task<string> DownloadHlsSegmentsAsync(
         HttpClient client,
         string playlistUrl,
@@ -782,60 +852,31 @@ public sealed class XvideosDownloaderExtension : CoveExtensionBase, IDownloaderP
             headers: effectiveHeaders,
             qualityId: qualityId,
             maxHeight: maxHeight,
-            ffmpegBinary: FfmpegLocator.Resolve(_configuration, PrimaryDownloaderId),
+            ffmpegBinary: FfmpegLocator.Resolve(_configuration, ExtensionId),
+            maxConcurrency: HlsMaxConcurrency,
             progressStart: 15.0,
             progressEnd: 93.0,
             progressLabel: "HLS segment",
             ct: ct);
     }
 
-    private static async Task<string> FetchTextAsync(
-        HttpClient client,
-        string url,
-        string referer,
-        CancellationToken ct)
+    private static bool HasXvideosPlayerContent(string body)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.TryAddWithoutValidation("User-Agent", DownloaderUtilities.DefaultUserAgent);
-        req.Headers.TryAddWithoutValidation("Referer", referer);
+        if (string.IsNullOrWhiteSpace(body))
+            return false;
 
-        using var resp = await client.SendAsync(req, ct);
-        resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsStringAsync(ct);
+        return body.Contains("html5player.setVideo", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("html5player.setEncodedIdVideo", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("\"@type\":\"VideoObject\"", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("\"@type\": \"VideoObject\"", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async Task<byte[]> DownloadSegmentWithRetryAsync(
-        HttpClient client,
-        string segmentUrl,
-        string referer,
-        CancellationToken ct)
+    private static string? UnescapeJsUrl(string? value)
     {
-        Exception? lastError = null;
-        for (var attempt = 1; attempt <= 4; attempt++)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Get, segmentUrl);
-                req.Headers.TryAddWithoutValidation("User-Agent", DownloaderUtilities.DefaultUserAgent);
-                req.Headers.TryAddWithoutValidation("Referer", referer);
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
 
-                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
-                resp.EnsureSuccessStatusCode();
-                return await resp.Content.ReadAsByteArrayAsync(ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex) when (attempt < 4)
-            {
-                lastError = ex;
-                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
-            }
-        }
-
-        throw new InvalidOperationException($"Failed to download HLS segment {segmentUrl}", lastError);
+        return value.Replace("\\/", "/", StringComparison.Ordinal).Trim();
     }
 
     private static PlayerStreamUrls MergePlayerStreams(PlayerStreamUrls primary, PlayerStreamUrls secondary)

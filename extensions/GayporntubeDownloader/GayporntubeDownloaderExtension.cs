@@ -12,8 +12,12 @@ namespace GayporntubeDownloader;
 
 public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloaderProvider
 {
+    public const string ExtensionId = "karinauts.downloaders.gayporntube";
     public const string PrimaryDownloaderId = "karinauts.downloaders.gayporntube.video";
     public const string StudioName = "GayPornTube";
+    private const int ParallelMaxConcurrency = 6;
+    private const long ParallelChunkSizeBytes = 1024 * 1024;
+    private static readonly TimeSpan ParallelIdleReadTimeout = TimeSpan.FromSeconds(18);
     private static readonly string[] SupportedDomains = ["gayporntube.com"];
 
     private static readonly Regex VideoPathRegex = new(
@@ -63,7 +67,10 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
         "GayPornTube Downloader",
         DownloaderEntity.Video,
         ["https://gayporntube.com/video/*", "https://*.gayporntube.com/video/*", "https://gayporntube.com/embed/*", "https://*.gayporntube.com/embed/*"],
-        DownloaderCapabilities.InlineMetadata | DownloaderCapabilities.MultiQuality);
+        DownloaderCapabilities.InlineMetadata
+            | DownloaderCapabilities.MultiQuality
+            | DownloaderCapabilities.RangeRequests
+            | DownloaderCapabilities.ResumeSupported);
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
@@ -106,28 +113,66 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
         host.ReportProgress(5.0, "Inspecting GayPornTube video page...");
         var pageInfo = await InspectPageAsync(request.Url, host, ct);
 
-        var selectedStream = SelectStream(pageInfo.Streams, request.QualityId, request.MaxHeight)
-            ?? throw new InvalidOperationException($"Could not locate a suitable video stream for {request.Url}");
+        var orderedStreams = OrderStreamsForSelection(pageInfo.Streams, request.QualityId, request.MaxHeight);
+        if (orderedStreams.Count == 0)
+            throw new InvalidOperationException($"Could not locate a suitable video stream for {request.Url}");
 
-        var extension = DownloaderUtilities.EnsureExtensionFromUrl(selectedStream.VideoUrl, ".mp4");
-        var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
-        var localFileName = "downloaded" + extension;
-
-        var headers = new Dictionary<string, string>
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["Referer"] = pageInfo.PageUrl
         };
 
-        host.ReportProgress(15.0, "Downloading video stream...");
-        var localPath = await DownloaderUtilities.DownloadToTempFileAsync(
-            CreateHttpClient(host),
-            selectedStream.VideoUrl,
-            host,
-            localFileName,
-            ct,
-            headers: headers,
-            startProgress: 15.0,
-            endProgress: 95.0);
+        var client = CreateHttpClient(host);
+        string? localPath = null;
+        string extension = ".mp4";
+        Exception? lastStreamError = null;
+
+        for (var i = 0; i < orderedStreams.Count; i++)
+        {
+            var candidate = orderedStreams[i];
+            extension = DownloaderUtilities.EnsureExtensionFromUrl(candidate.VideoUrl, ".mp4");
+            var localFileName = "downloaded" + extension;
+
+            host.ReportProgress(15.0, "Downloading video stream (parallel chunks)...");
+            try
+            {
+                // GayPornTube's remote_control.php throttles single connections (~120-164 KB/s after a ~1 MB burst)
+                // and terminates long-running PHP responses after ~60s (HttpIOException: ResponseEnded).
+                // Parallel 1 MB Range chunks keep each request inside the unthrottled burst window (~3s)
+                // with per-read idle timeouts and mid-chunk byte-offset resume.
+                localPath = await DownloaderUtilities.DownloadToTempFileParallelAsync(
+                    client,
+                    candidate.VideoUrl,
+                    host,
+                    localFileName,
+                    ct,
+                    headers: headers,
+                    startProgress: 15.0,
+                    endProgress: 95.0,
+                    maxConcurrency: ParallelMaxConcurrency,
+                    chunkSizeBytes: ParallelChunkSizeBytes,
+                    idleReadTimeout: ParallelIdleReadTimeout,
+                    maxAttemptsPerChunk: 6);
+                break;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+            {
+                throw;
+            }
+            catch (Exception ex) when (i + 1 < orderedStreams.Count)
+            {
+                lastStreamError = ex;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(localPath))
+            throw new InvalidOperationException($"Failed to download video stream for {request.Url}: {lastStreamError?.Message}", lastStreamError);
+
+        var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
 
         return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
@@ -143,7 +188,11 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
                 StudioName = StudioName,
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames
-            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.gayporntube"), ct);
+            }),
+            host,
+            FfmpegLocator.Resolve(_configuration, ExtensionId),
+            ct,
+            requestUrl: request.Url);
     }
 
     public static bool IsSupportedUrl(string? url)
@@ -419,15 +468,27 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
     }
 
     internal static MediaStream? SelectStream(IReadOnlyList<MediaStream> streams, string? requestedQualityId, int? maxHeight)
+        => OrderStreamsForSelection(streams, requestedQualityId, maxHeight).FirstOrDefault();
+
+    internal static List<MediaStream> OrderStreamsForSelection(IReadOnlyList<MediaStream> streams, string? requestedQualityId, int? maxHeight)
     {
         if (streams.Count == 0)
-            return null;
+            return [];
+
+        var ordered = new List<MediaStream>(streams.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddIfNew(MediaStream stream)
+        {
+            if (seen.Add(stream.VideoUrl))
+                ordered.Add(stream);
+        }
 
         if (!string.IsNullOrWhiteSpace(requestedQualityId))
         {
             var match = streams.FirstOrDefault(s => string.Equals(s.QualityId, requestedQualityId, StringComparison.OrdinalIgnoreCase));
             if (match != null)
-                return match;
+                AddIfNew(match);
         }
 
         var candidates = streams.AsEnumerable();
@@ -438,10 +499,21 @@ public sealed class GayporntubeDownloaderExtension : CoveExtensionBase, IDownloa
                 candidates = withinLimit;
         }
 
-        return candidates
+        foreach (var s in candidates
             .OrderByDescending(s => s.Height ?? 0)
-            .ThenByDescending(s => s.IsDefault)
-            .FirstOrDefault();
+            .ThenByDescending(s => s.IsDefault))
+        {
+            AddIfNew(s);
+        }
+
+        foreach (var s in streams
+            .OrderByDescending(s => s.Height ?? 0)
+            .ThenByDescending(s => s.IsDefault))
+        {
+            AddIfNew(s);
+        }
+
+        return ordered;
     }
 
     private static int? ParseHeight(string? text)
