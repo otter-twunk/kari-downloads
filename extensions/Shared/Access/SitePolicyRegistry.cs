@@ -102,11 +102,11 @@ internal static class SitePolicyRegistry
             },
             ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
             {
-                "PHPSESSID", "age_verified", "kt_member", "kt_ips", "kt_tcookie"
+                "PHPSESSID", "age_verified", "age_verification", "avs_verified", "kt_member", "kt_ips", "kt_tcookie"
             },
-            CookiePrefixes: ["kt_"],
+            CookiePrefixes: ["kt_", "age_", "agego", "ageverif", "avs_"],
             PageInterval: TimeSpan.FromMilliseconds(350),
-            MediaConcurrency: 2),
+            MediaConcurrency: 4),
 
         new(
             SiteKey: "x.com",

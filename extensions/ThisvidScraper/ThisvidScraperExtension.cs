@@ -26,7 +26,7 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex VideoIdRegex = new(
-        @"/(?:videos|embed)/(?<id>\d+)|(?:data-video-id=[""'](?<id>\d+)[""']|videoId:\s*['""]?(?<id>\d+))",
+        @"/(?:videos|embed)/(?<id>\d+)|(?:data-video-id=[""'](?<id>\d+)[""']|video(?:Id|_id):\s*['""]?(?<id>\d+))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex TitleSuffixRegex = new(
@@ -198,7 +198,9 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
             || html.Contains("/age-verification/", StringComparison.OrdinalIgnoreCase)
             || html.Contains("agegate", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException(
+            var host = Uri.TryCreate(sourceUrl, UriKind.Absolute, out var parsedUri) ? parsedUri.IdnHost : "thisvid.com";
+            throw AccessWire.ToCompatibleException(
+                new AccessFailure("thisvid.com", host, AccessKind.AgeVerificationRequired, "AGE_VERIFICATION_REQUIRED"),
                 $"ThisVid displayed an age-verification gate for {sourceUrl}. " +
                 "Please configure your ThisVid cookie/session in Cove Settings to bypass the age gate.");
         }

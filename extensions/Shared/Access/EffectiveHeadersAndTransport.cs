@@ -10,6 +10,26 @@ internal static class EffectiveHeaders
     public const string DefaultUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+    public const string ThisvidClientUserAgent = "KariDownloads/1.0";
+
+    public static bool IsBlockedThisvidUserAgent(string? ua)
+        => string.IsNullOrWhiteSpace(ua)
+        || ((ua.Contains("Windows NT", StringComparison.OrdinalIgnoreCase)
+             || ua.Contains("Macintosh", StringComparison.OrdinalIgnoreCase))
+            && ua.Contains("Chrome/", StringComparison.OrdinalIgnoreCase));
+
+    public static string ResolveUserAgentForUri(Uri? destination, string candidateUa)
+    {
+        if (destination != null &&
+            PolicyMatch.HostMatches(destination.IdnHost, "thisvid.com") &&
+            IsBlockedThisvidUserAgent(candidateUa))
+        {
+            return ThisvidClientUserAgent;
+        }
+
+        return candidateUa;
+    }
+
     private static readonly HashSet<string> AllowedSuppliedHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
         "User-Agent",
@@ -53,6 +73,7 @@ internal static class EffectiveHeaders
             : result.GetValueOrDefault("User-Agent", defaultUserAgent);
         if (ua.Length > 512 || ua.Any(char.IsControl))
             ua = defaultUserAgent;
+        ua = ResolveUserAgentForUri(request.RequestUri, ua);
 
         result["User-Agent"] = ua;
         if (!result.ContainsKey("Accept-Language"))
@@ -470,9 +491,11 @@ internal static class RequestExecutor
                     string.Equals(KariDownloadsBridge.NormalizeSiteKey(currentUri.IdnHost), sessionOverride.SiteKey, StringComparison.OrdinalIgnoreCase)
                     ? sessionOverride
                     : await KariDownloadsBridge.GetSessionHeadersForUriAsync(currentUri, operation, ct);
-                var effectiveUa = !string.IsNullOrWhiteSpace(session?.UserAgent)
-                    ? session.UserAgent!
-                    : (headers != null && headers.TryGetValue("User-Agent", out var suppliedUa) ? suppliedUa : EffectiveHeaders.DefaultUserAgent);
+                var effectiveUa = EffectiveHeaders.ResolveUserAgentForUri(
+                    currentUri,
+                    !string.IsNullOrWhiteSpace(session?.UserAgent)
+                        ? session.UserAgent!
+                        : (headers != null && headers.TryGetValue("User-Agent", out var suppliedUa) ? suppliedUa : EffectiveHeaders.DefaultUserAgent));
                 var acceptLang = headers != null && headers.TryGetValue("Accept-Language", out var suppliedLang)
                     ? suppliedLang
                     : "en-US,en;q=0.9";

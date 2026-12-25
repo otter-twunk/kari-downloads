@@ -16,6 +16,9 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
 {
     public const string PrimaryDownloaderId = "karinauts.downloaders.thisvid.video";
     public const string DefaultStudioName = "ThisVid";
+    private const int ParallelMaxConcurrency = 4;
+    private const long ParallelChunkSizeBytes = 1024 * 1024;
+    private static readonly TimeSpan ParallelIdleReadTimeout = TimeSpan.FromSeconds(18);
     private static readonly string[] SupportedDomains = ["thisvid.com"];
 
     private static readonly Regex VideoPathRegex = new(
@@ -27,8 +30,12 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex VideoIdRegex = new(
-        @"/(?:videos|embed)/(?<id>\d+)|(?:data-video-id=[""'](?<id>\d+)[""']|videoId:\s*['""]?(?<id>\d+))",
+        @"/(?:videos|embed)/(?<id>\d+)|(?:data-video-id=[""'](?<id>\d+)[""']|video(?:Id|_id):\s*['""]?(?<id>\d+))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex LicenseCodeRegex = new(
+        @"(?is)\blicense_code\s*:\s*['""](?<code>[^'""]+)['""]",
+        RegexOptions.Compiled);
 
     private static readonly Regex TitleSuffixRegex = new(
         @"\s*-\s*ThisVid(?:\.com)?\s*$",
@@ -95,7 +102,10 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         "ThisVid Downloader",
         DownloaderEntity.Video,
         ["https://thisvid.com/*", "https://*.thisvid.com/*"],
-        DownloaderCapabilities.InlineMetadata | DownloaderCapabilities.MultiQuality);
+        DownloaderCapabilities.InlineMetadata
+            | DownloaderCapabilities.MultiQuality
+            | DownloaderCapabilities.RangeRequests
+            | DownloaderCapabilities.ResumeSupported);
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
@@ -142,12 +152,9 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         host.ReportProgress(5.0, "Inspecting ThisVid media page...");
         var pageInfo = await InspectPageAsync(targetUrl, host, ct);
 
-        var selectedStream = SelectStream(pageInfo.Streams, request.QualityId, request.MaxHeight)
-            ?? throw new InvalidOperationException($"Could not locate a suitable video stream for {targetUrl}");
-
-        var extension = DownloaderUtilities.EnsureExtensionFromUrl(selectedStream.VideoUrl, ".mp4");
-        var originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
-        var localFileName = "downloaded" + extension;
+        var orderedStreams = OrderStreamsForSelection(pageInfo.Streams, request.QualityId, request.MaxHeight);
+        if (orderedStreams.Count == 0)
+            throw new InvalidOperationException($"Could not locate a suitable video stream for {targetUrl}");
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -155,22 +162,59 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         };
 
         var legacyCookie = GetLegacyConfiguredCookieOnly(targetUrl);
-        RequestSessionContext? legacySession = !string.IsNullOrWhiteSpace(legacyCookie) &&
-            DownloaderUtilities.IsAnyHost(selectedStream.VideoUrl, SupportedDomains)
-            ? new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin")
-            : null;
+        string? localPath = null;
+        string? originalFileName = null;
+        Exception? lastStreamError = null;
 
-        host.ReportProgress(15.0, "Downloading video stream...");
-        var localPath = await DownloaderUtilities.DownloadToTempFileAsync(
-            CreateHttpClient(host),
-            selectedStream.VideoUrl,
-            host,
-            localFileName,
-            ct,
-            headers: headers,
-            startProgress: 15.0,
-            endProgress: 95.0,
-            sessionOverride: legacySession);
+        for (var i = 0; i < orderedStreams.Count; i++)
+        {
+            var candidate = orderedStreams[i];
+            var extension = DownloaderUtilities.EnsureExtensionFromUrl(candidate.VideoUrl, ".mp4");
+            originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
+            var localFileName = "downloaded" + extension;
+
+            RequestSessionContext? legacySession = !string.IsNullOrWhiteSpace(legacyCookie) &&
+                DownloaderUtilities.IsAnyHost(candidate.VideoUrl, SupportedDomains)
+                ? new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin")
+                : null;
+
+            host.ReportProgress(15.0, orderedStreams.Count > 1 && i > 0
+                ? $"Retrying alternate ThisVid stream ({candidate.QualityId})..."
+                : "Downloading video stream...");
+
+            try
+            {
+                localPath = await DownloaderUtilities.DownloadToTempFileParallelAsync(
+                    CreateHttpClient(host),
+                    candidate.VideoUrl,
+                    host,
+                    localFileName,
+                    ct,
+                    headers: headers,
+                    startProgress: 15.0,
+                    endProgress: 95.0,
+                    maxConcurrency: ParallelMaxConcurrency,
+                    chunkSizeBytes: ParallelChunkSizeBytes,
+                    idleReadTimeout: ParallelIdleReadTimeout,
+                    sessionOverride: legacySession);
+                break;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (AccessWire.TryRead(ex, out _))
+            {
+                throw;
+            }
+            catch (Exception ex) when (i + 1 < orderedStreams.Count)
+            {
+                lastStreamError = ex;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(localPath) || string.IsNullOrWhiteSpace(originalFileName))
+            throw lastStreamError ?? new InvalidOperationException($"Failed to download any video stream for {targetUrl}");
 
         return await MediaFinalizer.CompleteVideoAsync(new DownloaderResult(
             LocalPath: Path.GetFileName(localPath),
@@ -186,7 +230,7 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
                 StudioName = DefaultStudioName,
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames
-            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.thisvid"), ct);
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.thisvid"), ct, requestUrl: targetUrl);
     }
 
     public static bool IsSupportedUrl(string? url)
@@ -387,14 +431,18 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         var streams = new List<MediaStream>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Flashvars configuration extraction (standard KVS format)
+        // 1. Flashvars configuration extraction (standard KVS format, including function/0/ obfuscated URLs)
         var postfix = string.Empty;
         var postfixMatch = FlashvarsPostfixRegex.Match(html);
         if (postfixMatch.Success)
             postfix = postfixMatch.Groups["postfix"].Value.Trim();
 
+        var licenseCodeMatch = LicenseCodeRegex.Match(html);
+        var licenseCode = licenseCodeMatch.Success ? licenseCodeMatch.Groups["code"].Value.Trim() : null;
+
         var qualityKeys = new[]
         {
+            ("video_alt_url4", "video_alt_url4_text"),
             ("video_alt_url3", "video_alt_url3_text"),
             ("video_alt_url2", "video_alt_url2_text"),
             ("video_alt_url", "video_alt_url_text"),
@@ -403,12 +451,20 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
 
         foreach (var (urlKey, textKey) in qualityKeys)
         {
-            var urlMatch = Regex.Match(html, $@"(?is){urlKey}\s*:\s*['""](?<url>[^'""]+)['""]");
+            var urlMatch = Regex.Match(html, $@"(?is)\b{urlKey}\s*:\s*['""](?<url>[^'""]+)['""]");
             if (urlMatch.Success)
             {
                 var rawUrl = urlMatch.Groups["url"].Value.Trim();
                 if (!string.IsNullOrWhiteSpace(rawUrl))
                 {
+                    if (rawUrl.StartsWith("function/0/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var decoded = TryDecodeKvsUrl(rawUrl, licenseCode);
+                        if (string.IsNullOrWhiteSpace(decoded))
+                            continue;
+                        rawUrl = decoded;
+                    }
+
                     if (!string.IsNullOrWhiteSpace(postfix) && !rawUrl.EndsWith(postfix, StringComparison.OrdinalIgnoreCase) && !rawUrl.Contains(".mp4", StringComparison.OrdinalIgnoreCase))
                     {
                         rawUrl = rawUrl.EndsWith('/') ? rawUrl.TrimEnd('/') + postfix : rawUrl + postfix;
@@ -417,7 +473,7 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
                     var resolved = ResolveUrl(rawUrl, pageUrl);
                     if (!string.IsNullOrWhiteSpace(resolved) && seenUrls.Add(resolved))
                     {
-                        var textMatch = Regex.Match(html, $@"(?is){textKey}\s*:\s*['""](?<text>[^'""]+)['""]");
+                        var textMatch = Regex.Match(html, $@"(?is)\b{textKey}\s*:\s*['""](?<text>[^'""]+)['""]");
                         var label = textMatch.Success ? textMatch.Groups["text"].Value.Trim() : null;
                         var height = ParseHeight(label);
                         var qualityId = label ?? (height != null ? $"{height}p" : urlKey);
@@ -451,15 +507,26 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             }
         }
 
-        // 4. Direct /get_file/ URL matching
-        var getFileMatch = GetFileUrlRegex.Match(html);
-        if (getFileMatch.Success)
+        // 4. Direct /get_file/ URL matching (only when flashvars/HTML5 sources did not yield streams,
+        // and never matching obfuscated function/0/ URLs)
+        if (streams.Count == 0)
         {
-            var raw = getFileMatch.Value.Trim();
-            var resolved = ResolveUrl(raw, pageUrl);
-            if (!string.IsNullOrWhiteSpace(resolved) && seenUrls.Add(resolved))
+            foreach (Match getFileMatch in GetFileUrlRegex.Matches(html))
             {
-                streams.Add(new MediaStream(resolved, "default", null, streams.Count == 0));
+                var startIdx = getFileMatch.Index;
+                if (startIdx >= 11 &&
+                    html.AsSpan(startIdx - 11, 11).Equals("function/0/", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var raw = getFileMatch.Value.Trim();
+                var resolved = ResolveUrl(raw, pageUrl);
+                if (!string.IsNullOrWhiteSpace(resolved) && seenUrls.Add(resolved))
+                {
+                    streams.Add(new MediaStream(resolved, "default", null, streams.Count == 0));
+                    break;
+                }
             }
         }
 
@@ -492,6 +559,112 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
         }
 
         return streams;
+    }
+
+    internal static string? TryDecodeKvsUrl(string videoUrl, string? licenseCode)
+    {
+        const string prefix = "function/0/";
+        if (!videoUrl.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return videoUrl;
+
+        var stripped = videoUrl[prefix.Length..].Trim();
+        if (string.IsNullOrWhiteSpace(licenseCode))
+            return null;
+
+        if (!Uri.TryCreate(stripped, UriKind.Absolute, out var uri))
+            return null;
+
+        var token = BuildKvsLicenseToken(licenseCode);
+        if (token == null || token.Length < 32)
+            return null;
+
+        var parts = uri.AbsolutePath.Split('/');
+        const int hashLength = 32;
+        if (parts.Length <= 3 || parts[3].Length < hashLength)
+            return null;
+
+        var hash = parts[3][..hashLength];
+        var indices = Enumerable.Range(0, hashLength).ToArray();
+        var accum = 0;
+        for (var src = hashLength - 1; src >= 0; src--)
+        {
+            accum += token[src];
+            var dest = (src + accum) % hashLength;
+            (indices[src], indices[dest]) = (indices[dest], indices[src]);
+        }
+
+        var decodedHash = new char[hashLength];
+        for (var i = 0; i < hashLength; i++)
+            decodedHash[i] = hash[indices[i]];
+
+        parts[3] = new string(decodedHash) + parts[3][hashLength..];
+        var builder = new UriBuilder(uri)
+        {
+            Path = string.Join('/', parts)
+        };
+        if ((builder.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) && builder.Port == 443) ||
+            (builder.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) && builder.Port == 80))
+        {
+            builder.Port = -1;
+        }
+        return builder.Uri.AbsoluteUri;
+    }
+
+    private static int[]? BuildKvsLicenseToken(string licenseCode)
+    {
+        var digitsOnly = licenseCode.Replace("$", string.Empty, StringComparison.Ordinal).Trim();
+        if (digitsOnly.Length < 8 || digitsOnly.Any(c => c is < '0' or > '9'))
+            return null;
+
+        var licenseValues = new int[digitsOnly.Length];
+        for (var i = 0; i < digitsOnly.Length; i++)
+            licenseValues[i] = digitsOnly[i] - '0';
+
+        var modLicense = digitsOnly.Replace('0', '1');
+        var center = modLicense.Length / 2;
+        if (!long.TryParse(modLicense[..(center + 1)], NumberStyles.Integer, CultureInfo.InvariantCulture, out var frontHalf) ||
+            !long.TryParse(modLicense[center..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var backHalf))
+        {
+            return null;
+        }
+
+        var diffStr = (4L * Math.Abs(frontHalf - backHalf)).ToString(CultureInfo.InvariantCulture);
+        if (diffStr.Length > center + 1)
+            diffStr = diffStr[..(center + 1)];
+
+        var result = new List<int>(diffStr.Length * 4);
+        for (var index = 0; index < diffStr.Length; index++)
+        {
+            var current = diffStr[index] - '0';
+            for (var offset = 0; offset < 4; offset++)
+            {
+                if (index + offset >= licenseValues.Length)
+                    return null;
+                result.Add((licenseValues[index + offset] + current) % 10);
+            }
+        }
+
+        return result.ToArray();
+    }
+
+    internal static List<MediaStream> OrderStreamsForSelection(IReadOnlyList<MediaStream> streams, string? qualityId, int? maxHeight)
+    {
+        if (streams.Count == 0)
+            return [];
+
+        var preferred = SelectStream(streams, qualityId, maxHeight);
+        var ordered = new List<MediaStream>(streams.Count);
+        if (preferred != null)
+            ordered.Add(preferred);
+
+        foreach (var candidate in streams.OrderByDescending(s => s.Height ?? 0))
+        {
+            if (preferred != null && string.Equals(candidate.VideoUrl, preferred.VideoUrl, StringComparison.OrdinalIgnoreCase))
+                continue;
+            ordered.Add(candidate);
+        }
+
+        return ordered;
     }
 
     internal static MediaStream? SelectStream(IReadOnlyList<MediaStream> streams, string? qualityId, int? maxHeight)

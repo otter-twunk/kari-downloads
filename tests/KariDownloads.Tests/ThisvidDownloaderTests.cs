@@ -254,4 +254,94 @@ public sealed class ThisvidDownloaderTests
         Assert.NotNull(uncapped);
         Assert.True(File.Exists(Path.Combine(harnessZero.TempDirectory, uncapped.LocalPath)));
     }
+
+    [Fact]
+    public void EffectiveHeaders_ReplacesWindowsAndMacChromeUaOnThisvid_PreservesCompatibleUas()
+    {
+        using var defaultReq = new HttpRequestMessage(HttpMethod.Get, VideoPageUrl);
+        KariDownloads.Shared.Access.EffectiveHeaders.Apply(defaultReq, null, null);
+        Assert.Equal(
+            KariDownloads.Shared.Access.EffectiveHeaders.ThisvidClientUserAgent,
+            defaultReq.Headers.UserAgent.ToString());
+
+        using var chromeSessionReq = new HttpRequestMessage(HttpMethod.Get, "https://media.thisvid.com/get_file/1/abc/1.mp4");
+        var chromeSession = new KariDownloads.Shared.Access.RequestSessionContext(
+            "thisvid.com", "s1", 1, "PHPSESSID=test",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+            "browser-session");
+        KariDownloads.Shared.Access.EffectiveHeaders.Apply(chromeSessionReq, null, chromeSession);
+        Assert.Equal(
+            KariDownloads.Shared.Access.EffectiveHeaders.ThisvidClientUserAgent,
+            chromeSessionReq.Headers.UserAgent.ToString());
+
+        using var firefoxReq = new HttpRequestMessage(HttpMethod.Get, VideoPageUrl);
+        var firefoxSession = new KariDownloads.Shared.Access.RequestSessionContext(
+            "thisvid.com", "s2", 1, "PHPSESSID=test",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101 Firefox/138.0",
+            "browser-session");
+        KariDownloads.Shared.Access.EffectiveHeaders.Apply(firefoxReq, null, firefoxSession);
+        Assert.Contains("Firefox/138.0", firefoxReq.Headers.UserAgent.ToString(), StringComparison.Ordinal);
+
+        using var otherHostReq = new HttpRequestMessage(HttpMethod.Get, "https://www.xvideos.com/video.abc/test");
+        KariDownloads.Shared.Access.EffectiveHeaders.Apply(otherHostReq, null, null);
+        Assert.Contains("Chrome/131.0.0.0", otherHostReq.Headers.UserAgent.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExtractMediaStreams_DecodesKvsFunctionZeroUrl_WithLicenseCode()
+    {
+        const string html = """
+            <html>
+            <head><title>KVS Obfuscated - ThisVid.com</title></head>
+            <body>
+            <script>
+              var flashvars = {
+                video_id: '7654321',
+                license_code: '$1234567890123456',
+                video_url: 'function/0/https://thisvid.com/get_file/12/0123456789abcdef0123456789abcdef00112233/1000/1234/1234.mp4/',
+                video_url_text: '720p'
+              };
+            </script>
+            </body>
+            </html>
+            """;
+
+        var parsed = ThisvidDownloaderExtension.ParsePage(html, VideoPageUrl);
+        Assert.Equal("7654321", parsed.VideoId);
+        Assert.Single(parsed.Streams);
+        var streamUrl = parsed.Streams[0].VideoUrl;
+        Assert.StartsWith("https://thisvid.com/get_file/12/", streamUrl, StringComparison.Ordinal);
+        Assert.DoesNotContain("function/0/", streamUrl, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("/1000/1234/1234.mp4/", streamUrl, StringComparison.Ordinal);
+        // Hash should have been un-permuted (not identical to input hash)
+        Assert.DoesNotContain("0123456789abcdef0123456789abcdef", streamUrl, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_FallsBackToSecondaryStream_WhenPrimaryFails()
+    {
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(VideoPageUrl, RealisticThisvidHtml)
+            .MapResponse(Video1080Url, _ => new HttpResponseMessage(System.Net.HttpStatusCode.NotFound) { Content = new StringContent("not found") })
+            .MapBytes(Video720Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        var extension = new ThisvidDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var desc = Assert.Single(extension.GetDownloaders());
+        Assert.True(desc.Capabilities.HasFlag(DownloaderCapabilities.RangeRequests));
+        Assert.True(desc.Capabilities.HasFlag(DownloaderCapabilities.ResumeSupported));
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                ThisvidDownloaderExtension.PrimaryDownloaderId,
+                VideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["thisvid.com", "media.thisvid.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
+    }
 }
