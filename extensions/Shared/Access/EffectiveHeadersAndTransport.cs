@@ -446,6 +446,7 @@ internal static class RequestExecutor
 {
     private const int MaxRedirects = 5;
     private const int MaxDocumentChars = 2_000_000;
+    private static readonly TimeSpan DocumentRequestTimeout = TimeSpan.FromSeconds(25);
 
     public static async Task<ValidatedDocument> FetchDocumentAsync(
         HttpClient client,
@@ -540,69 +541,99 @@ internal static class RequestExecutor
                     using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
                     EffectiveHeaders.Apply(request, headers, session, EffectiveHeaders.DefaultUserAgent);
 
-                    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                    if (UrlPolicy.IsRedirect(response.StatusCode))
+                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    attemptCts.CancelAfter(DocumentRequestTimeout);
+                    var attemptCt = attemptCts.Token;
+
+                    HttpResponseMessage response;
+                    try
                     {
-                        if (response.Headers.TryGetValues("cf-mitigated", out _) ||
-                            response.Headers.Any(h => h.Key.StartsWith("X-Sucuri", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            var redirFailure = new AccessFailure(siteKey, hostKey, AccessKind.ChallengeRequired, "BROWSER_CHALLENGE", null, (int)response.StatusCode);
-                            blockedUntilToRelease = SiteRequestGate.Clock() + AccessClassifier.DefaultRateLimitWindow;
-                            blockReasonToRelease = AccessWire.FormatUserMessage(redirFailure);
-                            await KariDownloadsBridge.ReportBarrierAsync(currentUri.AbsoluteUri, SiteBarrierKind.ChallengeRequired, blockReasonToRelease, blockedUntilToRelease, ct);
-                            throw AccessWire.ToCompatibleException(redirFailure);
-                        }
-
-                        var nextUri = UrlPolicy.RedirectTarget(currentUri, response);
-                        if (string.Equals(currentUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-                        {
-                            throw new InvalidOperationException("REDIRECT_SCHEME_DOWNGRADE");
-                        }
-
-                        currentUri = nextUri;
-                        continue;
+                        response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attemptCt);
                     }
-
-                    var mediaType = response.Content.Headers.ContentType?.MediaType;
-                    if (!string.IsNullOrWhiteSpace(mediaType) &&
-                        (mediaType.StartsWith("video/", StringComparison.OrdinalIgnoreCase) ||
-                         mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ||
-                         mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)))
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                     {
-                        throw new InvalidDataException("UNEXPECTED_BINARY_DOCUMENT");
-                    }
-
-                    var body = await ReadBoundedTextAsync(response, MaxDocumentChars, ct);
-                    var failure = AccessClassifier.Classify(response, body, operation, siteKey, SiteRequestGate.Clock(), hasRealContent);
-                    if (failure != null)
-                    {
-                        if (failure.Kind == AccessKind.TransientNetworkFailure && transientAttempt == 0)
-                        {
-                            // Retry once after releasing gate cleanly.
+                        if (transientAttempt == 0)
                             goto retryTransient;
-                        }
-
-                        if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired or AccessKind.LoginRequired or AccessKind.AgeConfirmationRequired)
-                        {
-                            blockedUntilToRelease = failure.RetryAt ?? SiteRequestGate.Clock() + AccessClassifier.DefaultRateLimitWindow;
-                            blockReasonToRelease = AccessWire.FormatUserMessage(failure);
-                            var legacyKind = failure.Kind switch
-                            {
-                                AccessKind.RateLimited => SiteBarrierKind.RateLimited,
-                                AccessKind.ChallengeRequired => SiteBarrierKind.ChallengeRequired,
-                                AccessKind.LoginRequired => SiteBarrierKind.LoginRequired,
-                                _ => SiteBarrierKind.AgeConfirmationRequired
-                            };
-                            await KariDownloadsBridge.ReportBarrierAsync(currentUri.AbsoluteUri, legacyKind, blockReasonToRelease, blockedUntilToRelease, ct);
-                        }
-
-                        throw AccessWire.ToCompatibleException(failure);
+                        throw new TimeoutException($"Timed out after {(int)DocumentRequestTimeout.TotalSeconds}s waiting for response headers from {currentUri.AbsoluteUri}.");
                     }
 
-                    response.EnsureSuccessStatusCode();
-                    await KariDownloadsBridge.StoreCachedHtmlAsync(cacheKey, body, SiteRequestGate.Clock(), ct);
-                    return new ValidatedDocument(currentUri, body, (int)response.StatusCode, mediaType, session, FromCache: false);
+                    using (response)
+                    {
+                        if (UrlPolicy.IsRedirect(response.StatusCode))
+                        {
+                            if (response.Headers.TryGetValues("cf-mitigated", out _) ||
+                                response.Headers.Any(h => h.Key.StartsWith("X-Sucuri", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                var redirFailure = new AccessFailure(siteKey, hostKey, AccessKind.ChallengeRequired, "BROWSER_CHALLENGE", null, (int)response.StatusCode);
+                                blockedUntilToRelease = SiteRequestGate.Clock() + AccessClassifier.DefaultRateLimitWindow;
+                                blockReasonToRelease = AccessWire.FormatUserMessage(redirFailure);
+                                await KariDownloadsBridge.ReportBarrierAsync(currentUri.AbsoluteUri, SiteBarrierKind.ChallengeRequired, blockReasonToRelease, blockedUntilToRelease, ct);
+                                throw AccessWire.ToCompatibleException(redirFailure);
+                            }
+
+                            var nextUri = UrlPolicy.RedirectTarget(currentUri, response);
+                            if (string.Equals(currentUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                            {
+                                throw new InvalidOperationException("REDIRECT_SCHEME_DOWNGRADE");
+                            }
+
+                            currentUri = nextUri;
+                            continue;
+                        }
+
+                        var mediaType = response.Content.Headers.ContentType?.MediaType;
+                        if (!string.IsNullOrWhiteSpace(mediaType) &&
+                            (mediaType.StartsWith("video/", StringComparison.OrdinalIgnoreCase) ||
+                             mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ||
+                             mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            throw new InvalidDataException("UNEXPECTED_BINARY_DOCUMENT");
+                        }
+
+                        string body;
+                        try
+                        {
+                            body = await ReadBoundedTextAsync(response, MaxDocumentChars, attemptCt);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            if (transientAttempt == 0)
+                                goto retryTransient;
+                            throw new TimeoutException($"Timed out after {(int)DocumentRequestTimeout.TotalSeconds}s reading response body from {currentUri.AbsoluteUri}.");
+                        }
+
+                        var failure = AccessClassifier.Classify(response, body, operation, siteKey, SiteRequestGate.Clock(), hasRealContent);
+                        if (failure != null)
+                        {
+                            if (failure.Kind == AccessKind.TransientNetworkFailure && transientAttempt == 0)
+                            {
+                                // Retry once after releasing gate cleanly.
+                                goto retryTransient;
+                            }
+
+                            if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired or AccessKind.LoginRequired or AccessKind.AgeConfirmationRequired)
+                            {
+                                blockedUntilToRelease = failure.RetryAt ?? SiteRequestGate.Clock() + AccessClassifier.DefaultRateLimitWindow;
+                                blockReasonToRelease = AccessWire.FormatUserMessage(failure);
+                                var legacyKind = failure.Kind switch
+                                {
+                                    AccessKind.RateLimited => SiteBarrierKind.RateLimited,
+                                    AccessKind.ChallengeRequired => SiteBarrierKind.ChallengeRequired,
+                                    AccessKind.LoginRequired => SiteBarrierKind.LoginRequired,
+                                    _ => SiteBarrierKind.AgeConfirmationRequired
+                                };
+                                await KariDownloadsBridge.ReportBarrierAsync(currentUri.AbsoluteUri, legacyKind, blockReasonToRelease, blockedUntilToRelease, ct);
+                            }
+
+                            throw AccessWire.ToCompatibleException(failure);
+                        }
+
+                        response.EnsureSuccessStatusCode();
+                        var finalUri = response.RequestMessage?.RequestUri ?? currentUri;
+                        await KariDownloadsBridge.StoreCachedHtmlAsync(cacheKey, body, SiteRequestGate.Clock(), ct);
+                        return new ValidatedDocument(finalUri, body, (int)response.StatusCode, mediaType, session, FromCache: false);
+                    }
                 }
                 finally
                 {

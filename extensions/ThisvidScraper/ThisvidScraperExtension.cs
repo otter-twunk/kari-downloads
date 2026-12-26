@@ -408,12 +408,13 @@ public sealed class ThisvidScraperExtension : CoveExtensionBase, IScraperProvide
     {
         var loginProvider = _services?.GetService<IDownloaderSiteLoginProvider>();
         var login = loginProvider?.FindForUrl(url);
-        if (login != null)
+        if (login != null && !string.IsNullOrWhiteSpace(login.Password))
         {
-            if (login.Password.Contains('=') || login.Password.Contains(';'))
-                return login.Password;
-            if (!string.IsNullOrWhiteSpace(login.Password))
-                return $"PHPSESSID={login.Password}";
+            var trimmed = login.Password.Trim();
+            if (trimmed.Contains('=') || trimmed.Contains(';'))
+                return trimmed;
+            if (string.IsNullOrWhiteSpace(login.Username) && trimmed.Length >= 16)
+                return $"PHPSESSID={trimmed}";
         }
 
         var settingCookie = _configuration?["cookie"]

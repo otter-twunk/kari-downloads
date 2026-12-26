@@ -1,5 +1,6 @@
 using Cove.Plugins;
 using KariDownloads.Tests.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
 using ThisvidDownloader;
 
 namespace KariDownloads.Tests;
@@ -343,5 +344,75 @@ public sealed class ThisvidDownloaderTests
 
         Assert.NotNull(result);
         Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
+    }
+
+    [Fact]
+    public async Task DownloadAsync_DoesNotTreatUsernamePasswordCredentialAsPhpSessIdCookie()
+    {
+        string? observedCookie = null;
+        using var harness = new FakeDownloaderHost()
+            .MapResponse(VideoPageUrl, req =>
+            {
+                if (req.Headers.TryGetValues("Cookie", out var vals))
+                    observedCookie = string.Join("; ", vals);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(RealisticThisvidHtml, System.Text.Encoding.UTF8, "text/html")
+                };
+            })
+            .MapBytes(Video1080Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        services.AddSingleton<IDownloaderSiteLoginProvider>(new StubThisvidLoginProvider(
+            new DownloaderSiteLogin("thisvid.com", "myuser", "pass1234")));
+        var sp = services.BuildServiceProvider();
+
+        var extension = new ThisvidDownloaderExtension();
+        await extension.InitializeAsync(sp);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                ThisvidDownloaderExtension.PrimaryDownloaderId,
+                VideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["thisvid.com", "media.thisvid.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Null(observedCookie);
+    }
+
+    [Fact]
+    public async Task BridgeHub_ReclaimsExpiredLease_WhileWaiterIsAlreadyWaiting()
+    {
+        var now = new DateTimeOffset(2026, 12, 26, 0, 0, 0, TimeSpan.Zero);
+        var hub = new KariDownloads.Shared.KariDownloadsBridgeHub(clock: () => now);
+
+        var acq1 = await hub.HandleAsync(
+            "gate.acquire",
+            System.Text.Json.JsonSerializer.Serialize(new { host = "thisvid.com", minIntervalMs = 100L, nowUtc = now }),
+            CancellationToken.None);
+        Assert.NotNull(acq1);
+        Assert.Contains("\"allowed\":true", acq1, StringComparison.OrdinalIgnoreCase);
+
+        // Start waiter BEFORE the 60s lease expires; then advance clock past expiry while waiter is waiting.
+        var waiterTask = hub.HandleAsync(
+            "gate.acquire",
+            System.Text.Json.JsonSerializer.Serialize(new { host = "thisvid.com", minIntervalMs = 100L, nowUtc = now }),
+            CancellationToken.None);
+
+        await Task.Delay(50);
+        Assert.False(waiterTask.IsCompleted);
+
+        now = now.AddSeconds(65);
+        var acq2 = await waiterTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(acq2);
+        Assert.Contains("\"allowed\":true", acq2, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class StubThisvidLoginProvider(DownloaderSiteLogin login) : IDownloaderSiteLoginProvider
+    {
+        public DownloaderSiteLogin? FindForUrl(string url) => login;
     }
 }

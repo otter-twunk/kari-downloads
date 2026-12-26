@@ -9,6 +9,7 @@ using KariDownloads.Shared;
 using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace ThisvidDownloader;
 
@@ -161,6 +162,7 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             ["Referer"] = pageInfo.PageUrl
         };
 
+        var logger = host.CreateLogger("ThisvidDownloader");
         var legacyCookie = GetLegacyConfiguredCookieOnly(targetUrl);
         string? localPath = null;
         string? originalFileName = null;
@@ -173,10 +175,18 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             originalFileName = DownloaderUtilities.SanitizeFileName(pageInfo.Title) + extension;
             var localFileName = "downloaded" + extension;
 
-            RequestSessionContext? legacySession = !string.IsNullOrWhiteSpace(legacyCookie) &&
-                DownloaderUtilities.IsAnyHost(candidate.VideoUrl, SupportedDomains)
-                ? new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin")
-                : null;
+            RequestSessionContext? legacySession = null;
+            if (!string.IsNullOrWhiteSpace(legacyCookie) &&
+                DownloaderUtilities.IsAnyHost(candidate.VideoUrl, SupportedDomains) &&
+                Uri.TryCreate(candidate.VideoUrl, UriKind.Absolute, out var candidateUri))
+            {
+                var vaultMediaSession = await KariDownloadsBridge.GetSessionHeadersForUriAsync(candidateUri, AccessOperation.Media, ct);
+                if (vaultMediaSession == null)
+                    legacySession = new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin");
+            }
+
+            logger.LogInformation("ThisVid downloading stream {Index}/{Total} ({Quality}) for {Url}",
+                i + 1, orderedStreams.Count, candidate.QualityId, targetUrl);
 
             host.ReportProgress(15.0, orderedStreams.Count > 1 && i > 0
                 ? $"Retrying alternate ThisVid stream ({candidate.QualityId})..."
@@ -281,20 +291,28 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
 
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
+        var logger = host?.CreateLogger("ThisvidDownloader");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var targetUrl = NormalizeVideoUrl(url);
+        var targetUri = new Uri(targetUrl);
         var revision = await KariDownloadsBridge.GetSiteRevisionAsync("thisvid.com", ct);
-        var legacyCookie = GetLegacyConfiguredCookieOnly(targetUrl);
-        var cacheKey = $"{targetUrl}|{revision}|{legacyCookie ?? "vault"}";
+        var vaultSession = await KariDownloadsBridge.GetSessionHeadersForUriAsync(targetUri, AccessOperation.Page, ct);
+        var legacyCookie = vaultSession == null ? GetLegacyConfiguredCookieOnly(targetUrl) : null;
+        var sessionLabel = vaultSession != null ? "vault" : (!string.IsNullOrWhiteSpace(legacyCookie) ? "legacy" : "anon");
+        var cacheKey = $"{targetUrl}|{revision}|{sessionLabel}|{(vaultSession == null ? legacyCookie ?? string.Empty : string.Empty)}";
         if (_pageCache.TryGetValue(cacheKey, out var entry) && entry.Expiry > DateTime.UtcNow)
             return entry.Page;
 
-        var legacySession = !string.IsNullOrWhiteSpace(legacyCookie)
+        var legacySession = vaultSession == null && !string.IsNullOrWhiteSpace(legacyCookie)
             ? new RequestSessionContext("thisvid.com", "legacy", 0, legacyCookie, null, "legacy-exact-origin")
             : null;
 
+        logger?.LogInformation("ThisVid InspectPageAsync start url={Url} sessionSource={SessionSource} revision={Revision}",
+            targetUrl, sessionLabel, revision);
+
         var doc = await RequestExecutor.FetchDocumentAsync(
             CreateHttpClient(host),
-            new Uri(targetUrl),
+            targetUri,
             AccessOperation.Page,
             ct,
             headers: null,
@@ -302,6 +320,9 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
             hasRealContent: html => html.Contains("/get_file/", StringComparison.OrdinalIgnoreCase)
                 || html.Contains("flashvars", StringComparison.OrdinalIgnoreCase),
             sessionOverride: legacySession);
+
+        logger?.LogInformation("ThisVid InspectPageAsync fetched url={Url} status={Status} bytes={Bytes} fromCache={FromCache} elapsedMs={ElapsedMs}",
+            doc.FinalUri.AbsoluteUri, doc.StatusCode, doc.Body.Length, doc.FromCache, sw.ElapsedMilliseconds);
 
         ResolvedMediaPage parsed;
         try
@@ -315,6 +336,9 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
 
             parsed = await ResolveWithYtDlpAsync(doc.FinalUri, doc.Session, ct);
         }
+
+        logger?.LogInformation("ThisVid InspectPageAsync parsed title={Title} streams={StreamCount} elapsedMs={ElapsedMs}",
+            parsed.Title, parsed.Streams.Count, sw.ElapsedMilliseconds);
 
         _pageCache[cacheKey] = (parsed, DateTime.UtcNow.AddMinutes(5));
         return parsed;
@@ -1037,12 +1061,15 @@ public sealed class ThisvidDownloaderExtension : CoveExtensionBase, IDownloaderP
     {
         var loginProvider = _services?.GetService<IDownloaderSiteLoginProvider>();
         var login = loginProvider?.FindForUrl(url);
-        if (login != null)
+        if (login != null && !string.IsNullOrWhiteSpace(login.Password))
         {
-            if (login.Password.Contains('=') || login.Password.Contains(';'))
-                return login.Password;
-            if (!string.IsNullOrWhiteSpace(login.Password))
-                return $"PHPSESSID={login.Password}";
+            var trimmed = login.Password.Trim();
+            if (trimmed.Contains('=') || trimmed.Contains(';'))
+                return trimmed;
+            // Only treat a bare value as PHPSESSID when no username was configured (pure session-ID entry).
+            // Never turn a regular site login password into PHPSESSID=<password>.
+            if (string.IsNullOrWhiteSpace(login.Username) && trimmed.Length >= 16)
+                return $"PHPSESSID={trimmed}";
         }
 
         var settingCookie2 = _configuration?["cookie"]

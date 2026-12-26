@@ -557,7 +557,7 @@ internal sealed class KariDownloadsBridgeHub
 {
     private static readonly TimeSpan HtmlCacheTtl = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan InlineCacheTtl = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan LeaseTtl = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan LeaseTtl = TimeSpan.FromSeconds(60);
     private const int MaxHtmlEntries = 64;
     private const int MaxInlineEntries = 128;
 
@@ -819,15 +819,24 @@ internal sealed class KariDownloadsBridgeHub
                     return null;
 
                 var state = _gates.GetOrAdd(req.Host, _ => new HostGateState());
-                // Reclaim expired active lease if an isolated caller crashed without releasing.
-                if (state.Lock.CurrentCount == 0 && state.LeaseExpiresAt <= _clock())
+                while (true)
                 {
-                    state.ActiveLeaseId = null;
-                    state.Generation++;
-                    try { state.Lock.Release(); } catch (SemaphoreFullException) { }
-                }
+                    // Reclaim expired active lease if an isolated caller hung or crashed without releasing.
+                    if (state.Lock.CurrentCount == 0 && state.LeaseExpiresAt <= _clock())
+                    {
+                        state.ActiveLeaseId = null;
+                        state.Generation++;
+                        try { state.Lock.Release(); } catch (SemaphoreFullException) { }
+                    }
 
-                await state.Lock.WaitAsync(ct);
+                    var remaining = state.LeaseExpiresAt - _clock();
+                    var waitSlice = remaining > TimeSpan.FromMilliseconds(250) && remaining < TimeSpan.FromSeconds(2)
+                        ? remaining
+                        : TimeSpan.FromSeconds(1);
+
+                    if (await state.Lock.WaitAsync(waitSlice, ct))
+                        break;
+                }
                 try
                 {
                     // Compute authoritative clock AFTER waiting on the lock.
