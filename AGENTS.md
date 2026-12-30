@@ -130,13 +130,20 @@ All four stages must pass with **zero errors**:
 kari-downloads/
 ├── AGENTS.md                        # Primary agent operational contract
 ├── CLAUDE.md                        # Claude Code pointer & quick reference
+├── README.md                        # Repository overview & quick-start guide
+├── USER-GUIDE.md                    # Day-to-day usage & per-site configuration guide
+├── MEDIA-OUTPUT-SPEC.md             # Cove media output spec (faststart MP4 / H.264 / AAC)
+├── DOWNLOAD-SCRAPE-WORKFLOW.md      # End-to-end downloader vs. scraper workflow map
+├── package.json                     # Workspace npm scripts & esbuild devDependency
 ├── Directory.Build.props            # .NET 10 + Cove SDK/Core version wiring (1.9.0)
 ├── Directory.Build.targets          # Compile-only Cove host contract wiring & DLL stripping
 ├── MultiExtensionTemplate.slnx      # .NET 10 XML solution file (.slnx)
+├── .gitea/workflows/build.yml       # Gitea Actions CI/CD & rolling latest release workflow
 ├── extensions/
 │   ├── catalog.json                 # Single source of truth for all extensions & tag prefixes
 │   ├── Shared/                      # Shared C# helpers linked into extensions
 │   │   ├── Access/                  # RequestExecutor, UrlPolicy (SSRF), AccessClassifier, SitePolicyRegistry
+│   │   ├── BoyfriendtvAuthHelper.cs # Shared BoyfriendTV auth, session cache & Cloudflare/age-gate helpers
 │   │   ├── KariDownloadsBridge.cs   # Cross-ALC BCL delegate bridge (HTML cache, metadata, sessions, barriers)
 │   │   ├── SiteRequestGate.cs       # Per-host pacing, firewall cooldowns & 2-min GET HTML cache
 │   │   ├── DownloaderUtilities.cs   # Streaming & parallel Range download, progress, gallery ZIP, HTML/meta helpers
@@ -152,7 +159,9 @@ kari-downloads/
 │   ├── new-extension.mjs            # Deterministic extension & test scaffolder
 │   ├── build-extension-ui.mjs       # Extension UI bundler (esbuild)
 │   ├── validate-extension-repo.mjs  # Catalog, manifest, and YAML scraper-pack validator
-│   └── package-extension.mjs        # Local Release packager & host-DLL leak verifier
+│   ├── package-extension.mjs        # Local Release packager & host-DLL leak verifier
+│   ├── publish-gitea-release.mjs    # Gitea Releases & rolling latest-manifest.json publisher
+│   └── sync-agent-skills.mjs        # Syncs cove-extension-builder agent & skills from upstream
 └── .agents/plugins/cove-extension-builder/
     ├── plugin.json                  # Workspace plugin manifest
     ├── agents/
