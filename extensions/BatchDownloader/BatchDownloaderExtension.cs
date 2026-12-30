@@ -204,8 +204,15 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
         await _queueService.ShutdownAsync();
         if (_scopeFactory != null)
         {
-            await using var scope = _scopeFactory.CreateAsyncScope();
-            await _loopbackClient.RevokeActiveTokenAsync(scope.ServiceProvider);
+            try
+            {
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                await _loopbackClient.RevokeActiveTokenAsync(scope.ServiceProvider);
+            }
+            catch (Exception ex) when (BatchDownloadQueueService.IsExtensionContainerRetired(ex))
+            {
+                // Container already retired during hot-reload or shutdown.
+            }
         }
         _loopbackClient.Dispose();
         _savedLinks.Dispose();

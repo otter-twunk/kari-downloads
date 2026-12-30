@@ -1771,6 +1771,7 @@ public sealed class BatchDownloadQueueService
                     break;
 
                 var itemId = nextItem.Id;
+                var retiredDuringItem = false;
                 try
                 {
                     await using var scope = scopeFactory.CreateAsyncScope();
@@ -1991,6 +1992,35 @@ public sealed class BatchDownloadQueueService
                         _stateLock.Release();
                     }
                 }
+                catch (Exception ex) when (IsExtensionContainerRetired(ex))
+                {
+                    retiredDuringItem = true;
+                    await _stateLock.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        var idx = _items.FindIndex(i => string.Equals(i.Id, itemId, StringComparison.OrdinalIgnoreCase));
+                        if (idx >= 0 && _items[idx].Status == "Running")
+                        {
+                            _items[idx] = _items[idx] with
+                            {
+                                Status = "Pending",
+                                Stage = "Queued",
+                                Progress = 0,
+                                BytesDownloaded = null,
+                                BytesTotal = null,
+                                EtaSeconds = null,
+                                StatusMessage = "Paused for extension reload — ready to resume",
+                                UpdatedAt = DateTimeOffset.UtcNow,
+                            };
+                        }
+                        _runnerStatus = "Paused";
+                        await PersistUnlockedAsync(CancellationToken.None);
+                    }
+                    finally
+                    {
+                        _stateLock.Release();
+                    }
+                }
                 catch (Exception ex)
                 {
                     var isBarrier = IsBarrierException(ex);
@@ -2103,6 +2133,11 @@ public sealed class BatchDownloadQueueService
                     }
                     execution.Cts.Dispose();
                 }
+
+                if (retiredDuringItem)
+                {
+                    break;
+                }
             }
         }
         finally
@@ -2136,22 +2171,44 @@ public sealed class BatchDownloadQueueService
                 _stateLock.Release();
             }
 
-            await using var cleanupScope = scopeFactory.CreateAsyncScope();
-            if (genIds is { Count: > 0 } && genOpts != null)
+            try
             {
-                try
+                await using var cleanupScope = scopeFactory.CreateAsyncScope();
+                if (genIds is { Count: > 0 } && genOpts != null)
                 {
-                    jobProgress?.Report(0.99, $"Triggering generation for {genIds.Count} video(s)...");
-                    await _loopbackClient.TriggerGenerateAsync(cleanupScope.ServiceProvider, genIds, genOpts, CancellationToken.None);
+                    try
+                    {
+                        jobProgress?.Report(0.99, $"Triggering generation for {genIds.Count} video(s)...");
+                        await _loopbackClient.TriggerGenerateAsync(cleanupScope.ServiceProvider, genIds, genOpts, CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // Best-effort post-download generation; imported media is preserved
+                    }
                 }
-                catch
-                {
-                    // Best-effort post-download generation; imported media is preserved
-                }
-            }
 
-            await _loopbackClient.RevokeActiveTokenAsync(cleanupScope.ServiceProvider);
+                await _loopbackClient.RevokeActiveTokenAsync(cleanupScope.ServiceProvider);
+            }
+            catch (Exception ex) when (IsExtensionContainerRetired(ex))
+            {
+                // Cove retired this extension's service container during hot-reload or shutdown;
+                // skip loopback cleanup so the job exits cleanly instead of throwing.
+            }
         }
+    }
+
+    internal static bool IsExtensionContainerRetired(Exception ex)
+    {
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is InvalidOperationException &&
+                (cur.Message.Contains("has been retired", StringComparison.OrdinalIgnoreCase) ||
+                 cur.Message.Contains("No matching service-container generation", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsBarrierException(Exception ex)

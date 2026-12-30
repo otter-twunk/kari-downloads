@@ -65,7 +65,7 @@ public sealed class BatchDownloaderTests
 
         Assert.Equal("karinauts.tools.batch-downloader", root.GetProperty("id").GetString());
         Assert.Equal("Batch URL Downloader", root.GetProperty("name").GetString());
-        Assert.Equal("0.1.23", root.GetProperty("version").GetString());
+        Assert.Equal("0.1.24", root.GetProperty("version").GetString());
         Assert.Equal("BatchDownloader.dll", root.GetProperty("entryDll").GetString());
         Assert.Equal("dist/bundle.js", root.GetProperty("jsBundle").GetString());
         Assert.Equal("dist/bundle.css", root.GetProperty("cssBundle").GetString());
@@ -1062,6 +1062,40 @@ public sealed class BatchDownloaderTests
 
         // Private/loopback blocked
         Assert.Null(await proxy.GetOrFetchAsync("http://127.0.0.1/secret.png"));
+    }
+
+    [Fact]
+    public async Task QueueService_RetiredServiceContainer_PausesItemAndExitsCleanly()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new ControlledDownloaderService();
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        await queueService.EnqueueAsync(
+            new BatchQueueApiRequest { Urls = ["https://site.com/retired-1"], AutoStart = true },
+            downloaderService,
+            null,
+            null);
+
+        var retiredFactory = new RetiredExtensionScopeFactory();
+        await queueService.RunQueueProcessorLoopAsync(retiredFactory, null, CancellationToken.None);
+
+        var state = await queueService.GetStateAsync();
+        Assert.Equal("Paused", state.RunnerStatus);
+        var item = Assert.Single(state.Items);
+        Assert.Equal("Pending", item.Status);
+        Assert.Equal("Queued", item.Stage);
+        Assert.Contains("reload", item.StatusMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class RetiredExtensionScopeFactory : IExtensionServiceScopeFactory
+    {
+        public IServiceScope CreateScope()
+            => throw new InvalidOperationException("The service container for extension 'karinauts.tools.batch-downloader' has been retired.");
+
+        public AsyncServiceScope CreateAsyncScope()
+            => throw new InvalidOperationException("The service container for extension 'karinauts.tools.batch-downloader' has been retired.");
     }
 
     private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
