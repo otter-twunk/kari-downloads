@@ -257,6 +257,47 @@ public sealed class GaysBeingGayDownloaderTests : IDisposable
     }
 
     [Fact]
+    public async Task DownloadAsync_AllowsThirdPartyCdnWhenPermissionsOnlyListPageHost()
+    {
+        const string pageUrl = "https://gaysbeinggay.com/video/362132-fucked-with-toys-cock-fisted-and-bred-with-atxtwink/";
+        const string cdnMp4Url = "https://p.justthegays.plus/gbg/12.26/mig/176397v.mp4";
+        const string html = """
+            <!doctype html>
+            <html>
+            <body>
+                <article class="post-362132 video">
+                    <video id="video_kgvid_0" controls>
+                        <source data-res="Full" src="https://p.justthegays.plus/gbg/12.26/mig/176397v.mp4" type="video/mp4" />
+                    </video>
+                    <h1 class="post-title">Fucked with toys</h1>
+                </article>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html)
+            .MapBytes(cdnMp4Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        var extension = new GaysBeingGayDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        // Mirrors Cove's live DownloaderService behavior: AllowNetworkHosts only lists the page host.
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                GaysBeingGayDownloaderExtension.PrimaryDownloaderId,
+                pageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["gaysbeinggay.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("Fucked with toys.mp4", result.OriginalFilename);
+        Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
+    }
+
+    [Fact]
     public async Task DownloadAsync_WithoutInlineSource_FallsBackToWpRestApiVideopackAndEmbeddedTerms()
     {
         const string pageUrl = "https://gaysbeinggay.com/video/366436-beau-mance-gets-double-stuffed/";

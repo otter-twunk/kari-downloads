@@ -90,7 +90,7 @@ Also:
 | Thisvid | 0.1.6 | Direct download |
 | X / Twitter | 0.1.5 | Video results only; photo and gallery results are marked not video |
 | Gold Gay Tube | 0.1.2 | Parallel Range MP4 and 8-worker HLS; finalized to Golden Playback Profile |
-| GaysBeingGay.com | 0.1.1 | Parallel Range MP4s (LiteSpeed/CyberPanel-OLS); faststart & Golden Playback Profile |
+| GaysBeingGay.com | 0.1.2 | Parallel Range MP4s (LiteSpeed/CyberPanel-OLS); faststart & Golden Playback Profile |
 
 ## Tests
 

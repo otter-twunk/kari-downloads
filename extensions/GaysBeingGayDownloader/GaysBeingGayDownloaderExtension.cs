@@ -202,9 +202,9 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             throw new InvalidOperationException($"Invalid media URL resolved from {normalizedUrl}: {pageInfo.MediaUrl}");
 
         // SSRF guard: reject private/local/reserved hosts, userinfo, non-default ports, and non-HTTP schemes.
+        // Note: Cove's DownloaderPermissions.AllowNetworkHosts only carries the matched page host(s), not
+        // third-party CDN hosts declared in extension.json, so resolved media URLs are validated via UrlPolicy.
         UrlPolicy.ValidateUri(mediaUri, allowedHosts: null, requireHttps: false);
-        if (!IsAllowedHost(mediaUri.AbsoluteUri, request.Permissions))
-            throw new InvalidOperationException($"Network access to resolved media host '{mediaUri.Host}' is not permitted by downloader permissions.");
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {

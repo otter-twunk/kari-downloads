@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.gays-being-gay",
   "name": "GaysBeingGay.com Downloader",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Downloads video scenes with inline metadata from gaysbeinggay.com and optimises them for playback (Cove media output spec).",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",
