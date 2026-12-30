@@ -2,7 +2,7 @@
 
 > Operational contract for autonomous agents (**Antigravity**, **Claude Code**, **Codex**) operating in **`kari-downloads`** (`C:\Users\harls\Server\cove-dev\kari-downloads`). Read this **before taking any action**.
 
-**Repo one-line:** Multi-extension repository for Kari's Cove desktop server plugins, tools, native UI extensions, media downloaders (`IDownloaderProvider`), and metadata scrapers (`IScraperProvider` and native YAML `scraper-pack` extensions), built against upstream `yourcove/cove` (`Cove.Sdk` / `Cove.Plugins` / `Cove.Core` `v1.8.0`) contracts.
+**Repo one-line:** Multi-extension repository for Kari's Cove desktop server plugins, tools, native UI extensions, media downloaders (`IDownloaderProvider`), and metadata scrapers (`IScraperProvider` and native YAML `scraper-pack` extensions), built against upstream `yourcove/cove` (`Cove.Sdk` / `Cove.Plugins` / `Cove.Core` `v1.9.0`) contracts.
 
 ---
 
@@ -75,13 +75,34 @@ This automatically generates the project/manifest under `extensions/<Name>/`, co
 - **Naming Conventions**:
   - Extension IDs: `karinauts.downloaders.<slug>` or `karinauts.scrapers.<slug>` (or `karinauts.scrapers.pack.<slug>`).
   - Tag prefixes in `extensions/catalog.json`: lowercase kebab-case ending with `/` (e.g., `site-downloader/`, `site-scraper/`).
-- **Media Output Spec**: Video downloaders return their result through `MediaFinalizer.CompleteVideoAsync` (`extensions/Shared/MediaFinalizer.cs`), so Cove receives faststart MP4 with H.264/HEVC (`hvc1`) video and AAC audio. Lossless only, never fails the job. Non-video results carry `// media-spec: not video (...)` on the line above. `DownloaderConformanceTests` fails the build otherwise. See [`MEDIA-OUTPUT-SPEC.md`](./MEDIA-OUTPUT-SPEC.md).
+- **Media Output Spec (v1.1 / Golden Playback Profile)**: Video downloaders return their result through `MediaFinalizer.CompleteVideoAsync(..., requestUrl: request.Url)` (`extensions/Shared/MediaFinalizer.cs`), so Cove receives faststart MP4 with H.264/HEVC (`hvc1`) video, standard AAC-LC audio, and no `attached_pic` cover streams, AND so `KariDownloadsBridge` indexes `InlineVideoMetadata` under the original pasted URL. Lossless only, never fails the job. Non-video results carry `// media-spec: not video (...)` on the line above. `DownloaderConformanceTests` fails the build otherwise. See [`MEDIA-OUTPUT-SPEC.md`](./MEDIA-OUTPUT-SPEC.md).
 - **Progress Reporting**: `IDownloaderHost.ReportProgress(double progress, string? message)` expects `progress` in **`0.0` to `100.0`** (not `0.0` to `1.0`).
 - **Date Normalization**: All scraped dates (`ScrapedVideoDto.Date`, `ScrapedPerformerDto.Birthdate`, etc.) must be normalized to ISO **`yyyy-MM-dd`** (use `ScraperUtilities.NormalizeIsoDate`).
 - **Studio Fallback**: Always populate a sensible `StudioName` fallback on scraped scenes/galleries so imported items are attributable in Cove.
 - **Patch Version Bump on Every Release**: All extensions (downloaders, scrapers, UI, etc.) must receive a patch bump (`0.0.1`, e.g. `0.1.0` -> `0.1.1`) in `extension.json` whenever changes are made and a new release is created.
 - **Host-Provided Assemblies**: Never explicitly reference or copy-local `Cove.Sdk`, `Cove.Core`, `Cove.Plugins`, `Microsoft.EntityFrameworkCore*`, `Npgsql*`, or `Pgvector*` inside individual extension `.csproj` files — `Directory.Build.targets` wires them compile-only and strips them from publish output.
 - **Cross-Extension Sharing (`KariDownloadsBridge`)**: Because Cove loads each extension DLL into an isolated `AssemblyLoadContext`, cross-extension communication over `IExtensionServiceExchange` must use BCL delegates (such as `Func<string, string?, CancellationToken, Task<string?>>` with JSON payloads in `extensions/Shared/KariDownloadsBridge.cs`) rather than custom shared DTO types.
+
+### Phase 3b: Hardening & Production Lessons Learned Checklist
+Every new or updated downloader/scraper bundle MUST account for the following lessons learned across production runs in this repo:
+1. **Zero-HTTP `MatchAsync` (`FastMatchConformanceTests`)**: `MatchAsync` must match purely from URL structure (or an in-memory cache hit) with **zero HTTP requests** so batch staging never triggers firewall bursts. Add every new video downloader to `tests/KariDownloads.Tests/FastMatchConformanceTests.cs`.
+2. **Use `RequestExecutor.FetchDocumentAsync` & Register in `SitePolicyRegistry`**:
+   - Prefer `RequestExecutor.FetchDocumentAsync` (`extensions/Shared/Access/EffectiveHeadersAndTransport.cs`) over raw `HttpClient` or bare `SiteRequestGate.FetchHtmlAsync`. It enforces a **25s per-attempt timeout** with 1x transient retry on timeout/5xx, **2 MB bounded text reads**, binary-response guards, SSRF/redirect validation (`UrlPolicy`), full `AccessClassifier` barrier detection, exact-URI Session Vault v2 cookies, per-host pacing, and the 2-minute shared HTML cache.
+   - Register every new site in **`extensions/Shared/Access/SitePolicyRegistry.cs`** (page hosts, allowed cookie domains, permitted media hosts, functional cookie allowlist, `PageInterval`, `MediaConcurrency`) and **`extensions/Shared/KariDownloadsBridge.cs`** (`NormalizeSiteKey`). `BatchSessionVaultService` auto-detects cookies for all registered `SitePolicyRegistry` sites dynamically.
+   - Normalize `http://` URLs to `https://` before calling `RequestExecutor.FetchDocumentAsync` (which enforces `requireHttps: true` for registered site policies).
+3. **Sucuri/Cloudproxy + Origin Redirect Caveat**: Sites behind Sucuri attach `Server: Sucuri/Cloudproxy` and `X-Sucuri-ID` to *every* response — including legitimate WordPress `301`/`302` redirects (`x-redirect-by: WordPress` on missing trailing slashes, `?p=<id>` permalinks, or `/page-404/`). `AccessClassifier.IsSucuriChallengeRedirect` exempts `301`/`302`/`308` carrying `X-Redirect-By` while still blocking `307` and non-origin Sucuri firewall redirects. Route `?p=<id>` permalinks directly to `/wp-json/wp/v2/video/<id>?_embed=1` when available to avoid extra redirect hops.
+4. **Parallel Range MP4 Downloads & Concurrent HLS**:
+   - For direct MP4 CDNs that support `206 Partial Content` (especially large 500 MB–2+ GB files or rate-throttled origins like LiteSpeed/AhaCDN/KVS), use **`DownloaderUtilities.DownloadToTempFileParallelAsync`** and declare `DownloaderCapabilities.ResumeSupported`. It provides per-read idle timeouts (20s), mid-chunk byte-offset resume, non-media HTML/JSON magic-byte sniffing, and automatic single-stream fallback on `200 OK` or small files.
+   - For HLS (`.m3u8`) streams, use **`HlsDownloadHelper.DownloadHlsAsync`** with concurrent segment workers and redirect resolution (disable FFmpeg fallback only for custom chunk-header streams that FFmpeg cannot construct).
+5. **Rate-Limit Discipline & Barrier Propagation**:
+   - Never fire redundant secondary API calls (e.g., hitting WP-JSON on every page when HTML already returned the video page and recent uploads simply have empty tags) on firewall-protected sites.
+   - Never swallow `SiteRateLimitedException`, `SiteBarrierException`, or `AccessWire` barrier exceptions into fallback HTTP requests — propagate them immediately so `BatchDownloader` enters `WaitingForAccess` without burning retries or extending firewall bans.
+6. **SSRF, Host Permissions & Safe 404 Recovery**:
+   - Always enforce `request.Permissions` (`IsAllowedHost`) on page, API, search, and resolved media URLs, and validate resolved media URLs with `UrlPolicy.ValidateUri` so malicious page markup cannot redirect downloads to private/loopback/Tailscale IPs.
+   - When recovering a 404/moved URL via site search, require either an exact scene ID match or strong slug-token overlap (e.g. `>= 0.6`) before accepting a candidate — never blindly download search result #0 if a scene was permanently deleted.
+7. **Real-World CMS & Metadata Hygiene**:
+   - Survey both recent and historical catalog pages during Phase 1 to discover **all** CDN domains (and add every one to `extension.json` `permissions.network` / `permissions.downloaderRuntime` and `SitePolicyRegistry.PermittedMediaHosts`).
+   - Repair malformed CMS URLs (e.g. single-slash `https:/cdn.example/...` typos and protocol-relative `//...` URLs), rank multi-`<source>` video qualities (`Full` > `2160` > `1080` > `720`), reject generic site logos (`squarelogo*`, `logo*`, `gravatar`), filter non-performer placeholder tags (e.g. `Featured`, `Trending`), strip SEO boilerplate from `Details` and `"Archives"` suffixes from performer titles, and include both apex and `www.` patterns in `ScraperDescriptor.UrlPatterns`.
 
 ### Phase 4: Offline Fixture Testing
 Every compiled downloader and scraper must have unit tests in `tests/KariDownloads.Tests/<Name>Tests.cs` using `FakeDownloaderHost` (`tests/KariDownloads.Tests/Infrastructure/FakeDownloaderHost.cs`):
@@ -109,18 +130,20 @@ All four stages must pass with **zero errors**:
 kari-downloads/
 ├── AGENTS.md                        # Primary agent operational contract
 ├── CLAUDE.md                        # Claude Code pointer & quick reference
-├── Directory.Build.props            # .NET 10 + Cove SDK/Core version wiring (1.8.0)
+├── Directory.Build.props            # .NET 10 + Cove SDK/Core version wiring (1.9.0)
 ├── Directory.Build.targets          # Compile-only Cove host contract wiring & DLL stripping
 ├── MultiExtensionTemplate.slnx      # .NET 10 XML solution file (.slnx)
 ├── extensions/
 │   ├── catalog.json                 # Single source of truth for all extensions & tag prefixes
 │   ├── Shared/                      # Shared C# helpers linked into extensions
+│   │   ├── Access/                  # RequestExecutor, UrlPolicy (SSRF), AccessClassifier, SitePolicyRegistry
 │   │   ├── KariDownloadsBridge.cs   # Cross-ALC BCL delegate bridge (HTML cache, metadata, sessions, barriers)
 │   │   ├── SiteRequestGate.cs       # Per-host pacing, firewall cooldowns & 2-min GET HTML cache
-│   │   ├── DownloaderUtilities.cs   # Streaming download, progress, gallery ZIP, HTML/meta helpers
+│   │   ├── DownloaderUtilities.cs   # Streaming & parallel Range download, progress, gallery ZIP, HTML/meta helpers
+│   │   ├── HlsDownloadHelper.cs     # Shared concurrent HLS segment downloader with FFmpeg remux fallback
 │   │   ├── ScraperUtilities.cs      # JSON-LD, OpenGraph, ISO date, code & HTML helpers
 │   │   ├── FfmpegLocator.cs         # Finds Cove's bundled FFmpeg
-│   │   ├── MediaOutputSpec.cs       # Cove media output spec rules (pure)
+│   │   ├── MediaOutputSpec.cs       # Cove media output spec v1.1 rules (pure)
 │   │   └── MediaFinalizer.cs        # Probe, remux, verify, swap a download to the spec
 │   └── <ExtensionName>/             # Individual extension directories
 ├── tests/

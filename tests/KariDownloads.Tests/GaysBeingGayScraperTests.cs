@@ -1,17 +1,51 @@
+using System.Net;
+using System.Text;
 using Cove.Core.DTOs;
 using Cove.Plugins;
 using GaysBeingGayScraper;
+using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using KariDownloads.Tests.Infrastructure;
 
 namespace KariDownloads.Tests;
 
 [Collection("SiteRequestGate")]
-public sealed class GaysBeingGayScraperTests
+public sealed class GaysBeingGayScraperTests : IDisposable
 {
+    private static readonly Type ScraperGateType =
+        typeof(GaysBeingGayScraperExtension).Assembly.GetType("KariDownloads.Shared.SiteRequestGate", throwOnError: true)!;
+    private static readonly Type ScraperBridgeType =
+        typeof(GaysBeingGayScraperExtension).Assembly.GetType("KariDownloads.Shared.KariDownloadsBridge", throwOnError: true)!;
+
+    public GaysBeingGayScraperTests()
+    {
+        ResetScraperGate();
+    }
+
+    public void Dispose()
+    {
+        ResetScraperGate(restoreDefaults: true);
+    }
+
+    private static void ResetScraperGate(bool restoreDefaults = false)
+    {
+        const System.Reflection.BindingFlags Flags =
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+
+        ScraperBridgeType.GetMethod("DetachExchangeForTests", Flags)!.Invoke(null, null);
+        ScraperGateType.GetMethod("ResetForTests", Flags)!.Invoke(null, null);
+        ScraperGateType.GetField("Clock", Flags)!
+            .SetValue(null, (Func<DateTimeOffset>)(() => DateTimeOffset.UtcNow));
+        ScraperGateType.GetField("Delay", Flags)!
+            .SetValue(null, restoreDefaults ? (Func<TimeSpan, CancellationToken, Task>)Task.Delay : (Func<TimeSpan, CancellationToken, Task>)((_, _) => Task.CompletedTask));
+    }
+
     [Theory]
     [InlineData("https://gaysbeinggay.com/video/366427-ashton-summers-fucks-bunker-i-spy-a-fitness-guy/", true)]
     [InlineData("https://www.gaysbeinggay.com/video/366427-ashton-summers-fucks-bunker-i-spy-a-fitness-guy/embed/", true)]
     [InlineData("https://gaysbeinggay.com/wp-json/wp/v2/video/366427", true)]
+    [InlineData("https://gaysbeinggay.com/?post_type=video&p=366427", true)]
+    [InlineData("https://gaysbeinggay.com/video/page/", false)]
     [InlineData("https://gaysbeinggay.com/categories/anal/", false)]
     [InlineData("https://justthegays.com/video/15307-danny-senpai-and-trent-benz-fuck-outside/", false)]
     [InlineData("https://example.com/video/123", false)]
@@ -23,6 +57,7 @@ public sealed class GaysBeingGayScraperTests
     [Theory]
     [InlineData("https://gaysbeinggay.com/performers/ashton-summers/", true)]
     [InlineData("https://www.gaysbeinggay.com/performer/rhyheim-shabazz/", true)]
+    [InlineData("https://gaysbeinggay.com/performers/page/", false)]
     [InlineData("https://justthegays.com/performers/ashton-summers/", false)]
     [InlineData("https://example.com/performers/123", false)]
     public void IsSupportedPerformerUrl_ValidatesCorrectly(string url, bool expected)
@@ -92,6 +127,56 @@ public sealed class GaysBeingGayScraperTests
     }
 
     [Fact]
+    public async Task ScrapeVideoAsync_DoesNotMakeRedundantWpJsonRequestWhenHtmlHasCoreMetadata()
+    {
+        const string pageUrl = "https://gaysbeinggay.com/video/366564-rhyheim-in-prague-ep-4/";
+        const string wpJsonUrl = "https://gaysbeinggay.com/wp-json/wp/v2/video/366564?_embed=1";
+        var wpJsonCalls = 0;
+
+        const string html = """
+            <!doctype html>
+            <html>
+            <head>
+                <meta property="og:image" content="https://gaysbeinggay.com/wp-content/uploads/2026/12/178388p.jpg" />
+                <link rel="alternate" type="application/json" href="https://gaysbeinggay.com/wp-json/wp/v2/video/366564" />
+            </head>
+            <body>
+                <article class="post-366564 video">
+                    <h1 class="post-title">Rhyheim in Prague Ep 4</h1>
+                    <time datetime="2026-12-30 03:35:50">25 minutes</time>
+                </article>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html)
+            .MapResponse(wpJsonUrl, req =>
+            {
+                wpJsonCalls++;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = req,
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+            });
+
+        var extension = new GaysBeingGayScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var scraped = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                GaysBeingGayScraperExtension.VideoScraperId,
+                new VideoScrapeInput { Url = pageUrl },
+                new ScraperPermissions(["gaysbeinggay.com"])),
+            CancellationToken.None);
+
+        Assert.NotNull(scraped);
+        Assert.Equal("Rhyheim in Prague Ep 4", scraped.Title);
+        Assert.Equal(0, wpJsonCalls);
+    }
+
+    [Fact]
     public async Task ScrapeVideoAsync_ExtractsMetadataFromWpJsonApiDirectly()
     {
         const string apiUrl = "https://gaysbeinggay.com/wp-json/wp/v2/video/366436";
@@ -114,7 +199,7 @@ public sealed class GaysBeingGayScraperTests
             """;
 
         using var harness = new FakeDownloaderHost()
-            .MapHtml(apiUrl, wpJson);
+            .MapJson(apiUrl, wpJson);
 
         var extension = new GaysBeingGayScraperExtension();
         await extension.InitializeAsync(harness.Services);
@@ -153,7 +238,7 @@ public sealed class GaysBeingGayScraperTests
             """;
 
         using var harness = new FakeDownloaderHost()
-            .MapHtml(searchApiUrl, searchJson);
+            .MapJson(searchApiUrl, searchJson);
 
         var extension = new GaysBeingGayScraperExtension();
         await extension.InitializeAsync(harness.Services);
@@ -200,7 +285,7 @@ public sealed class GaysBeingGayScraperTests
             </html>
             """;
 
-        // Do not map the WP search API URL so it 404s and triggers the HTML fallback.
+        // Do not map the WP search API URL so it 404s (ContentUnavailable) and triggers the HTML fallback.
         using var harness = new FakeDownloaderHost()
             .MapHtml(searchHtmlUrl, searchHtml);
 
@@ -221,6 +306,45 @@ public sealed class GaysBeingGayScraperTests
         Assert.Equal("2026-12-29", item.Date);
         Assert.Equal("https://gaysbeinggay.com/wp-content/uploads/2026/12/178417p.jpg", item.ImageUrl);
         Assert.Equal("https://gaysbeinggay.com/video/366427-ashton-summers-fucks-bunker-i-spy-a-fitness-guy/", item.Urls[0]);
+    }
+
+    [Fact]
+    public async Task SearchVideosAsync_PropagatesRateLimitBarrierWithoutFallbackHit()
+    {
+        const string searchApiUrl = "https://gaysbeinggay.com/wp-json/wp/v2/search?subtype=video&per_page=20&search=Ashton%20Summers";
+        const string searchHtmlUrl = "https://gaysbeinggay.com/?s=Ashton%20Summers";
+        var htmlFallbackCalls = 0;
+
+        using var harness = new FakeDownloaderHost()
+            .MapResponse(searchApiUrl, req => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                RequestMessage = req,
+                Content = new StringContent("Too Many Requests")
+            })
+            .MapResponse(searchHtmlUrl, req =>
+            {
+                htmlFallbackCalls++;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = req,
+                    Content = new StringContent("<html></html>", Encoding.UTF8, "text/html")
+                };
+            });
+
+        var extension = new GaysBeingGayScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+            extension.SearchVideosAsync(
+                new ScraperRequest<string>(
+                    GaysBeingGayScraperExtension.VideoScraperId,
+                    "Ashton Summers",
+                    new ScraperPermissions(["gaysbeinggay.com"])),
+                CancellationToken.None));
+
+        Assert.True(AccessWire.TryRead(ex, out var failure));
+        Assert.Equal(AccessKind.RateLimited, failure!.Kind);
+        Assert.Equal(0, htmlFallbackCalls);
     }
 
     [Fact]

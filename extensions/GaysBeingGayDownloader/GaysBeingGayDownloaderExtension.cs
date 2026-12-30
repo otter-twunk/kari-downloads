@@ -6,6 +6,7 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -13,7 +14,7 @@ namespace GaysBeingGayDownloader;
 
 public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownloaderProvider
 {
-    // gaysbeinggay.com sits behind a Sucuri firewall that rate-limits bursts; see SiteRequestGate.
+    // gaysbeinggay.com sits behind a Sucuri firewall that rate-limits bursts; see SitePolicyRegistry & RequestExecutor.
     internal static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
 
     public const string ExtensionId = "karinauts.downloaders.gays-being-gay";
@@ -34,20 +35,43 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         "latest"
     };
 
+    private static readonly HashSet<string> ReservedVideoSlugs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "page",
+        "feed",
+        "embed"
+    };
+
     private static readonly Regex VideoPathRegex = new(
-        @"^/video/(?<slug>[a-zA-Z0-9_%-]+)(?:/embed)?/?$",
+        @"^/video/(?<slug>[^/?#]+)(?:/embed)?/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex WpJsonVideoRegex = new(
         @"^/wp-json/wp/v2/video/(?<id>\d+)/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex QueryPostIdRegex = new(
+        @"(?:^\?|&)(?:p|video_id)=(?<id>\d+)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex VideopackUrlRegex = new(
         @"\[videopack\]\s*(?<url>https?:/+[^\s\[\]""'<>]+)\s*\[/videopack\]",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex HtmlSourceTagRegex = new(
-        @"<(?:video|source)\b[^>]*\bsrc\s*=\s*['""](?<url>https?:/+[^'""\s<>]+\.(?:mp4|m4v|webm)(?:\?[^'""\s<>]*)?)['""]",
+    private static readonly Regex HtmlMediaTagRegex = new(
+        @"<(?:video|source)\b(?<attrs>[^>]*)/?>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    private static readonly Regex SrcAttrRegex = new(
+        @"\bsrc\s*=\s*(?:""(?<url>https?:/+[^""\s<>]+)""|'(?<url>https?:/+[^'\s<>]+)')",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DataResAttrRegex = new(
+        @"\b(?:data-res|label|title)\s*=\s*(?:""(?<res>[^""]+)""|'(?<res>[^']+)')",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex TypeAttrRegex = new(
+        @"\btype\s*=\s*(?:""(?<type>[^""]+)""|'(?<type>[^']+)')",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PerformerLinkRegex = new(
@@ -68,6 +92,19 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         @"/(?:squarelogo[a-zA-Z0-9_-]*|logo[a-zA-Z0-9_-]*|gaysbeinggay(?:-[a-zA-Z0-9_]+)?|default[a-zA-Z0-9_-]*|avatar[a-zA-Z0-9_-]*)\.(?:png|jpg|jpeg|webp)(?:\?|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex ArticleClassAttrRegex = new(
+        @"<article\b[^>]*\bclass\s*=\s*(?:""(?<cls>[^""]+)""|'(?<cls>[^']+)')",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex TokenSplitRegex = new(
+        @"[^a-z0-9]+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "and", "for", "with", "from", "his", "her", "him", "this", "that", "into", "onto", "gets", "get", "video", "part", "episode"
+    };
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ResolvedMediaPage Page, DateTime Expiry)> _pageCache =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -84,7 +121,7 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             "http://gaysbeinggay.com/*",
             "http://*.gaysbeinggay.com/*"
         ],
-        DownloaderCapabilities.InlineMetadata);
+        DownloaderCapabilities.InlineMetadata | DownloaderCapabilities.ResumeSupported);
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
@@ -136,6 +173,9 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         if (!string.IsNullOrWhiteSpace(terms))
             return CultureInfo.InvariantCulture.TextInfo.ToTitleCase(terms);
 
+        if (TryExtractQueryPostId(url, out var postId))
+            return $"GaysBeingGay.com Video {postId}";
+
         return DownloaderUtilities.DeriveTitleFromUrl(url, "GaysBeingGay.com Video");
     }
 
@@ -150,10 +190,21 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         if (!IsSupportedUrl(request.Url))
             throw new InvalidOperationException($"Unsupported URL for GaysBeingGay.com Downloader: {request.Url}");
 
+        var normalizedUrl = NormalizeSupportedUrl(request.Url);
+        if (!IsAllowedHost(normalizedUrl, request.Permissions))
+            throw new InvalidOperationException($"Network access to {normalizedUrl} is not permitted by downloader permissions.");
+
         host.ReportProgress(5.0, "Inspecting GaysBeingGay.com media page...");
         var client = CreateHttpClient(host);
-        var normalizedUrl = NormalizeSupportedUrl(request.Url);
         var pageInfo = await InspectPageAsync(normalizedUrl, client, ct);
+
+        if (!Uri.TryCreate(pageInfo.MediaUrl, UriKind.Absolute, out var mediaUri))
+            throw new InvalidOperationException($"Invalid media URL resolved from {normalizedUrl}: {pageInfo.MediaUrl}");
+
+        // SSRF guard: reject private/local/reserved hosts, userinfo, non-default ports, and non-HTTP schemes.
+        UrlPolicy.ValidateUri(mediaUri, allowedHosts: null, requireHttps: false);
+        if (!IsAllowedHost(mediaUri.AbsoluteUri, request.Permissions))
+            throw new InvalidOperationException($"Network access to resolved media host '{mediaUri.Host}' is not permitted by downloader permissions.");
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -162,13 +213,23 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
 
         var extension = DownloaderUtilities.EnsureExtensionFromUrl(pageInfo.MediaUrl, ".mp4");
         var localFileName = "downloaded" + extension;
-        var localPath = await DownloaderUtilities.DownloadToTempFileAsync(
+
+        // GaysBeingGay CDN hosts (LiteSpeed / CyberPanel-OLS) serve 206 Partial Content MP4s up to 2+ GB.
+        // Parallel Range chunks with 20s idle read timeouts and mid-chunk byte-offset resume prevent
+        // stalled sockets while automatically falling back to single-stream download on 200 OK or small files.
+        host.ReportProgress(12.0, "Downloading MP4 from GaysBeingGay.com...");
+        var localPath = await DownloaderUtilities.DownloadToTempFileParallelAsync(
             client,
-            pageInfo.MediaUrl,
+            mediaUri.AbsoluteUri,
             host,
             localFileName,
             ct,
-            headers: headers);
+            headers: headers,
+            startProgress: 12.0,
+            endProgress: 92.0,
+            maxConcurrency: 4,
+            chunkSizeBytes: 4 * 1024 * 1024,
+            idleReadTimeout: TimeSpan.FromSeconds(20));
 
         var finalExtension = Path.GetExtension(localPath);
         if (string.IsNullOrWhiteSpace(finalExtension))
@@ -207,7 +268,11 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         if (!DownloaderUtilities.IsAnyHost(uri.ToString(), SupportedDomains))
             return false;
 
-        if (VideoPathRegex.IsMatch(uri.AbsolutePath) || WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
+        var videoMatch = VideoPathRegex.Match(uri.AbsolutePath);
+        if (videoMatch.Success && !ReservedVideoSlugs.Contains(videoMatch.Groups["slug"].Value))
+            return true;
+
+        if (WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
             return true;
 
         if (uri.AbsolutePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
@@ -217,8 +282,7 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             return true;
         }
 
-        var query = uri.Query;
-        return Regex.IsMatch(query, @"(?:^\?|&)(?:p|video_id)=\d+\b", RegexOptions.IgnoreCase);
+        return QueryPostIdRegex.IsMatch(uri.Query);
     }
 
     public static string NormalizeSupportedUrl(string url)
@@ -229,11 +293,21 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         if (DownloaderUtilities.IsHost(uri, "gaysbeinggay.com"))
         {
             var match = VideoPathRegex.Match(uri.AbsolutePath);
-            if (match.Success)
+            if (match.Success && !ReservedVideoSlugs.Contains(match.Groups["slug"].Value))
             {
                 var slug = match.Groups["slug"].Value;
                 return $"https://gaysbeinggay.com/video/{slug}/";
             }
+
+            var wpMatch = WpJsonVideoRegex.Match(uri.AbsolutePath);
+            if (wpMatch.Success)
+                return $"https://gaysbeinggay.com/wp-json/wp/v2/video/{wpMatch.Groups["id"].Value}";
+
+            if (QueryPostIdRegex.Match(uri.Query) is { Success: true } qm)
+                return $"https://gaysbeinggay.com/?post_type=video&p={qm.Groups["id"].Value}";
+
+            if (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+                return new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri.AbsoluteUri;
         }
 
         return uri.ToString();
@@ -267,66 +341,170 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             return directPage;
         }
 
+        // Route ?p=<id> / ?post_type=video&p=<id> directly to WP REST API to avoid an extra 301 hop through Sucuri.
+        if (QueryPostIdRegex.Match(uri.Query) is { Success: true } queryIdMatch)
+        {
+            var apiUrl = $"https://gaysbeinggay.com/wp-json/wp/v2/video/{queryIdMatch.Groups["id"].Value}?_embed=1";
+            var apiDoc = await FetchDocumentAsync(client, apiUrl, AccessOperation.Page, ct);
+            var apiPage = ParseWpJson(apiDoc.Body, url);
+            CachePage(cacheKey, revision, apiPage);
+            return apiPage;
+        }
+
         if (WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
         {
-            var json = await SiteRequestGate.FetchHtmlAsync(client, url, SiteRequestInterval, ct);
-            var jsonPage = ParseWpJson(json, url);
-            _pageCache[cacheKey] = (jsonPage, DateTime.UtcNow.AddMinutes(10));
+            var doc = await FetchDocumentAsync(client, url, AccessOperation.Page, ct);
+            var jsonPage = ParseWpJson(doc.Body, url);
+            CachePage(cacheKey, revision, jsonPage);
             return jsonPage;
         }
 
-        var html = await SiteRequestGate.FetchHtmlAsync(client, url, SiteRequestInterval, ct);
-        if (Is404Html(html))
+        ValidatedDocument? pageDoc = null;
+        var isNotFound = false;
+        try
         {
-            var searchTerms = ExtractSearchTermsFromUrl(url);
-            if (!string.IsNullOrWhiteSpace(searchTerms))
+            pageDoc = await FetchDocumentAsync(client, url, AccessOperation.Page, ct);
+            isNotFound = Is404Html(pageDoc.Body)
+                || pageDoc.FinalUri.AbsolutePath.Contains("/page-404/", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out var af) && af?.Kind == AccessKind.ContentUnavailable)
+        {
+            isNotFound = true;
+        }
+
+        if (isNotFound)
+        {
+            var recovered = await TryRecoverMovedVideoAsync(url, client, ct);
+            if (recovered != null)
             {
-                var searchApiUrl = $"https://gaysbeinggay.com/wp-json/wp/v2/search?subtype=video&per_page=5&search={Uri.EscapeDataString(searchTerms)}";
-                try
-                {
-                    var searchJson = await SiteRequestGate.FetchHtmlAsync(client, searchApiUrl, SiteRequestInterval, ct);
-                    using var doc = JsonDocument.Parse(searchJson);
-                    if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
-                    {
-                        var resolvedUrl = TryGetJsonString(doc.RootElement[0], "url");
-                        if (!string.IsNullOrWhiteSpace(resolvedUrl) && !string.Equals(resolvedUrl, url, StringComparison.OrdinalIgnoreCase))
-                        {
-                            var resolvedPage = await InspectPageAsync(resolvedUrl, client, ct);
-                            _pageCache[cacheKey] = (resolvedPage, DateTime.UtcNow.AddMinutes(10));
-                            return resolvedPage;
-                        }
-                    }
-                }
-                catch (Exception ex) when (ex is not SiteRateLimitedException)
-                {
-                    // Fall through to error
-                }
+                CachePage(cacheKey, revision, recovered);
+                return recovered;
             }
 
             throw new InvalidOperationException($"The video at {url} has moved or is no longer available (404 Page Not Found).");
         }
 
+        var html = pageDoc!.Body;
         var parsedHtml = ParseHtml(html, url, allowMissingMedia: true);
         if (!string.IsNullOrWhiteSpace(parsedHtml.MediaUrl))
         {
-            _pageCache[cacheKey] = (parsedHtml, DateTime.UtcNow.AddMinutes(10));
-            if (!string.Equals(parsedHtml.PageUrl, url, StringComparison.OrdinalIgnoreCase))
-                _pageCache[$"{parsedHtml.PageUrl}|{revision}"] = (parsedHtml, DateTime.UtcNow.AddMinutes(10));
+            CachePage(cacheKey, revision, parsedHtml);
             return parsedHtml;
         }
 
         var wpApiUrl = ExtractWpJsonUrl(html, url);
         if (!string.IsNullOrWhiteSpace(wpApiUrl))
         {
-            var apiJson = await SiteRequestGate.FetchHtmlAsync(client, wpApiUrl, SiteRequestInterval, ct);
-            var merged = MergeHtmlAndWpJson(parsedHtml, ParseWpJson(apiJson, url));
-            _pageCache[cacheKey] = (merged, DateTime.UtcNow.AddMinutes(10));
-            if (!string.Equals(merged.PageUrl, url, StringComparison.OrdinalIgnoreCase))
-                _pageCache[$"{merged.PageUrl}|{revision}"] = (merged, DateTime.UtcNow.AddMinutes(10));
+            var apiDoc = await FetchDocumentAsync(client, wpApiUrl, AccessOperation.Page, ct);
+            var merged = MergeHtmlAndWpJson(parsedHtml, ParseWpJson(apiDoc.Body, url));
+            CachePage(cacheKey, revision, merged);
             return merged;
         }
 
         throw new InvalidOperationException($"Could not locate a media stream on {url}");
+    }
+
+    private void CachePage(string cacheKey, long revision, ResolvedMediaPage page)
+    {
+        var expiry = DateTime.UtcNow.AddMinutes(10);
+        _pageCache[cacheKey] = (page, expiry);
+        var canonicalKey = $"{page.PageUrl}|{revision}";
+        if (!string.Equals(canonicalKey, cacheKey, StringComparison.OrdinalIgnoreCase))
+            _pageCache[canonicalKey] = (page, expiry);
+    }
+
+    private async Task<ResolvedMediaPage?> TryRecoverMovedVideoAsync(string originalUrl, HttpClient client, CancellationToken ct)
+    {
+        var searchTerms = ExtractSearchTermsFromUrl(originalUrl);
+        if (string.IsNullOrWhiteSpace(searchTerms))
+            return null;
+
+        var requestedCode = ExtractCode(originalUrl, null);
+        var searchApiUrl = $"https://gaysbeinggay.com/wp-json/wp/v2/search?subtype=video&per_page=5&search={Uri.EscapeDataString(searchTerms)}";
+        try
+        {
+            var searchDoc = await FetchDocumentAsync(client, searchApiUrl, AccessOperation.Search, ct);
+            using var doc = JsonDocument.Parse(searchDoc.Body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+                return null;
+
+            string? bestUrl = null;
+            double bestScore = 0;
+
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var candidateUrl = TryGetJsonString(item, "url");
+                if (string.IsNullOrWhiteSpace(candidateUrl) || !IsSupportedUrl(candidateUrl))
+                    continue;
+
+                var normalizedCandidate = NormalizeSupportedUrl(candidateUrl);
+                if (string.Equals(normalizedCandidate, originalUrl, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var candidateTitle = TryGetJsonString(item, "title");
+                var candidateCode = ExtractCode(normalizedCandidate, null);
+                if (item.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.Number)
+                    candidateCode ??= idProp.GetInt64().ToString(CultureInfo.InvariantCulture);
+
+                var score = ScoreRecoveryCandidate(requestedCode, searchTerms, candidateCode, candidateTitle, normalizedCandidate);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestUrl = normalizedCandidate;
+                }
+            }
+
+            if (bestUrl != null && bestScore >= 0.6)
+                return await InspectPageAsync(bestUrl, client, ct);
+        }
+        catch (Exception ex) when (!IsBarrierException(ex))
+        {
+            // Fall through to 404 error
+        }
+
+        return null;
+    }
+
+    internal static double ScoreRecoveryCandidate(
+        string? requestedCode,
+        string requestedTerms,
+        string? candidateCode,
+        string? candidateTitle,
+        string candidateUrl)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedCode)
+            && !string.IsNullOrWhiteSpace(candidateCode)
+            && string.Equals(requestedCode, candidateCode, StringComparison.Ordinal))
+        {
+            return 1.0;
+        }
+
+        var reqTokens = ExtractMeaningfulTokens(requestedTerms);
+        if (reqTokens.Count == 0)
+            return 0.0;
+
+        var candText = $"{ScraperUtilities.CleanText(candidateTitle)} {ExtractSearchTermsFromUrl(candidateUrl)}";
+        var candTokens = ExtractMeaningfulTokens(candText);
+        if (candTokens.Count == 0)
+            return 0.0;
+
+        var overlap = reqTokens.Count(candTokens.Contains);
+        return (double)overlap / reqTokens.Count;
+    }
+
+    private static HashSet<string> ExtractMeaningfulTokens(string? text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(text))
+            return set;
+
+        foreach (var part in TokenSplitRegex.Split(text))
+        {
+            if (part.Length >= 3 && !StopWords.Contains(part))
+                set.Add(part);
+        }
+
+        return set;
     }
 
     internal static ResolvedMediaPage ParseHtml(string html, string pageUrl, bool allowMissingMedia = false)
@@ -360,6 +538,10 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             if (!string.IsNullOrWhiteSpace(name))
                 tags.Add(name);
         }
+
+        // Fall back to <article class="... categories-xxx video_tag-yyy ..."> when link containers are absent.
+        if (performers.Count == 0 || tags.Count == 0)
+            ExtractArticleClassTerms(articleHtml, performers, tags);
 
         var cleanedDetails = CleanDetails(rawDetails, title);
         var imageUrl = ExtractVideoThumbnail(html);
@@ -499,9 +681,9 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         if (!string.IsNullOrWhiteSpace(playbacksUrl))
             return playbacksUrl;
 
-        var sourceMatch = HtmlSourceTagRegex.Match(html);
-        if (sourceMatch.Success)
-            return NormalizeMediaUrl(sourceMatch.Groups["url"].Value, pageUrl);
+        var bestSourceUrl = ExtractBestHtmlSourceUrl(html, pageUrl);
+        if (!string.IsNullOrWhiteSpace(bestSourceUrl))
+            return bestSourceUrl;
 
         foreach (var metaProp in new[] { "og:video:secure_url", "og:video:url", "og:video" })
         {
@@ -520,6 +702,73 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         return NormalizeMediaUrl(rawMp4, pageUrl);
     }
 
+    internal static string? ExtractBestHtmlSourceUrl(string html, string pageUrl)
+    {
+        string? bestUrl = null;
+        int bestScore = int.MinValue;
+
+        foreach (Match tagMatch in HtmlMediaTagRegex.Matches(html))
+        {
+            var attrs = tagMatch.Groups["attrs"].Value;
+            var srcMatch = SrcAttrRegex.Match(attrs);
+            if (!srcMatch.Success)
+                continue;
+
+            var normalized = NormalizeMediaUrl(srcMatch.Groups["url"].Value, pageUrl);
+            if (string.IsNullOrWhiteSpace(normalized))
+                continue;
+
+            var typeAttr = TypeAttrRegex.Match(attrs) is { Success: true } tm ? tm.Groups["type"].Value : string.Empty;
+            var isVideoExt = Regex.IsMatch(normalized, @"\.(?:mp4|m4v|webm)(?:\?|$)", RegexOptions.IgnoreCase);
+            var isVideoMime = typeAttr.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+            if (!isVideoExt && !isVideoMime)
+                continue;
+
+            var resAttr = DataResAttrRegex.Match(attrs) is { Success: true } rm ? rm.Groups["res"].Value : string.Empty;
+            var score = ScoreVideoSource(normalized, resAttr, typeAttr);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestUrl = normalized;
+            }
+        }
+
+        return bestUrl;
+    }
+
+    private static int ScoreVideoSource(string url, string resLabel, string mimeType)
+    {
+        var score = 0;
+
+        if (resLabel.Equals("full", StringComparison.OrdinalIgnoreCase)
+            || resLabel.Equals("original", StringComparison.OrdinalIgnoreCase)
+            || resLabel.Equals("source", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 5000;
+        }
+        else if (Regex.Match(resLabel, @"(?<p>\d{3,4})\s*p?", RegexOptions.IgnoreCase) is { Success: true } resNum
+            && int.TryParse(resNum.Groups["p"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedP))
+        {
+            score += parsedP;
+        }
+        else if (resLabel.Contains("4k", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 2160;
+        }
+        else if (resLabel.Contains("hd", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 1080;
+        }
+
+        if (mimeType.Contains("mp4", StringComparison.OrdinalIgnoreCase)
+            || url.Contains(".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 100;
+        }
+
+        return score;
+    }
+
     private static string? ExtractMediaUrlFromPlaybacks(string text, string? pageUrl = null)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -531,6 +780,29 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             return NormalizeMediaUrl(match.Groups["url"].Value, pageUrl);
 
         return null;
+    }
+
+    private static void ExtractArticleClassTerms(string articleHtml, List<string> performers, List<string> tags)
+    {
+        var classMatch = ArticleClassAttrRegex.Match(articleHtml);
+        if (!classMatch.Success)
+            return;
+
+        var needPerformers = performers.Count == 0;
+        var needTags = tags.Count == 0;
+        foreach (var cls in classMatch.Groups["cls"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (needTags && cls.StartsWith("categories-", StringComparison.OrdinalIgnoreCase))
+            {
+                tags.Add(FormatTaxonomySlug(cls["categories-".Length..]));
+            }
+            else if (needPerformers && cls.StartsWith("video_tag-", StringComparison.OrdinalIgnoreCase))
+            {
+                var performer = FormatTaxonomySlug(cls["video_tag-".Length..]);
+                if (!IsIgnoredPerformerName(performer))
+                    performers.Add(performer);
+            }
+        }
     }
 
     private static void ExtractEmbeddedTerms(JsonElement root, List<string> performers, List<string> tags)
@@ -580,7 +852,7 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         if (Uri.TryCreate(pageUrl, UriKind.Absolute, out var uri))
         {
             var pathMatch = VideoPathRegex.Match(uri.AbsolutePath);
-            if (pathMatch.Success)
+            if (pathMatch.Success && !ReservedVideoSlugs.Contains(pathMatch.Groups["slug"].Value))
             {
                 var slug = pathMatch.Groups["slug"].Value;
                 return $"https://gaysbeinggay.com/wp-json/wp/v2/video?slug={Uri.EscapeDataString(slug)}&_embed=1";
@@ -954,6 +1226,9 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
                 if (leadingId.Success)
                     return leadingId.Groups[1].Value;
             }
+
+            if (QueryPostIdRegex.Match(uri.Query) is { Success: true } qm)
+                return qm.Groups["id"].Value;
         }
 
         if (!string.IsNullOrWhiteSpace(html))
@@ -976,6 +1251,20 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
         }
 
         return null;
+    }
+
+    private static bool TryExtractQueryPostId(string? url, out string postId)
+    {
+        postId = string.Empty;
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+
+        var m = QueryPostIdRegex.Match(uri.Query);
+        if (!m.Success)
+            return false;
+
+        postId = m.Groups["id"].Value;
+        return true;
     }
 
     private static string? TryGetJsonString(JsonElement element, string propertyName)
@@ -1032,15 +1321,58 @@ public sealed class GaysBeingGayDownloaderExtension : CoveExtensionBase, IDownlo
             return null;
 
         var pathMatch = VideoPathRegex.Match(uri.AbsolutePath);
-        if (!pathMatch.Success)
+        if (!pathMatch.Success || ReservedVideoSlugs.Contains(pathMatch.Groups["slug"].Value))
             return null;
 
-        var slug = pathMatch.Groups["slug"].Value;
+        var slug = Uri.UnescapeDataString(pathMatch.Groups["slug"].Value);
         slug = Regex.Replace(slug, @"^\d+-+", string.Empty);
         slug = Regex.Replace(slug, @"-\d+(?:-\d+)*$", string.Empty);
 
-        var terms = slug.Replace('-', ' ').Trim();
+        var terms = slug.Replace('-', ' ').Replace('_', ' ').Trim();
         return string.IsNullOrWhiteSpace(terms) ? null : terms;
+    }
+
+    private static bool IsAllowedHost(string url, DownloaderPermissions? permissions)
+    {
+        if (permissions?.AllowNetworkHosts is not { Count: > 0 } allowed)
+            return true;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+
+        foreach (var host in allowed)
+        {
+            if (host == "*")
+                return true;
+            var clean = host.Trim().TrimStart('*').TrimStart('.');
+            if (uri.Host.Equals(clean, StringComparison.OrdinalIgnoreCase)
+                || uri.Host.EndsWith("." + clean, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsBarrierException(Exception ex)
+        => ex is SiteRateLimitedException or SiteBarrierException || AccessWire.TryRead(ex, out _);
+
+    private static Task<ValidatedDocument> FetchDocumentAsync(
+        HttpClient client,
+        string url,
+        AccessOperation operation,
+        CancellationToken ct)
+    {
+        return RequestExecutor.FetchDocumentAsync(
+            client,
+            new Uri(url),
+            operation,
+            ct,
+            minIntervalOverride: SiteRequestInterval,
+            hasRealContent: static body =>
+                body.Contains("video_kgvid", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("kg-video-js", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"playbacks\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"@type\":\"VideoObject\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("post-title", StringComparison.OrdinalIgnoreCase));
     }
 
     private HttpClient CreateHttpClient(IDownloaderHost? host = null)

@@ -6,13 +6,14 @@ using Cove.Core.DTOs;
 using Cove.Plugins;
 using Cove.Sdk;
 using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GaysBeingGayScraper;
 
 public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperProvider
 {
-    // gaysbeinggay.com sits behind a Sucuri firewall that rate-limits bursts; see SiteRequestGate.
+    // gaysbeinggay.com sits behind a Sucuri firewall that rate-limits bursts; see SitePolicyRegistry & RequestExecutor.
     internal static readonly TimeSpan SiteRequestInterval = TimeSpan.FromSeconds(2.5);
 
     public const string ExtensionId = "karinauts.scrapers.gays-being-gay";
@@ -34,16 +35,27 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         "latest"
     };
 
+    private static readonly HashSet<string> ReservedSlugs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "page",
+        "feed",
+        "embed"
+    };
+
     private static readonly Regex VideoPathRegex = new(
-        @"^/video/(?<slug>[a-zA-Z0-9_%-]+)(?:/embed)?/?$",
+        @"^/video/(?<slug>[^/?#]+)(?:/embed)?/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex WpJsonVideoRegex = new(
         @"^/wp-json/wp/v2/video/(?<id>\d+)/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex QueryPostIdRegex = new(
+        @"(?:^\?|&)(?:p|video_id)=(?<id>\d+)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex PerformerPathRegex = new(
-        @"^/performers?/(?<slug>[a-zA-Z0-9_%-]+)/?$",
+        @"^/performers?/(?<slug>[^/?#]+)/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PerformerLinkRegex = new(
@@ -104,6 +116,10 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         @"<article\b[^>]*>.*?</article>",
         RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
 
+    private static readonly Regex ArticleClassAttrRegex = new(
+        @"<article\b[^>]*\bclass\s*=\s*(?:""(?<cls>[^""]+)""|'(?<cls>[^']+)')",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex TitleDashSuffixRegex = new(
         @"\s*[-–—]\s*Gays\s*Being\s*Gay(?:\.com)?\b.*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -140,6 +156,15 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         @"\s*Creators include\b.*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex TokenSplitRegex = new(
+        @"[^a-z0-9]+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "and", "for", "with", "from", "his", "her", "him", "this", "that", "into", "onto", "gets", "get", "video", "part", "episode"
+    };
+
     private IServiceProvider? _services;
 
     private static readonly ScraperDescriptor VideoDescriptor = new(
@@ -147,14 +172,21 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         "GaysBeingGay.com Video Scraper",
         ScraperEntity.Video,
         ScraperCapabilities.ByUrl | ScraperCapabilities.ByName,
-        ["gaysbeinggay.com/video/"]);
+        [
+            "gaysbeinggay.com/video/",
+            "www.gaysbeinggay.com/video/"
+        ]);
 
     private static readonly ScraperDescriptor PerformerDescriptor = new(
         PerformerScraperId,
         "GaysBeingGay.com Performer Scraper",
         ScraperEntity.Performer,
         ScraperCapabilities.ByUrl,
-        ["gaysbeinggay.com/performers/"]);
+        [
+            "gaysbeinggay.com/performers/",
+            "www.gaysbeinggay.com/performers/",
+            "gaysbeinggay.com/performer/"
+        ]);
 
     public override void ConfigureServices(IServiceCollection services, ExtensionContext context)
     {
@@ -173,11 +205,8 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         ScraperRequest<VideoScrapeInput> request,
         CancellationToken ct)
     {
-        var sourceUrl = IsSupportedVideoUrl(request.Input.Url)
-            ? request.Input.Url
-            : request.Input.Urls.FirstOrDefault(IsSupportedVideoUrl);
-
-        if (!IsSupportedVideoUrl(sourceUrl))
+        var sourceUrl = FindFirstSupportedUrl(request.Input.Url, request.Input.Urls, IsSupportedVideoUrl);
+        if (string.IsNullOrWhiteSpace(sourceUrl))
         {
             var fallbackTitle = CleanSearchQuery(request.Input.Title);
             if (!string.IsNullOrWhiteSpace(fallbackTitle))
@@ -208,21 +237,42 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
             return null;
         }
 
-        if (!IsAllowedHost(sourceUrl!, request.Permissions))
+        var normalizedUrl = NormalizeVideoUrl(sourceUrl);
+        if (!IsAllowedHost(normalizedUrl, request.Permissions))
             return null;
 
         var client = CreateHttpClient();
 
-        if (Uri.TryCreate(sourceUrl, UriKind.Absolute, out var uri) && WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
+        if (Uri.TryCreate(normalizedUrl, UriKind.Absolute, out var uri))
         {
-            var json = await SiteRequestGate.FetchHtmlAsync(client, sourceUrl!, SiteRequestInterval, ct);
-            return ParseVideoWpJson(json, sourceUrl!, request.Input);
+            if (QueryPostIdRegex.Match(uri.Query) is { Success: true } queryIdMatch)
+            {
+                var apiUrl = $"https://gaysbeinggay.com/wp-json/wp/v2/video/{queryIdMatch.Groups["id"].Value}?_embed=1";
+                var apiDoc = await FetchDocumentAsync(client, apiUrl, AccessOperation.Metadata, ct);
+                return ParseVideoWpJson(apiDoc.Body, normalizedUrl, request.Input);
+            }
+
+            if (WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
+            {
+                var jsonDoc = await FetchDocumentAsync(client, normalizedUrl, AccessOperation.Metadata, ct);
+                return ParseVideoWpJson(jsonDoc.Body, normalizedUrl, request.Input);
+            }
         }
 
-        var normalizedUrl = NormalizeVideoUrl(sourceUrl!);
-        var html = await SiteRequestGate.FetchHtmlAsync(client, normalizedUrl, SiteRequestInterval, ct);
+        ValidatedDocument? pageDoc = null;
+        var isNotFound = false;
+        try
+        {
+            pageDoc = await FetchDocumentAsync(client, normalizedUrl, AccessOperation.Metadata, ct);
+            isNotFound = Is404Html(pageDoc.Body)
+                || pageDoc.FinalUri.AbsolutePath.Contains("/page-404/", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (AccessWire.TryRead(ex, out var af) && af?.Kind == AccessKind.ContentUnavailable)
+        {
+            isNotFound = true;
+        }
 
-        if (Is404Html(html))
+        if (isNotFound)
         {
             var fallbackTitle = CleanSearchQuery(request.Input.Title);
             if (string.IsNullOrWhiteSpace(fallbackTitle))
@@ -230,19 +280,32 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
 
             if (!string.IsNullOrWhiteSpace(fallbackTitle))
             {
+                var requestedCode = ExtractCode(normalizedUrl, null) ?? request.Input.Code;
                 var searchResults = await SearchVideosAsync(
                     new ScraperRequest<string>(VideoScraperId, fallbackTitle, request.Permissions),
                     ct);
 
-                var resolvedUrl = searchResults.FirstOrDefault()?.Urls.FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(resolvedUrl) && !string.Equals(resolvedUrl, normalizedUrl, StringComparison.OrdinalIgnoreCase))
+                var bestCandidate = searchResults
+                    .Select(c => new
+                    {
+                        Candidate = c,
+                        Url = c.Urls.FirstOrDefault(),
+                        Score = ScoreRecoveryCandidate(requestedCode, fallbackTitle, c.Code, c.Title, c.Urls.FirstOrDefault() ?? string.Empty)
+                    })
+                    .Where(x => !string.IsNullOrWhiteSpace(x.Url)
+                        && !string.Equals(x.Url, normalizedUrl, StringComparison.OrdinalIgnoreCase)
+                        && x.Score >= 0.6)
+                    .OrderByDescending(x => x.Score)
+                    .FirstOrDefault();
+
+                if (bestCandidate?.Url != null)
                 {
                     return await ScrapeVideoAsync(
                         new ScraperRequest<VideoScrapeInput>(
                             request.ScraperId,
                             new VideoScrapeInput
                             {
-                                Url = resolvedUrl,
+                                Url = bestCandidate.Url,
                                 Title = fallbackTitle,
                                 Code = request.Input.Code,
                                 Date = request.Input.Date,
@@ -256,20 +319,27 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
             return null;
         }
 
+        var html = pageDoc!.Body;
         var parsedFromHtml = ParseVideoHtml(html, normalizedUrl, request.Input);
 
-        if (parsedFromHtml.PerformerNames.Count == 0 || parsedFromHtml.TagNames.Count == 0)
+        // Avoid burning a second Sucuri-rate-limited WP-JSON request on every recent upload
+        // (most recent gaysbeinggay.com posts have empty video_tag/video_category in WordPress).
+        // Only enrich from WP-JSON when HTML lacked core metadata (title or both date & image).
+        var needsApiEnrichment = string.Equals(parsedFromHtml.Title, "GaysBeingGay Video", StringComparison.Ordinal)
+            || (string.IsNullOrWhiteSpace(parsedFromHtml.Date) && string.IsNullOrWhiteSpace(parsedFromHtml.ImageUrl));
+
+        if (needsApiEnrichment)
         {
             var wpJsonUrl = ExtractWpJsonUrl(html, normalizedUrl);
             if (!string.IsNullOrWhiteSpace(wpJsonUrl) && IsAllowedHost(wpJsonUrl, request.Permissions))
             {
                 try
                 {
-                    var apiJson = await SiteRequestGate.FetchHtmlAsync(client, wpJsonUrl, SiteRequestInterval, ct);
-                    var parsedFromApi = ParseVideoWpJson(apiJson, normalizedUrl, request.Input);
+                    var apiDoc = await FetchDocumentAsync(client, wpJsonUrl, AccessOperation.Metadata, ct);
+                    var parsedFromApi = ParseVideoWpJson(apiDoc.Body, normalizedUrl, request.Input);
                     return MergeVideoResults(parsedFromHtml, parsedFromApi);
                 }
-                catch
+                catch (Exception ex) when (!IsBarrierException(ex))
                 {
                     // Fall back to HTML-only result
                 }
@@ -295,14 +365,14 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
 
         try
         {
-            var json = await SiteRequestGate.FetchHtmlAsync(client, searchApiUrl, SiteRequestInterval, ct);
-            return ParseSearchApiJson(json);
+            var jsonDoc = await FetchDocumentAsync(client, searchApiUrl, AccessOperation.Search, ct);
+            return ParseSearchApiJson(jsonDoc.Body);
         }
-        catch (Exception ex) when (ex is not SiteRateLimitedException)
+        catch (Exception ex) when (!IsBarrierException(ex) || (AccessWire.TryRead(ex, out var af) && af?.Kind == AccessKind.ContentUnavailable))
         {
             var searchHtmlUrl = $"https://gaysbeinggay.com/?s={Uri.EscapeDataString(query)}";
-            var html = await SiteRequestGate.FetchHtmlAsync(client, searchHtmlUrl, SiteRequestInterval, ct);
-            return ParseSearchHtml(html, searchHtmlUrl);
+            var htmlDoc = await FetchDocumentAsync(client, searchHtmlUrl, AccessOperation.Search, ct);
+            return ParseSearchHtml(htmlDoc.Body, searchHtmlUrl);
         }
     }
 
@@ -310,15 +380,16 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         ScraperRequest<PerformerScrapeInput> request,
         CancellationToken ct)
     {
-        var sourceUrl = IsSupportedPerformerUrl(request.Input.Url)
-            ? request.Input.Url
-            : request.Input.Urls.FirstOrDefault(IsSupportedPerformerUrl);
-
-        if (!IsSupportedPerformerUrl(sourceUrl) || !IsAllowedHost(sourceUrl!, request.Permissions))
+        var sourceUrl = FindFirstSupportedUrl(request.Input.Url, request.Input.Urls, IsSupportedPerformerUrl);
+        if (string.IsNullOrWhiteSpace(sourceUrl))
             return null;
 
-        var html = await SiteRequestGate.FetchHtmlAsync(CreateHttpClient(), sourceUrl!, SiteRequestInterval, ct);
-        return ParsePerformerHtml(html, sourceUrl!, request.Input);
+        var normalizedUrl = NormalizePerformerUrl(sourceUrl);
+        if (!IsAllowedHost(normalizedUrl, request.Permissions))
+            return null;
+
+        var doc = await FetchDocumentAsync(CreateHttpClient(), normalizedUrl, AccessOperation.Metadata, ct);
+        return ParsePerformerHtml(doc.Body, normalizedUrl, request.Input);
     }
 
     public static bool IsSupportedVideoUrl(string? url)
@@ -329,7 +400,14 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         if (!DownloaderUtilities.IsAnyHost(uri.ToString(), SupportedDomains))
             return false;
 
-        return VideoPathRegex.IsMatch(uri.AbsolutePath) || WpJsonVideoRegex.IsMatch(uri.AbsolutePath);
+        var videoMatch = VideoPathRegex.Match(uri.AbsolutePath);
+        if (videoMatch.Success && !ReservedSlugs.Contains(videoMatch.Groups["slug"].Value))
+            return true;
+
+        if (WpJsonVideoRegex.IsMatch(uri.AbsolutePath))
+            return true;
+
+        return QueryPostIdRegex.IsMatch(uri.Query);
     }
 
     public static bool IsSupportedPerformerUrl(string? url)
@@ -340,7 +418,8 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         if (!DownloaderUtilities.IsAnyHost(uri.ToString(), SupportedDomains))
             return false;
 
-        return PerformerPathRegex.IsMatch(uri.AbsolutePath);
+        var match = PerformerPathRegex.Match(uri.AbsolutePath);
+        return match.Success && !ReservedSlugs.Contains(match.Groups["slug"].Value);
     }
 
     public static string NormalizeVideoUrl(string url)
@@ -349,13 +428,80 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
             return url;
 
         var match = VideoPathRegex.Match(uri.AbsolutePath);
-        if (match.Success)
+        if (match.Success && !ReservedSlugs.Contains(match.Groups["slug"].Value))
         {
             var slug = match.Groups["slug"].Value;
             return $"https://gaysbeinggay.com/video/{slug}/";
         }
 
+        var wpMatch = WpJsonVideoRegex.Match(uri.AbsolutePath);
+        if (wpMatch.Success)
+            return $"https://gaysbeinggay.com/wp-json/wp/v2/video/{wpMatch.Groups["id"].Value}";
+
+        if (QueryPostIdRegex.Match(uri.Query) is { Success: true } qm)
+            return $"https://gaysbeinggay.com/?post_type=video&p={qm.Groups["id"].Value}";
+
+        if (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            return new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri.AbsoluteUri;
+
         return uri.ToString();
+    }
+
+    public static string NormalizePerformerUrl(string url)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return url;
+
+        var match = PerformerPathRegex.Match(uri.AbsolutePath);
+        if (match.Success && !ReservedSlugs.Contains(match.Groups["slug"].Value))
+            return $"https://gaysbeinggay.com/performers/{match.Groups["slug"].Value}/";
+
+        if (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            return new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri.AbsoluteUri;
+
+        return uri.ToString();
+    }
+
+    internal static double ScoreRecoveryCandidate(
+        string? requestedCode,
+        string requestedTerms,
+        string? candidateCode,
+        string? candidateTitle,
+        string candidateUrl)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedCode)
+            && !string.IsNullOrWhiteSpace(candidateCode)
+            && string.Equals(requestedCode, candidateCode, StringComparison.Ordinal))
+        {
+            return 1.0;
+        }
+
+        var reqTokens = ExtractMeaningfulTokens(requestedTerms);
+        if (reqTokens.Count == 0)
+            return 0.0;
+
+        var candText = $"{ScraperUtilities.CleanText(candidateTitle)} {ExtractSearchTermsFromUrl(candidateUrl)}";
+        var candTokens = ExtractMeaningfulTokens(candText);
+        if (candTokens.Count == 0)
+            return 0.0;
+
+        var overlap = reqTokens.Count(candTokens.Contains);
+        return (double)overlap / reqTokens.Count;
+    }
+
+    private static HashSet<string> ExtractMeaningfulTokens(string? text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(text))
+            return set;
+
+        foreach (var part in TokenSplitRegex.Split(text))
+        {
+            if (part.Length >= 3 && !StopWords.Contains(part))
+                set.Add(part);
+        }
+
+        return set;
     }
 
     internal static ScrapedVideoDto ParseVideoHtml(string html, string pageUrl, VideoScrapeInput? fallbackInput = null)
@@ -391,6 +537,9 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
             if (!string.IsNullOrWhiteSpace(name))
                 tags.Add(name);
         }
+
+        if (performers.Count == 0 || tags.Count == 0)
+            ExtractArticleClassTerms(articleHtml, performers, tags);
 
         var cleanedDetails = CleanDetails(rawDetails, title);
         var imageUrl = ExtractVideoThumbnail(html);
@@ -676,6 +825,29 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
             ImageUrl = imageUrl,
             Urls = [pageUrl]
         };
+    }
+
+    private static void ExtractArticleClassTerms(string articleHtml, List<string> performers, List<string> tags)
+    {
+        var classMatch = ArticleClassAttrRegex.Match(articleHtml);
+        if (!classMatch.Success)
+            return;
+
+        var needPerformers = performers.Count == 0;
+        var needTags = tags.Count == 0;
+        foreach (var cls in classMatch.Groups["cls"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (needTags && cls.StartsWith("categories-", StringComparison.OrdinalIgnoreCase))
+            {
+                tags.Add(FormatTaxonomySlug(cls["categories-".Length..]));
+            }
+            else if (needPerformers && cls.StartsWith("video_tag-", StringComparison.OrdinalIgnoreCase))
+            {
+                var performer = FormatTaxonomySlug(cls["video_tag-".Length..]);
+                if (!IsIgnoredPerformerName(performer))
+                    performers.Add(performer);
+            }
+        }
     }
 
     private static void ExtractEmbeddedTerms(JsonElement root, List<string> performers, List<string> tags)
@@ -1061,6 +1233,9 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
                 if (leadingId.Success)
                     return leadingId.Groups[1].Value;
             }
+
+            if (QueryPostIdRegex.Match(uri.Query) is { Success: true } qm)
+                return qm.Groups["id"].Value;
         }
 
         if (!string.IsNullOrWhiteSpace(html))
@@ -1097,7 +1272,7 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         if (Uri.TryCreate(pageUrl, UriKind.Absolute, out var uri))
         {
             var pathMatch = VideoPathRegex.Match(uri.AbsolutePath);
-            if (pathMatch.Success)
+            if (pathMatch.Success && !ReservedSlugs.Contains(pathMatch.Groups["slug"].Value))
             {
                 var slug = pathMatch.Groups["slug"].Value;
                 return $"https://gaysbeinggay.com/wp-json/wp/v2/video?slug={Uri.EscapeDataString(slug)}&_embed=1";
@@ -1140,15 +1315,35 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
             return null;
 
         var pathMatch = VideoPathRegex.Match(uri.AbsolutePath);
-        if (!pathMatch.Success)
+        if (!pathMatch.Success || ReservedSlugs.Contains(pathMatch.Groups["slug"].Value))
             return null;
 
-        var slug = pathMatch.Groups["slug"].Value;
+        var slug = Uri.UnescapeDataString(pathMatch.Groups["slug"].Value);
         slug = Regex.Replace(slug, @"^\d+-+", string.Empty);
         slug = Regex.Replace(slug, @"-\d+(?:-\d+)*$", string.Empty);
 
-        var terms = slug.Replace('-', ' ').Trim();
+        var terms = slug.Replace('-', ' ').Replace('_', ' ').Trim();
         return string.IsNullOrWhiteSpace(terms) ? null : terms;
+    }
+
+    private static string? FindFirstSupportedUrl(
+        string? primaryUrl,
+        IEnumerable<string>? candidateUrls,
+        Func<string?, bool> predicate)
+    {
+        if (predicate(primaryUrl))
+            return primaryUrl;
+
+        if (candidateUrls != null)
+        {
+            foreach (var url in candidateUrls)
+            {
+                if (predicate(url))
+                    return url;
+            }
+        }
+
+        return null;
     }
 
     private static bool IsAllowedHost(string url, ScraperPermissions? permissions)
@@ -1169,6 +1364,29 @@ public sealed class GaysBeingGayScraperExtension : CoveExtensionBase, IScraperPr
         }
 
         return false;
+    }
+
+    private static bool IsBarrierException(Exception ex)
+        => ex is SiteRateLimitedException or SiteBarrierException || AccessWire.TryRead(ex, out _);
+
+    private static Task<ValidatedDocument> FetchDocumentAsync(
+        HttpClient client,
+        string url,
+        AccessOperation operation,
+        CancellationToken ct)
+    {
+        return RequestExecutor.FetchDocumentAsync(
+            client,
+            new Uri(url),
+            operation,
+            ct,
+            minIntervalOverride: SiteRequestInterval,
+            hasRealContent: static body =>
+                body.Contains("video_kgvid", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("kg-video-js", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"playbacks\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"@type\":\"VideoObject\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("post-title", StringComparison.OrdinalIgnoreCase));
     }
 
     private static string? TryGetJsonString(JsonElement element, string propertyName)

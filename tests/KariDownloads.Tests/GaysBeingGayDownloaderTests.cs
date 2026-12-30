@@ -1,18 +1,53 @@
+using System.Net;
+using System.Text;
 using Cove.Plugins;
 using GaysBeingGayDownloader;
+using KariDownloads.Shared;
+using KariDownloads.Shared.Access;
 using KariDownloads.Tests.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace KariDownloads.Tests;
 
 [Collection("SiteRequestGate")]
-public sealed class GaysBeingGayDownloaderTests
+public sealed class GaysBeingGayDownloaderTests : IDisposable
 {
+    private static readonly Type DownloaderGateType =
+        typeof(GaysBeingGayDownloaderExtension).Assembly.GetType("KariDownloads.Shared.SiteRequestGate", throwOnError: true)!;
+    private static readonly Type DownloaderBridgeType =
+        typeof(GaysBeingGayDownloaderExtension).Assembly.GetType("KariDownloads.Shared.KariDownloadsBridge", throwOnError: true)!;
+
+    public GaysBeingGayDownloaderTests()
+    {
+        ResetDownloaderGate();
+    }
+
+    public void Dispose()
+    {
+        ResetDownloaderGate(restoreDefaults: true);
+    }
+
+    private static void ResetDownloaderGate(bool restoreDefaults = false)
+    {
+        const System.Reflection.BindingFlags Flags =
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+
+        DownloaderBridgeType.GetMethod("DetachExchangeForTests", Flags)!.Invoke(null, null);
+        DownloaderGateType.GetMethod("ResetForTests", Flags)!.Invoke(null, null);
+        DownloaderGateType.GetField("Clock", Flags)!
+            .SetValue(null, (Func<DateTimeOffset>)(() => DateTimeOffset.UtcNow));
+        DownloaderGateType.GetField("Delay", Flags)!
+            .SetValue(null, restoreDefaults ? (Func<TimeSpan, CancellationToken, Task>)Task.Delay : (Func<TimeSpan, CancellationToken, Task>)((_, _) => Task.CompletedTask));
+    }
+
     [Theory]
     [InlineData("https://gaysbeinggay.com/video/366427-ashton-summers-fucks-bunker-i-spy-a-fitness-guy/", true)]
     [InlineData("https://www.gaysbeinggay.com/video/366427-ashton-summers-fucks-bunker-i-spy-a-fitness-guy/embed/", true)]
+    [InlineData("https://gaysbeinggay.com/video/12345-mr.smith-and-co/", true)]
     [InlineData("https://gaysbeinggay.com/wp-json/wp/v2/video/366427", true)]
     [InlineData("https://gaysbeinggay.com/?post_type=video&p=366427", true)]
+    [InlineData("https://gaysbeinggay.com/video/page/", false)]
+    [InlineData("https://gaysbeinggay.com/video/feed/", false)]
     [InlineData("https://gaysbeinggay.com/categories/bareback/", false)]
     [InlineData("https://gaysbeinggay.com/performers/ashton-summers/", false)]
     [InlineData("https://justthegays.com/video/15307-danny-senpai-and-trent-benz-fuck-outside/", false)]
@@ -27,6 +62,15 @@ public sealed class GaysBeingGayDownloaderTests
             var match = await extension.MatchAsync(url, CancellationToken.None);
             Assert.Null(match);
         }
+    }
+
+    [Theory]
+    [InlineData("http://www.gaysbeinggay.com/video/366427-sample-slug?utm_source=x#top", "https://gaysbeinggay.com/video/366427-sample-slug/")]
+    [InlineData("http://gaysbeinggay.com/?p=366427", "https://gaysbeinggay.com/?post_type=video&p=366427")]
+    [InlineData("http://gaysbeinggay.com/wp-json/wp/v2/video/366427/", "https://gaysbeinggay.com/wp-json/wp/v2/video/366427")]
+    public void NormalizeSupportedUrl_UpgradesToHttpsAndCanonicalizes(string input, string expected)
+    {
+        Assert.Equal(expected, GaysBeingGayDownloaderExtension.NormalizeSupportedUrl(input));
     }
 
     [Fact]
@@ -68,6 +112,7 @@ public sealed class GaysBeingGayDownloaderTests
                 <article id="post-228411" class="post-228411 video type-video">
                     <div class="player-embed">
                         <video class="video-js kg-video-js-skin" id="video_kgvid_0" playsinline controls preload="auto">
+                            <source data-res="480p" src="https://justthegays.hr1alfri.xyz/l/l/09.26/mig/172131_480.mp4" type="video/mp4" />
                             <source data-res="Full" src="https://justthegays.hr1alfri.xyz/l/l/09.26/mig/172131w.mp4" type="video/mp4" />
                         </video>
                     </div>
@@ -138,7 +183,7 @@ public sealed class GaysBeingGayDownloaderTests
                 <meta property="og:image" content="https://gaysbeinggay.com/wp-content/uploads/2026/12/176832p.jpg" />
             </head>
             <body>
-                <article class="post-362472 video">
+                <article class="post-362472 video categories-bareback video_tag-ashton-summers video_tag-featured">
                     <video id="video_kgvid_0" controls>
                         <source data-res="Full" src="https:/p.justthegays.plus/gbg/12.26/mig/176832v.mp4" type="video/mp4" />
                     </video>
@@ -165,10 +210,50 @@ public sealed class GaysBeingGayDownloaderTests
             harness,
             CancellationToken.None);
 
-        Assert.NotNull(result);
+        Assert.NotNull(result?.InlineVideoMetadata);
         Assert.Equal("An old video of a young Ashton Summers fucking Landon Vega.mp4", result.OriginalFilename);
-        Assert.Equal("362472", result.InlineVideoMetadata?.Code);
-        Assert.Equal("2026-12-14", result.InlineVideoMetadata?.Date);
+        Assert.Equal("362472", result.InlineVideoMetadata.Code);
+        Assert.Equal("2026-12-14", result.InlineVideoMetadata.Date);
+        Assert.Equal(["Ashton Summers"], result.InlineVideoMetadata.PerformerNames);
+        Assert.Equal(["Bareback"], result.InlineVideoMetadata.TagNames);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_QueryPermalink_RoutesDirectlyToWpRestApi()
+    {
+        const string queryUrl = "https://gaysbeinggay.com/?post_type=video&p=366436";
+        const string apiUrl = "https://gaysbeinggay.com/wp-json/wp/v2/video/366436?_embed=1";
+        const string mp4Url = "https://p.justthegays.plus/gbg/12.26/mig/178523v.mp4";
+        const string wpJson = """
+            {
+              "id": 366436,
+              "date": "2026-12-30T03:46:24",
+              "link": "https://gaysbeinggay.com/video/366436-beau-mance-gets-double-stuffed/",
+              "title": { "rendered": "Beau Mance Gets Double Stuffed" },
+              "content": { "rendered": "" },
+              "playbacks": "[videopack]https:\/\/p.justthegays.plus\/gbg\/12.26\/mig\/178523v.mp4[\/videopack]"
+            }
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapJson(apiUrl, wpJson)
+            .MapBytes(mp4Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        var extension = new GaysBeingGayDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                GaysBeingGayDownloaderExtension.PrimaryDownloaderId,
+                queryUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["gaysbeinggay.com", "p.justthegays.plus"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result?.InlineVideoMetadata);
+        Assert.Equal("366436", result.InlineVideoMetadata.Code);
+        Assert.Equal("Beau Mance Gets Double Stuffed", result.InlineVideoMetadata.Title);
     }
 
     [Fact]
@@ -188,7 +273,7 @@ public sealed class GaysBeingGayDownloaderTests
             </head>
             <body>
                 <article class="post-366436">
-                    <h1>Beau Mance Gets Double Stuffed</h1>
+                    <h1 class="post-title">Beau Mance Gets Double Stuffed</h1>
                 </article>
             </body>
             </html>
@@ -312,9 +397,10 @@ public sealed class GaysBeingGayDownloaderTests
     }
 
     [Fact]
-    public async Task DownloadAsync_RecoversMovedVideoFrom404PageViaWpSearchApi()
+    public async Task DownloadAsync_RecoversMovedVideoFromWordPress301ToPage404BehindSucuri()
     {
         const string oldUrl = "https://gaysbeinggay.com/video/11111-josh-brady-fucks-christopher-white/";
+        const string page404Url = "https://gaysbeinggay.com/page-404/";
         const string searchUrl = "https://gaysbeinggay.com/wp-json/wp/v2/search?subtype=video&per_page=5&search=josh%20brady%20fucks%20christopher%20white";
         const string newUrl = "https://gaysbeinggay.com/video/366562-josh-brady-fucks-christopher-white-work-sucks/";
         const string mp4Url = "https://p.justthegays.plus/gbg/12.26/mig/178400v.mp4";
@@ -347,8 +433,8 @@ public sealed class GaysBeingGayDownloaderTests
             <html>
             <body>
                 <article class="post-366562 video">
-                    <video controls><source src="https://p.justthegays.plus/gbg/12.26/mig/178400v.mp4" type="video/mp4" /></video>
-                    <h1>Josh Brady fucks Christopher White &#8211; Work Sucks</h1>
+                    <video id="video_kgvid_0" controls><source src="https://p.justthegays.plus/gbg/12.26/mig/178400v.mp4" type="video/mp4" /></video>
+                    <h1 class="post-title">Josh Brady fucks Christopher White &#8211; Work Sucks</h1>
                     <time datetime="2026-12-30 03:36:01">32 minutes</time>
                 </article>
             </body>
@@ -356,7 +442,17 @@ public sealed class GaysBeingGayDownloaderTests
             """;
 
         using var harness = new FakeDownloaderHost()
-            .MapHtml(oldUrl, page404Html)
+            // Simulate live gaysbeinggay.com WordPress 301 redirect carrying Sucuri proxy headers + X-Redirect-By: WordPress
+            .MapResponse(oldUrl, req =>
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.MovedPermanently) { RequestMessage = req };
+                resp.Headers.Location = new Uri(page404Url);
+                resp.Headers.TryAddWithoutValidation("Server", "Sucuri/Cloudproxy");
+                resp.Headers.TryAddWithoutValidation("X-Sucuri-ID", "16032");
+                resp.Headers.TryAddWithoutValidation("X-Redirect-By", "WordPress");
+                return resp;
+            })
+            .MapHtml(page404Url, page404Html)
             .MapJson(searchUrl, searchJson)
             .MapHtml(newUrl, movedHtml)
             .MapBytes(mp4Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
@@ -376,6 +472,112 @@ public sealed class GaysBeingGayDownloaderTests
         Assert.NotNull(result);
         Assert.Equal("Josh Brady fucks Christopher White – Work Sucks.mp4", result.OriginalFilename);
         Assert.Equal("366562", result.InlineVideoMetadata?.Code);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_DoesNotDownloadUnrelatedVideoOn404Recovery()
+    {
+        const string deletedUrl = "https://gaysbeinggay.com/video/11111-unique-deleted-scene-alpha/";
+        const string searchUrl = "https://gaysbeinggay.com/wp-json/wp/v2/search?subtype=video&per_page=5&search=unique%20deleted%20scene%20alpha";
+        const string unrelatedSearchJson = """
+            [
+              {
+                "id": 99999,
+                "title": "Completely Different Performers In Studio",
+                "url": "https://gaysbeinggay.com/video/99999-completely-different-performers-in-studio/",
+                "type": "post",
+                "subtype": "video"
+              }
+            ]
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(deletedUrl, "<html><head><title>404 - GaysBeingGay.com</title></head></html>")
+            .MapJson(searchUrl, unrelatedSearchJson);
+
+        var extension = new GaysBeingGayDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            extension.DownloadAsync(
+                new DownloaderRequest(
+                    GaysBeingGayDownloaderExtension.PrimaryDownloaderId,
+                    deletedUrl,
+                    DownloaderEntity.Video,
+                    new DownloaderPermissions(["gaysbeinggay.com", "p.justthegays.plus"])),
+                harness,
+                CancellationToken.None));
+
+        Assert.Contains("404", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_RejectsPrivateIpSsrfMediaUrl()
+    {
+        const string pageUrl = "https://gaysbeinggay.com/video/366999-ssrf-test/";
+        const string html = """
+            <!doctype html>
+            <html>
+            <body>
+                <article class="post-366999 video">
+                    <video id="video_kgvid_0" controls>
+                        <source src="http://127.0.0.1/internal-secret.mp4" type="video/mp4" />
+                    </video>
+                    <h1 class="post-title">SSRF Test</h1>
+                </article>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html);
+
+        var extension = new GaysBeingGayDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            extension.DownloadAsync(
+                new DownloaderRequest(
+                    GaysBeingGayDownloaderExtension.PrimaryDownloaderId,
+                    pageUrl,
+                    DownloaderEntity.Video,
+                    new DownloaderPermissions(["*"])),
+                harness,
+                CancellationToken.None));
+
+        Assert.Equal("DESTINATION_NOT_ALLOWED", ex.Message);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_Sucuri307ChallengeRedirect_TriggersBarrier()
+    {
+        const string pageUrl = "https://gaysbeinggay.com/video/366888-sucuri-challenge/";
+
+        using var harness = new FakeDownloaderHost()
+            .MapResponse(pageUrl, req =>
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect) { RequestMessage = req };
+                resp.Headers.Location = new Uri("https://gaysbeinggay.com/sucuri-challenge");
+                resp.Headers.TryAddWithoutValidation("Server", "Sucuri/Cloudproxy");
+                resp.Headers.TryAddWithoutValidation("X-Sucuri-ID", "16032");
+                return resp;
+            });
+
+        var extension = new GaysBeingGayDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+            extension.DownloadAsync(
+                new DownloaderRequest(
+                    GaysBeingGayDownloaderExtension.PrimaryDownloaderId,
+                    pageUrl,
+                    DownloaderEntity.Video,
+                    new DownloaderPermissions(["gaysbeinggay.com"])),
+                harness,
+                CancellationToken.None));
+
+        Assert.True(AccessWire.TryRead(ex, out var failure));
+        Assert.Equal(AccessKind.ChallengeRequired, failure!.Kind);
     }
 
     private sealed class ThrowingHttpClientFactory(Action onCreate) : IHttpClientFactory

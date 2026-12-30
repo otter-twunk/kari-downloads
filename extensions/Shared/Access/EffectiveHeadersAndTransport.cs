@@ -382,6 +382,8 @@ internal static class AccessClassifier
             || body.Contains("mediaDefinitions", StringComparison.OrdinalIgnoreCase)
             || body.Contains("\"@type\":\"VideoObject\"", StringComparison.OrdinalIgnoreCase)
             || body.Contains("\"@type\": \"VideoObject\"", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("video_kgvid", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("\"playbacks\"", StringComparison.OrdinalIgnoreCase)
             || body.Contains("/get_file/", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -396,6 +398,26 @@ internal static class AccessClassifier
                 && body.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase));
     }
 
+    internal static bool IsSucuriChallengeRedirect(HttpResponseMessage response)
+    {
+        var status = (int)response.StatusCode;
+        if (status is < 300 or >= 400)
+            return false;
+
+        var hasSucuriSignal = response.Headers.Server.ToString().Contains("Sucuri", StringComparison.OrdinalIgnoreCase)
+            || response.Headers.Any(h => h.Key.StartsWith("X-Sucuri", StringComparison.OrdinalIgnoreCase));
+        if (!hasSucuriSignal)
+            return false;
+
+        // Legitimate origin redirects behind Sucuri/Cloudproxy (e.g. WordPress trailing-slash,
+        // ?p=<id> permalink, or /page-404/ 301/302/308 redirects) carry X-Redirect-By while
+        // Sucuri still attaches Server: Sucuri/Cloudproxy and X-Sucuri-ID on every response.
+        if (status is 301 or 302 or 308 && response.Headers.Contains("X-Redirect-By"))
+            return false;
+
+        return true;
+    }
+
     private static bool IsSucuriInterstitial(HttpResponseMessage response, string body, int status)
     {
         var hasSucuriSignal = response.Headers.Server.ToString().Contains("Sucuri", StringComparison.OrdinalIgnoreCase)
@@ -405,7 +427,10 @@ internal static class AccessClassifier
         if (!hasSucuriSignal)
             return false;
 
-        if (status is >= 300 and < 400 || status is 403 or 503)
+        if (status is >= 300 and < 400)
+            return IsSucuriChallengeRedirect(response);
+
+        if (status is 403 or 503)
             return true;
 
         return status == 200 && body.Contains("sucuri_cloudproxy_js", StringComparison.OrdinalIgnoreCase);
@@ -562,7 +587,7 @@ internal static class RequestExecutor
                         if (UrlPolicy.IsRedirect(response.StatusCode))
                         {
                             if (response.Headers.TryGetValues("cf-mitigated", out _) ||
-                                response.Headers.Any(h => h.Key.StartsWith("X-Sucuri", StringComparison.OrdinalIgnoreCase)))
+                                AccessClassifier.IsSucuriChallengeRedirect(response))
                             {
                                 var redirFailure = new AccessFailure(siteKey, hostKey, AccessKind.ChallengeRequired, "BROWSER_CHALLENGE", null, (int)response.StatusCode);
                                 blockedUntilToRelease = SiteRequestGate.Clock() + AccessClassifier.DefaultRateLimitWindow;

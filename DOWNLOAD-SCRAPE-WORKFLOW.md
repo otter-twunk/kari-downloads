@@ -123,7 +123,7 @@ Key implementation details verified in `batchScrapeRunner.ts`:
 | `BatchSessionVaultService` | `extensions/BatchDownloader/BatchSessionVaultService.cs` | Stores scoped site cookies and User-Agent per domain; exposes `/api/ext/batch-downloader/sessions` |
 | `LoopbackCoveApiClient` | `extensions/BatchDownloader/LoopbackCoveApiClient.cs` | Calls local Cove `/api/scrape-attempts`, `/apply`, and `/api/metadata/generate` over loopback |
 | `SiteRequestGate` | `extensions/Shared/SiteRequestGate.cs` | Per-host pacing, firewall cooldowns, and 2-minute GET HTML cache shared by downloaders and scrapers |
-| Site consumers | `BoyfriendtvAuthHelper`, `Thisvid*`, `XcomDownloader`, `JustTheGays*`, `Gay*` | Consume pushed sessions, report barriers, and populate/read `KariDownloadsBridge` caches |
+| Site consumers | `BoyfriendtvAuthHelper`, `Thisvid*`, `XcomDownloader`, `JustTheGays*`, `GaysBeingGay*`, `GoldGay*`, `Gay*` | Consume pushed sessions, report barriers, and populate/read `KariDownloadsBridge` caches |
    - Fires `POST /api/metadata/generate` on queue drain when generation flags are enabled in `BatchDownloadPage.tsx`.
 3. **Backfill existing untitled downloads:**
    - Use `BatchScraper` in `__auto__` mode (`concurrency: 1`, `hydratePerformers: false`) or native `/api/scrape-attempts` → `/apply` to repair historical untitled `justthegays.tv` imports.
