@@ -66,6 +66,8 @@
         <ProjectReference Include="..\..\extensions\PlaybackStatsMaintainer\PlaybackStatsMaintainer.csproj" />
         <ProjectReference Include="..\..\extensions\GoldGayDownloader\GoldGayDownloader.csproj" />
         <ProjectReference Include="..\..\extensions\GoldGayScraper\GoldGayScraper.csproj" />
+        <ProjectReference Include="..\..\extensions\GaysBeingGayDownloader\GaysBeingGayDownloader.csproj" />
+        <ProjectReference Include="..\..\extensions\GaysBeingGayScraper\GaysBeingGayScraper.csproj" />
     <!-- EXTENSION_PROJECT_REFERENCES -->
   </ItemGroup>
 

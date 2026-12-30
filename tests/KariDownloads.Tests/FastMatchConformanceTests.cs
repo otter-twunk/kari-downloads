@@ -4,6 +4,7 @@ using Cove.Plugins;
 using Gay0dayDownloader;
 using GayforfansDownloader;
 using GayporntubeDownloader;
+using GaysBeingGayDownloader;
 using IcegaytubeDownloader;
 using JustTheGaysComDownloader;
 using JustTheGaysTvDownloader;
@@ -20,6 +21,7 @@ public sealed class FastMatchConformanceTests
     public static IEnumerable<object[]> FastMatchDownloaders()
     {
         yield return [new JustTheGaysComDownloaderExtension(), "https://justthegays.com/video/237864-evan-ginger-solo/"];
+        yield return [new GaysBeingGayDownloaderExtension(), "https://gaysbeinggay.com/video/366427-ashton-summers-fucks-bunker-i-spy-a-fitness-guy/"];
         yield return [new JustTheGaysTvDownloaderExtension(), "https://justthegays.tv/video/alex-doe-and-sam-roe-pxeg5"];
         yield return [new BoyfriendtvDownloaderExtension(), "https://www.boyfriendtv.com/videos/123456/sample-scene/"];
         yield return [new GayforfansDownloaderExtension(), "https://gayforfans.com/video/sample-slug/"];

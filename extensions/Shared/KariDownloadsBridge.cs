@@ -118,6 +118,9 @@ internal static class KariDownloadsBridge
         if (host == "justthegays.com" || host.EndsWith(".justthegays.com", StringComparison.Ordinal))
             return "justthegays.com";
 
+        if (host == "gaysbeinggay.com" || host.EndsWith(".gaysbeinggay.com", StringComparison.Ordinal))
+            return "gaysbeinggay.com";
+
         if (host == "gay0day.com" || host.EndsWith(".gay0day.com", StringComparison.Ordinal))
             return "gay0day.com";
 

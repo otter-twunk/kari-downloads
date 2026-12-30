@@ -178,6 +178,28 @@ internal static class SitePolicyRegistry
             MediaConcurrency: 2),
 
         new(
+            SiteKey: "gaysbeinggay.com",
+            PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "gaysbeinggay.com", "www.gaysbeinggay.com"
+            },
+            AllowedCookieDomains: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "gaysbeinggay.com"
+            },
+            PermittedMediaHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "gaysbeinggay.com", "justthegays.plus", "justthegays.live", "justthegays.us", "hr1alfri.xyz"
+            },
+            ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
+            {
+                "PHPSESSID", "age_verified"
+            },
+            CookiePrefixes: ["sucuri_cloudproxy_uuid_", "wordpress_logged_in_", "wordpress_sec_", "wp-settings-"],
+            PageInterval: TimeSpan.FromSeconds(2.5),
+            MediaConcurrency: 2),
+
+        new(
             SiteKey: "gay0day.com",
             PageHosts: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {

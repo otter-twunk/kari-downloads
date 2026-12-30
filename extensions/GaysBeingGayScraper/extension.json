@@ -1,0 +1,28 @@
+{
+  "id": "karinauts.scrapers.gays-being-gay",
+  "name": "GaysBeingGay.com Scraper",
+  "version": "0.1.0",
+  "description": "Scrapes video and performer metadata and search candidates from gaysbeinggay.com.",
+  "author": "Kari",
+  "url": "https://github.com/otter-twunk/kari-downloads",
+  "categories": [
+    "scraper",
+    "metadata",
+    "video",
+    "performer"
+  ],
+  "minCoveVersion": "1.6.0",
+  "entryDll": "GaysBeingGayScraper.dll",
+  "dependencies": {},
+  "permissions": {
+    "network": [
+      "gaysbeinggay.com",
+      "*.gaysbeinggay.com"
+    ],
+    "scraperRuntime": [
+      "gaysbeinggay.com",
+      "*.gaysbeinggay.com"
+    ],
+    "downloaderRuntime": []
+  }
+}
