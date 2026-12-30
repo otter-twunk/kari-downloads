@@ -89,6 +89,7 @@ public sealed record SiteSessionStatusV2Dto
     public int UsableUnpartitionedCookieCount { get; init; }
     public int BrowserOnlyCookieCount { get; init; }
     public IReadOnlyList<string> CookieNames { get; init; } = [];
+    public IReadOnlyList<string> CookieDomains { get; init; } = [];
     public string VerificationState { get; init; } = "UNVERIFIED";
     public DateTimeOffset? LastValidatedAt { get; init; }
     public DateTimeOffset? NextCookieExpiry { get; init; }
@@ -858,15 +859,54 @@ public sealed class BatchSessionVaultService
                 return;
 
             var now = _clock();
+            var nextBarrierState = validated ? "READY" : (barrierState ?? existing.BarrierState);
+            var nextRetryAt = validated
+                ? null
+                : (string.Equals(nextBarrierState, "RATE_LIMITED", StringComparison.OrdinalIgnoreCase)
+                    ? (retryAt ?? existing.BarrierRetryAt)
+                    : retryAt);
             _sessions[normalized] = existing with
             {
                 VerificationState = validated ? "VALIDATED" : "REQUIRES_USER",
                 LastValidatedAt = validated ? now : existing.LastValidatedAt,
-                BarrierState = validated ? "READY" : (barrierState ?? existing.BarrierState),
+                BarrierState = nextBarrierState,
                 BarrierMessage = validated ? null : (barrierMessage ?? existing.BarrierMessage),
-                BarrierRetryAt = validated ? null : (retryAt ?? existing.BarrierRetryAt)
+                BarrierRetryAt = nextRetryAt
             };
             await PersistUnlockedAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    internal async Task<Uri> ResolveProbeUriAsync(SitePolicy policy, CancellationToken ct)
+    {
+        var defaultHost = policy.PageHosts.FirstOrDefault() ?? policy.SiteKey;
+        var defaultUri = new Uri($"https://{defaultHost}/");
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await EnsureHydratedUnlockedAsync(ct);
+            if (!_sessions.TryGetValue(policy.SiteKey, out var session))
+                return defaultUri;
+
+            var now = _clock();
+            if (session.RetainUntil <= now)
+                return defaultUri;
+
+            var v2 = ToDomainSession(session);
+            foreach (var host in policy.PageHosts)
+            {
+                var candidate = new Uri($"https://{host}/");
+                var header = CookieSelector.BuildHeader(v2, candidate, now);
+                if (!string.IsNullOrWhiteSpace(header))
+                    return candidate;
+            }
+
+            return defaultUri;
         }
         finally
         {
@@ -1031,7 +1071,7 @@ public sealed class BatchSessionVaultService
                     BarrierState = report.State,
                     BarrierMessage = report.Message,
                     BarrierRetryAt = report.RetryAt,
-                    VerificationState = report.State is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+                    VerificationState = report.State is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED" or "AGE_VERIFICATION_REQUIRED"
                         ? "REQUIRES_USER"
                         : existing.VerificationState
                 };
@@ -1045,7 +1085,7 @@ public sealed class BatchSessionVaultService
                     Revision = 0,
                     CapturedAt = now,
                     RetainUntil = now,
-                    VerificationState = report.State is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+                    VerificationState = report.State is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED" or "AGE_VERIFICATION_REQUIRED"
                         ? "REQUIRES_USER"
                         : "UNVERIFIED",
                     BarrierState = report.State,
@@ -1139,11 +1179,12 @@ public sealed class BatchSessionVaultService
         var usable = s.Cookies.Where(c => c.Partition == null && (!c.ExpiresAt.HasValue || c.ExpiresAt.Value > now)).ToList();
         var browserOnly = s.Cookies.Count(c => c.Partition != null);
         var names = usable.Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
+        var domains = usable.Select(c => c.Domain).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(d => d, StringComparer.OrdinalIgnoreCase).ToList();
         var nextCookieExp = usable.Where(c => c.ExpiresAt.HasValue).Select(c => c.ExpiresAt!.Value).OrderBy(x => x).FirstOrDefault();
         var rateLimited = s.BarrierState == "RATE_LIMITED" && s.BarrierRetryAt.HasValue && s.BarrierRetryAt.Value > now;
         var expiredRateLimit = s.BarrierState == "RATE_LIMITED" && s.BarrierRetryAt.HasValue && s.BarrierRetryAt.Value <= now;
         var effectiveBarrierState = expiredRateLimit ? "READY" : s.BarrierState;
-        var requiresUser = effectiveBarrierState is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED"
+        var requiresUser = effectiveBarrierState is "CHALLENGE_REQUIRED" or "LOGIN_REQUIRED" or "AGE_CONFIRMATION_REQUIRED" or "AGE_VERIFICATION_REQUIRED"
             || s.VerificationState == "REQUIRES_USER";
 
         return new SiteSessionStatusV2Dto
@@ -1156,6 +1197,7 @@ public sealed class BatchSessionVaultService
             UsableUnpartitionedCookieCount = usable.Count,
             BrowserOnlyCookieCount = browserOnly,
             CookieNames = names,
+            CookieDomains = domains,
             VerificationState = s.VerificationState,
             LastValidatedAt = s.LastValidatedAt,
             NextCookieExpiry = nextCookieExp == default ? null : nextCookieExp,

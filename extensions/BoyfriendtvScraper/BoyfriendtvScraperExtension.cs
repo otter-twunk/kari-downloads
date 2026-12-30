@@ -412,9 +412,8 @@ public sealed class BoyfriendtvScraperExtension : CoveExtensionBase, IScraperPro
 
     private async Task<string> FetchPageHtmlAsync(string url, CancellationToken ct)
     {
-        url = BoyfriendtvAuthHelper.CanonicalizePageUrl(url);
         var client = CreateHttpClient();
-        var headers = await _auth.GetSessionHeadersAsync(
+        var (effectiveUrl, headers) = await _auth.ResolvePageTargetAndHeadersAsync(
             client,
             url,
             _services,
@@ -425,13 +424,14 @@ public sealed class BoyfriendtvScraperExtension : CoveExtensionBase, IScraperPro
 
         return await BoyfriendtvAuthHelper.FetchPageHtmlAsync(
             client,
-            url,
+            effectiveUrl,
             headers,
             _configuration,
             SafeExtensionId,
             SafeExtensionName,
             ScraperUtilities.DefaultUserAgent,
-            ct);
+            ct,
+            canonicalizeUrl: false);
     }
 
     private static bool TryFindPersonElement(JsonElement root, out JsonElement personElem)

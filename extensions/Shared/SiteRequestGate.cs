@@ -52,6 +52,7 @@ internal static class SiteRequestGate
 
         DateTimeOffset? blockedUntil = null;
         string? blockReason = null;
+        var isRateLimit = false;
 
         try
         {
@@ -74,6 +75,7 @@ internal static class SiteRequestGate
                 var retryDelta = RetryAfter(response);
                 blockedUntil = Clock() + retryDelta;
                 blockReason = reason;
+                isRateLimit = barrierKind == SiteBarrierKind.RateLimited;
                 await KariDownloadsBridge.ReportBarrierAsync(url, barrierKind, reason, blockedUntil, ct);
                 ThrowBlocked(host, blockedUntil.Value, blockReason, barrierKind);
             }
@@ -91,7 +93,8 @@ internal static class SiteRequestGate
                 Clock(),
                 blockedUntil,
                 blockReason,
-                CancellationToken.None);
+                CancellationToken.None,
+                isRateLimit);
         }
     }
 
@@ -114,6 +117,7 @@ internal static class SiteRequestGate
 
         DateTimeOffset? blockedUntil = null;
         string? blockReason = null;
+        var isRateLimit = false;
 
         try
         {
@@ -134,6 +138,7 @@ internal static class SiteRequestGate
                 var retryDelta = RetryAfter(response);
                 blockedUntil = Clock() + retryDelta;
                 blockReason = reason;
+                isRateLimit = barrierKind == SiteBarrierKind.RateLimited;
                 await KariDownloadsBridge.ReportBarrierAsync(url, barrierKind, reason, blockedUntil, ct);
                 ThrowBlocked(host, blockedUntil.Value, blockReason, barrierKind);
             }
@@ -149,7 +154,8 @@ internal static class SiteRequestGate
                 Clock(),
                 blockedUntil,
                 blockReason,
-                CancellationToken.None);
+                CancellationToken.None,
+                isRateLimit);
         }
     }
 

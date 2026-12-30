@@ -136,7 +136,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
 
         host.ReportProgress(5.0, "Inspecting BoyfriendTV media page...");
         var client = CreateHttpClient(host);
-        var sessionHeaders = await _auth.GetSessionHeadersAsync(
+        var (effectiveUrl, sessionHeaders) = await _auth.ResolvePageTargetAndHeadersAsync(
             client,
             request.Url,
             _services,
@@ -145,7 +145,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             SafeExtensionName,
             ct);
 
-        var pageInfo = await InspectPageAsync(request.Url, client, sessionHeaders, ct);
+        var pageInfo = await InspectPageAsync(effectiveUrl, client, sessionHeaders, ct, canonicalizeUrl: false);
 
         var selectedStream = SelectStream(pageInfo.Streams, request.QualityId, request.MaxHeight)
             ?? throw new InvalidOperationException($"Could not resolve a suitable video stream for {request.Url}");
@@ -227,7 +227,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
         try
         {
             var client = CreateHttpClient(host);
-            var headers = await _auth.GetSessionHeadersAsync(
+            var (effectiveUrl, headers) = await _auth.ResolvePageTargetAndHeadersAsync(
                 client,
                 url,
                 _services,
@@ -235,7 +235,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
                 SafeExtensionId,
                 SafeExtensionName,
                 ct);
-            return await InspectPageAsync(url, client, headers, ct);
+            return await InspectPageAsync(effectiveUrl, client, headers, ct, canonicalizeUrl: false);
         }
         catch
         {
@@ -246,7 +246,7 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
     internal async Task<ResolvedMediaPage> InspectPageAsync(string url, IDownloaderHost? host, CancellationToken ct)
     {
         var client = CreateHttpClient(host);
-        var headers = await _auth.GetSessionHeadersAsync(
+        var (effectiveUrl, headers) = await _auth.ResolvePageTargetAndHeadersAsync(
             client,
             url,
             _services,
@@ -254,16 +254,18 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             SafeExtensionId,
             SafeExtensionName,
             ct);
-        return await InspectPageAsync(url, client, headers, ct);
+        return await InspectPageAsync(effectiveUrl, client, headers, ct, canonicalizeUrl: false);
     }
 
     private async Task<ResolvedMediaPage> InspectPageAsync(
         string url,
         HttpClient client,
         IReadOnlyDictionary<string, string> headers,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool canonicalizeUrl = true)
     {
-        url = BoyfriendtvAuthHelper.CanonicalizePageUrl(url);
+        if (canonicalizeUrl)
+            url = BoyfriendtvAuthHelper.CanonicalizePageUrl(url);
         var revision = await KariDownloadsBridge.GetSiteRevisionAsync("boyfriend.tv", ct);
         var cookieKey = headers.TryGetValue("Cookie", out var c) ? c : string.Empty;
         var cacheKey = $"{url}|{revision}|{cookieKey}";
@@ -278,7 +280,8 @@ public sealed class BoyfriendtvDownloaderExtension : CoveExtensionBase, IDownloa
             SafeExtensionId,
             SafeExtensionName,
             DownloaderUtilities.DefaultUserAgent,
-            ct);
+            ct,
+            canonicalizeUrl: false);
 
         var parsed = ParsePage(html, url);
         _pageCache[cacheKey] = (parsed, DateTime.UtcNow.AddMinutes(5));

@@ -1001,6 +1001,170 @@ public sealed class AccessHardeningTests : IDisposable
         Assert.Equal("READY", Assert.Single(cleared, s => s.SiteKey == "boyfriend.tv").BarrierState);
     }
 
+    [Fact]
+    public async Task SessionInvalidation_ClearsNonRateLimitHostGateAndWakesQueue_WhilePreservingRateLimit()
+    {
+        var now = DateTimeOffset.UtcNow;
+        SiteRequestGate.Clock = () => now;
+        SiteRequestGate.Delay = (_, _) => Task.CompletedTask;
+
+        var exchange = new ExtensionServiceExchange();
+        var batchExt = CreateBatchExtension();
+        var sp = new ServiceCollection().AddSingleton<IExtensionServiceExchange>(exchange).BuildServiceProvider();
+        await batchExt.InitializeAsync(sp);
+        KariDownloadsBridge.AttachServices(sp);
+
+        // 1. Simulate a ChallengeRequired host-gate block (non-rate-limit) on boyfriend.tv
+        var acq = await KariDownloadsBridge.AcquireHostGateAsync("boyfriend.tv", 0, now, CancellationToken.None);
+        Assert.True(acq.Allowed);
+        await KariDownloadsBridge.ReleaseHostGateAsync(
+            "boyfriend.tv",
+            acq.LeaseId,
+            0,
+            now,
+            now.AddMinutes(20),
+            "Cloudflare challenge",
+            CancellationToken.None,
+            isRateLimit: false);
+        Assert.True(await KariDownloadsBridge.IsHostGateBlockedAsync("boyfriend.tv", now, CancellationToken.None));
+
+        // 2. Push a fresh session -> invalidates non-rate-limit host gate immediately
+        var push = await batchExt.SessionVault.PushV2Async("desktop-owner", new PushSiteSessionV2Request
+        {
+            ProtocolVersion = 2,
+            SiteKey = "boyfriend.tv",
+            UserAgent = "Mozilla/5.0 Chrome/159",
+            Cookies = [new IncomingSiteCookieV2Dto { Name = "SESS", Value = "fresh_sess", Domain = ".boyfriend.tv", HostOnly = false, Secure = true }]
+        });
+        Assert.True(push.Ok, push.Error);
+        Assert.False(await KariDownloadsBridge.IsHostGateBlockedAsync("boyfriend.tv", now, CancellationToken.None));
+
+        // 3. A true 429 RateLimited host gate is preserved across session pushes
+        var acqRl = await KariDownloadsBridge.AcquireHostGateAsync("boyfriend.tv", 0, now, CancellationToken.None);
+        Assert.True(acqRl.Allowed);
+        await KariDownloadsBridge.ReleaseHostGateAsync(
+            "boyfriend.tv",
+            acqRl.LeaseId,
+            0,
+            now,
+            now.AddMinutes(20),
+            "HTTP 429",
+            CancellationToken.None,
+            isRateLimit: true);
+        Assert.True(await KariDownloadsBridge.IsHostGateBlockedAsync("boyfriend.tv", now, CancellationToken.None));
+
+        var pushDuringRl = await batchExt.SessionVault.PushV2Async("desktop-owner", new PushSiteSessionV2Request
+        {
+            ProtocolVersion = 2,
+            SiteKey = "boyfriend.tv",
+            Cookies = [new IncomingSiteCookieV2Dto { Name = "SESS", Value = "fresh_sess_2", Domain = ".boyfriend.tv", HostOnly = false, Secure = true }]
+        });
+        Assert.True(pushDuringRl.Ok);
+        Assert.True(await KariDownloadsBridge.IsHostGateBlockedAsync("boyfriend.tv", now, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RequestExecutor_BoyfriendtvSessionProbe_DoesNotFalsePositiveOrLockHostGateOnAgeWall()
+    {
+        var now = new DateTimeOffset(2026, 12, 24, 0, 0, 0, TimeSpan.Zero);
+        SiteRequestGate.Clock = () => now;
+        SiteRequestGate.Delay = (_, _) => Task.CompletedTask;
+
+        var exchange = new ExtensionServiceExchange();
+        var batchExt = CreateBatchExtension();
+        var sp = new ServiceCollection().AddSingleton<IExtensionServiceExchange>(exchange).BuildServiceProvider();
+        await batchExt.InitializeAsync(sp);
+        KariDownloadsBridge.AttachServices(sp);
+
+        // 1. Authenticated homepage with video links & hidden RTA script text -> passes SessionProbe
+        const string signedInHomeHtml = """
+            <html>
+            <head><title>BoyFriendTV</title></head>
+            <body>
+                <div id="rtaNotice" class="rta-section cb-hidden"><a href="/?rta_terms_accepted=true">Accept</a></div>
+                <script>const conf = { rtaEnabled: true, ageRequired: true, ageVerified: true };</script>
+                <a href="/videos/1740925/sample-video/">Sample Video</a>
+            </body>
+            </html>
+            """;
+        using var okClient = new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(signedInHomeHtml, Encoding.UTF8, "text/html")
+        }));
+
+        var doc = await RequestExecutor.FetchDocumentAsync(
+            okClient,
+            new Uri("https://www.boyfriend.tv/"),
+            AccessOperation.SessionProbe,
+            CancellationToken.None,
+            hasRealContent: body => AccessClassifier.HasSessionProbeContent("boyfriend.tv", body));
+        Assert.Equal(200, doc.StatusCode);
+
+        // 2. Unverified age-wall page fails with AgeVerificationRequired WITHOUT 20-minute host-gate lockout
+        const string gatedHomeHtml = """
+            <html>
+            <head><title>BoyFriendTV</title></head>
+            <body>
+                <div id="rtaNotice" class="rta-section cb-show"></div>
+                <div id="ageNotice" class="cb-show"><button id="ageVerifyButton">Verify</button></div>
+                <script>const conf = { ageRequired: true, ageVerified: false }; window.location = "https://api.ageverif.com/v1/oauth2/checker";</script>
+            </body>
+            </html>
+            """;
+        using var gatedClient = new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(gatedHomeHtml, Encoding.UTF8, "text/html")
+        }));
+
+        var ex = await Assert.ThrowsAsync<SiteAccessException>(() => RequestExecutor.FetchDocumentAsync(
+            gatedClient,
+            new Uri("https://www.boyfriend.tv/videos/1/test/"),
+            AccessOperation.SessionProbe,
+            CancellationToken.None,
+            hasRealContent: body => AccessClassifier.HasSessionProbeContent("boyfriend.tv", body)));
+        Assert.Equal(AccessKind.AgeVerificationRequired, ex.Failure.Kind);
+        Assert.False(await KariDownloadsBridge.IsHostGateBlockedAsync("boyfriend.tv", now, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task BatchQueue_WakeWaitingSiteAsync_WakesNonRateLimitedItemsImmediately()
+    {
+        var store = new InMemoryExtensionStore();
+        var downloaderService = new MixedSiteDownloaderService();
+        var scopeFactory = new FakeScopeFactory(downloaderService);
+        var queueService = new BatchDownloadQueueService();
+        queueService.AttachStore(store);
+
+        downloaderService.OnDownload = (_, _) =>
+        {
+            var ex = new InvalidOperationException("Age confirmation required");
+            ex.Data["KariBarrier"] = "AgeConfirmationRequired";
+            ex.Data["KariAccessCode"] = "AGE_CONFIRMATION_REQUIRED";
+            ex.Data["KariSiteKey"] = "boyfriend.tv";
+            ex.Data["KariHost"] = "boyfriend.tv";
+            throw ex;
+        };
+
+        await queueService.EnqueueAsync(new BatchQueueApiRequest
+        {
+            Items = [new BatchQueueItemInput { Url = "https://www.boyfriendtv.com/videos/1/a/", DownloaderId = "bf", Label = "BF 1", Entity = "Video" }],
+            AutoStart = true
+        }, downloaderService, scopeFactory: null, jobService: null);
+
+        await queueService.RunQueueProcessorLoopAsync(scopeFactory, null, CancellationToken.None);
+
+        var waiting = await queueService.GetStateAsync();
+        Assert.Equal("WaitingForAccess", waiting.Items[0].Stage);
+
+        var woken = await queueService.WakeWaitingSiteAsync("boyfriend.tv");
+        Assert.Equal(1, woken);
+
+        var afterWake = await queueService.GetStateAsync();
+        Assert.Equal("Pending", afterWake.Items[0].Stage);
+        Assert.Null(afterWake.Items[0].AccessCode);
+        Assert.Null(afterWake.Items[0].RetryAt);
+    }
+
     #endregion
 
     #region Helpers

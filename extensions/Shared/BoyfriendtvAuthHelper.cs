@@ -55,19 +55,85 @@ internal sealed class BoyfriendtvAuthHelper
         string extensionName,
         CancellationToken ct)
     {
-        targetUrl = CanonicalizePageUrl(targetUrl);
-        var origin = GetOrigin(targetUrl);
+        var (_, headers) = await ResolvePageTargetAndHeadersAsync(
+            client,
+            targetUrl,
+            services,
+            configuration,
+            extensionId,
+            extensionName,
+            ct);
+        return headers;
+    }
+
+    /// <summary>
+    /// Resolves both the effective page URL to request and its session headers.
+    /// Prefers <c>www.boyfriend.tv</c> (which avoids the Cloudflare challenge on legacy
+    /// <c>boyfriendtv.com</c>) whenever cookies exist for <c>boyfriend.tv</c> or no vault cookies
+    /// exist for <c>boyfriendtv.com</c>. When the session vault only holds cookies scoped to
+    /// <c>boyfriendtv.com</c>, preserves/uses <c>www.boyfriendtv.com</c> so RFC 6265 exact-host
+    /// cookie selection can actually attach them instead of sending a cookieless request.
+    /// </summary>
+    public async Task<(string TargetUrl, Dictionary<string, string> Headers)> ResolvePageTargetAndHeadersAsync(
+        HttpClient client,
+        string targetUrl,
+        IServiceProvider? services,
+        IConfiguration? configuration,
+        string extensionId,
+        string extensionName,
+        CancellationToken ct)
+    {
+        var canonicalUrl = CanonicalizePageUrl(targetUrl);
+        var effectiveUrl = canonicalUrl;
+        var origin = GetOrigin(effectiveUrl);
+
+        var (resolvedUrl, cookie, userAgent) = await ResolveSessionWithTargetAsync(
+            client,
+            targetUrl,
+            canonicalUrl,
+            origin,
+            services,
+            configuration,
+            extensionId,
+            extensionName,
+            ct);
+
+        effectiveUrl = resolvedUrl;
+        origin = GetOrigin(effectiveUrl);
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["Referer"] = origin + "/"
         };
 
-        var (cookie, userAgent) = await ResolveSessionAsync(client, targetUrl, origin, services, configuration, extensionId, extensionName, ct);
         if (!string.IsNullOrWhiteSpace(cookie))
             headers["Cookie"] = cookie;
         if (!string.IsNullOrWhiteSpace(userAgent))
             headers["User-Agent"] = userAgent;
-        return headers;
+
+        return (effectiveUrl, headers);
+    }
+
+    public static string? BuildLegacyAliasUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return null;
+
+        var host = uri.Host;
+        if (host.Equals("boyfriendtv.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("www.boyfriendtv.com", StringComparison.OrdinalIgnoreCase))
+        {
+            var builder = new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 };
+            return builder.Uri.AbsoluteUri;
+        }
+
+        if (host.Equals("boyfriend.tv", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("www.boyfriend.tv", StringComparison.OrdinalIgnoreCase))
+        {
+            var builder = new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Host = "www.boyfriendtv.com", Port = -1 };
+            return builder.Uri.AbsoluteUri;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -116,9 +182,11 @@ internal sealed class BoyfriendtvAuthHelper
         string extensionId,
         string extensionName,
         string defaultUserAgent,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool canonicalizeUrl = true)
     {
-        url = CanonicalizePageUrl(url);
+        if (canonicalizeUrl)
+            url = CanonicalizePageUrl(url);
         const string hostKey = "boyfriend.tv";
         var minIntervalMs = (long)Math.Max(0, SiteRequestInterval.TotalMilliseconds);
 
@@ -151,6 +219,7 @@ internal sealed class BoyfriendtvAuthHelper
 
         DateTimeOffset? blockedUntilToRelease = null;
         string? blockReasonToRelease = null;
+        var isRateLimitToRelease = false;
         try
         {
             if (acquire.WaitMs > 0)
@@ -182,6 +251,7 @@ internal sealed class BoyfriendtvAuthHelper
                 {
                     blockedUntilToRelease = failure.RetryAt ?? SiteRequestGate.Clock() + SiteRequestGate.DefaultBlock;
                     blockReasonToRelease = ex.Message;
+                    isRateLimitToRelease = failure.Kind == AccessKind.RateLimited;
                 }
                 throw;
             }
@@ -199,7 +269,8 @@ internal sealed class BoyfriendtvAuthHelper
                 SiteRequestGate.Clock(),
                 blockedUntilToRelease,
                 blockReasonToRelease,
-                CancellationToken.None);
+                CancellationToken.None,
+                isRateLimitToRelease);
         }
     }
 
@@ -220,8 +291,10 @@ internal sealed class BoyfriendtvAuthHelper
 
         if (IsCloudflareChallenge(statusCode, html) || IsCloudflareMitigated(response))
         {
-            var msg = $"BoyfriendTV returned a Cloudflare challenge for {url} (HTTP {(int)statusCode}). " +
-                "Open boyfriend.tv in your browser, pass the check, and share the site session in Cove Downloader Helper.";
+            var domainHint = host.EndsWith("boyfriendtv.com", StringComparison.OrdinalIgnoreCase)
+                ? " Your saved cookies are scoped to boyfriendtv.com (which is behind Cloudflare); open https://www.boyfriend.tv in your browser, sign in with your age-verified account, and import cookies from boyfriend.tv instead."
+                : " Open https://www.boyfriend.tv in your browser, pass the check, and share the site session in Cove.";
+            var msg = $"BoyfriendTV returned a Cloudflare challenge for {url} (HTTP {(int)statusCode}).{domainHint}";
             await KariDownloadsBridge.ReportBarrierAsync(url, SiteBarrierKind.ChallengeRequired, msg, null, ct);
             throw AccessWire.ToCompatibleException(new AccessFailure(siteKey, host, AccessKind.ChallengeRequired, "BROWSER_CHALLENGE", null, (int)statusCode), msg);
         }
@@ -340,6 +413,32 @@ internal sealed class BoyfriendtvAuthHelper
                 && html.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase));
     }
 
+    public static bool HasHomepageOrListingContent(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html))
+            return false;
+
+        if (HasVideoContent(html))
+            return true;
+
+        if (IsCloudflareChallenge(HttpStatusCode.OK, html)
+            || IsIdentityAgeVerificationWall(html)
+            || HasActiveConsentOverlay(html))
+        {
+            return false;
+        }
+
+        // An authenticated/unblocked boyfriend.tv homepage or listing contains video links without an active overlay.
+        return html.Contains("/videos/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasActiveConsentOverlay(string html)
+        => html.Contains("cb-rta-locked", StringComparison.OrdinalIgnoreCase)
+        || html.Contains("id=\"ageNotice\" class=\"cb-show\"", StringComparison.OrdinalIgnoreCase)
+        || html.Contains("id='ageNotice' class='cb-show'", StringComparison.OrdinalIgnoreCase)
+        || html.Contains("rta-section cb-show", StringComparison.OrdinalIgnoreCase)
+        || Regex.IsMatch(html, @"ageRequired\s*:\s*true[\s\S]{0,120}ageVerified\s*:\s*false", RegexOptions.IgnoreCase);
+
     public static bool IsIdentityAgeVerificationWall(string html)
     {
         if (string.IsNullOrWhiteSpace(html) || HasVideoContent(html))
@@ -347,7 +446,10 @@ internal sealed class BoyfriendtvAuthHelper
 
         return html.Contains("Age verification required", StringComparison.OrdinalIgnoreCase)
             || html.Contains("/age-verification", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase);
+            || html.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("api.ageverif.com", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("/api/age-verify/oauth2-callback", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("id=\"ageVerifyButton\"", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsConsentOrLoginWall(string html)
@@ -365,9 +467,10 @@ internal sealed class BoyfriendtvAuthHelper
     public static bool IsAgeVerificationOrLoginWall(string html)
         => IsIdentityAgeVerificationWall(html) || IsConsentOrLoginWall(html);
 
-    private async Task<(string? CookieHeader, string? UserAgent)> ResolveSessionAsync(
+    private async Task<(string TargetUrl, string? CookieHeader, string? UserAgent)> ResolveSessionWithTargetAsync(
         HttpClient client,
-        string targetUrl,
+        string originalUrl,
+        string canonicalUrl,
         string origin,
         IServiceProvider? services,
         IConfiguration? configuration,
@@ -378,32 +481,49 @@ internal sealed class BoyfriendtvAuthHelper
         // 1. Explicit cookie setting in extension configuration takes precedence if set
         var configuredCookie = GetConfiguredCookie(configuration, extensionId, extensionName);
         if (!string.IsNullOrWhiteSpace(configuredCookie))
-            return (configuredCookie, null);
+            return (canonicalUrl, configuredCookie, null);
 
         // 2. Pushed browser session via Cove Downloader Helper / Session Vault (exact-URI scoped)
-        if (Uri.TryCreate(targetUrl, UriKind.Absolute, out var targetUri))
+        string? fallbackUserAgent = null;
+        if (Uri.TryCreate(canonicalUrl, UriKind.Absolute, out var canonicalUri))
         {
-            var exactSession = await KariDownloadsBridge.GetSessionHeadersForUriAsync(targetUri, AccessOperation.Page, ct);
-            if (exactSession != null)
-                return (exactSession.CookieHeader, exactSession.UserAgent);
+            var canonicalSession = await KariDownloadsBridge.GetSessionHeadersForUriAsync(canonicalUri, AccessOperation.Page, ct);
+            if (!string.IsNullOrWhiteSpace(canonicalSession?.CookieHeader))
+                return (canonicalUrl, canonicalSession!.CookieHeader, canonicalSession.UserAgent);
+            if (!string.IsNullOrWhiteSpace(canonicalSession?.UserAgent))
+                fallbackUserAgent = canonicalSession!.UserAgent;
+        }
+
+        // 2b. If no cookies matched www.boyfriend.tv, check whether the session vault holds cookies
+        //     scoped to the legacy boyfriendtv.com domain (respecting RFC 6265 exact-host isolation).
+        var legacyAliasUrl = BuildLegacyAliasUrl(originalUrl);
+        if (!string.IsNullOrWhiteSpace(legacyAliasUrl)
+            && !string.Equals(legacyAliasUrl, canonicalUrl, StringComparison.OrdinalIgnoreCase)
+            && Uri.TryCreate(legacyAliasUrl, UriKind.Absolute, out var legacyUri))
+        {
+            var legacySession = await KariDownloadsBridge.GetSessionHeadersForUriAsync(legacyUri, AccessOperation.Page, ct);
+            if (!string.IsNullOrWhiteSpace(legacySession?.CookieHeader))
+                return (legacyAliasUrl, legacySession!.CookieHeader, legacySession.UserAgent ?? fallbackUserAgent);
+            if (string.IsNullOrWhiteSpace(fallbackUserAgent) && !string.IsNullOrWhiteSpace(legacySession?.UserAgent))
+                fallbackUserAgent = legacySession!.UserAgent;
         }
 
         // 3. Live Cove Downloader Credentials (Downloads page > site login entry)
-        var login = FindSiteLogin(services?.GetService<IDownloaderSiteLoginProvider>(), targetUrl);
+        var login = FindSiteLogin(services?.GetService<IDownloaderSiteLoginProvider>(), canonicalUrl);
         if (login == null)
-            return (null, null);
+            return (canonicalUrl, null, fallbackUserAgent);
 
         // A browser Cookie header pasted into the Password field is used as-is. This is the
         // reliable path: BoyfriendTV's /login/ page sits behind a Cloudflare bot challenge.
         if (TryParseCookieHeader(login.Password, out var pastedCookie))
-            return (pastedCookie, null);
+            return (canonicalUrl, pastedCookie, fallbackUserAgent);
 
         if (string.IsNullOrWhiteSpace(login.Password))
-            return (null, null);
+            return (canonicalUrl, null, fallbackUserAgent);
 
         var credKey = $"{origin}|{login.Username}|{login.SavedAt?.Ticks ?? 0}|{login.Password.GetHashCode()}";
         if (_sessions.TryGetValue(credKey, out var cached) && cached.Expiry > DateTime.UtcNow)
-            return (cached.CookieHeader, null);
+            return (canonicalUrl, cached.CookieHeader, fallbackUserAgent);
 
         if (_failedCredentials.TryGetValue(credKey, out var failure) && failure.RetryAfter > DateTime.UtcNow)
             throw new InvalidOperationException(failure.Message);
@@ -412,7 +532,7 @@ internal sealed class BoyfriendtvAuthHelper
         try
         {
             if (_sessions.TryGetValue(credKey, out cached) && cached.Expiry > DateTime.UtcNow)
-                return (cached.CookieHeader, null);
+                return (canonicalUrl, cached.CookieHeader, fallbackUserAgent);
 
             if (_failedCredentials.TryGetValue(credKey, out failure) && failure.RetryAfter > DateTime.UtcNow)
                 throw new InvalidOperationException(failure.Message);
@@ -420,7 +540,7 @@ internal sealed class BoyfriendtvAuthHelper
             var sessionCookie = await PerformLoginAsync(client, origin, login, ct);
             _sessions[credKey] = new CachedSession(sessionCookie, DateTime.UtcNow.AddMinutes(30));
             _failedCredentials.TryRemove(credKey, out _);
-            return (sessionCookie, null);
+            return (canonicalUrl, sessionCookie, fallbackUserAgent);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

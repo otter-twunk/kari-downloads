@@ -1073,6 +1073,11 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             var (ok, error, session) = await _sessionVault.PushAsync(request, ct);
             if (!ok)
                 return Results.BadRequest(new { error });
+            if (session != null)
+            {
+                await _queueService.WakeWaitingSiteAsync(session.SiteKey, ct);
+                await _queueService.RepairQueue.WakeSiteAsync(session.SiteKey, DateTimeOffset.UtcNow, ct);
+            }
             return Results.Ok(session);
         })
         .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
@@ -1163,6 +1168,12 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (!ok)
                 return Results.BadRequest(new { code = code ?? "INVALID_SESSION", error });
 
+            if (status != null)
+            {
+                await _queueService.WakeWaitingSiteAsync(status.SiteKey, ct);
+                await _queueService.RepairQueue.WakeSiteAsync(status.SiteKey, DateTimeOffset.UtcNow, ct);
+            }
+
             return Results.Ok(status);
         })
         .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
@@ -1206,6 +1217,15 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (!ok)
                 return Results.BadRequest(new { code = code ?? "IMPORT_FAILED", error });
 
+            if (result != null)
+            {
+                foreach (var importedSession in result.Imported)
+                {
+                    await _queueService.WakeWaitingSiteAsync(importedSession.SiteKey, ct);
+                    await _queueService.RepairQueue.WakeSiteAsync(importedSession.SiteKey, DateTimeOffset.UtcNow, ct);
+                }
+            }
+
             return Results.Ok(result);
         })
         .RequireCovePermission(AccessApiPolicy.SessionMutationPermission)
@@ -1220,13 +1240,18 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
             if (policy == null)
                 return Results.BadRequest(new { code = "UNSUPPORTED_SITE" });
 
-            var probeHost = policy.PageHosts.FirstOrDefault() ?? policy.SiteKey;
-            var probeUri = new Uri($"https://{probeHost}/");
+            var probeUri = await _sessionVault.ResolveProbeUriAsync(policy, ct);
             try
             {
                 using var probeClient = UrlPolicy.CreateSafeHttpClientCore();
-                await RequestExecutor.FetchDocumentAsync(probeClient, probeUri, AccessOperation.SessionProbe, ct);
+                await RequestExecutor.FetchDocumentAsync(
+                    probeClient,
+                    probeUri,
+                    AccessOperation.SessionProbe,
+                    ct,
+                    hasRealContent: body => AccessClassifier.HasSessionProbeContent(policy.SiteKey, body));
                 await _sessionVault.MarkValidationResultAsync(policy.SiteKey, validated: true, ct: ct);
+                await _queueService.WakeWaitingSiteAsync(policy.SiteKey, ct);
                 await _queueService.RepairQueue.WakeSiteAsync(policy.SiteKey, DateTimeOffset.UtcNow, ct);
             }
             catch (Exception ex) when (AccessWire.TryRead(ex, out var failure))
@@ -1237,14 +1262,19 @@ public sealed partial class BatchDownloaderExtension : CoveExtensionBase, IUIExt
                     AccessKind.ChallengeRequired => "CHALLENGE_REQUIRED",
                     AccessKind.LoginRequired => "LOGIN_REQUIRED",
                     AccessKind.AgeConfirmationRequired => "AGE_CONFIRMATION_REQUIRED",
+                    AccessKind.AgeVerificationRequired => "AGE_VERIFICATION_REQUIRED",
                     _ => "READY"
                 };
+                var message = failure.Kind == AccessKind.ChallengeRequired
+                    && probeUri.IdnHost.EndsWith("boyfriendtv.com", StringComparison.OrdinalIgnoreCase)
+                    ? "BOYFRIENDTV_COM_CHALLENGE: Cookies are scoped to boyfriendtv.com (behind Cloudflare); sign in on https://www.boyfriend.tv and import cookies from boyfriend.tv instead."
+                    : failure.Code;
                 await _sessionVault.MarkValidationResultAsync(
                     policy.SiteKey,
                     validated: false,
                     barrierState: state,
-                    barrierMessage: failure.Code,
-                    retryAt: failure.RetryAt,
+                    barrierMessage: message,
+                    retryAt: failure.Kind == AccessKind.RateLimited ? failure.RetryAt : null,
                     ct: ct);
             }
             catch

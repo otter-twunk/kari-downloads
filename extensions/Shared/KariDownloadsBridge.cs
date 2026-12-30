@@ -464,7 +464,8 @@ internal static class KariDownloadsBridge
         DateTimeOffset now,
         DateTimeOffset? blockedUntil,
         string? blockReason,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool isRateLimit = false)
     {
         await InvokeAsync("gate.release", new
         {
@@ -473,7 +474,8 @@ internal static class KariDownloadsBridge
             minIntervalMs,
             nowUtc = now,
             blockedUntil,
-            blockReason
+            blockReason,
+            isRateLimit
         }, ct);
     }
 
@@ -577,6 +579,7 @@ internal sealed class KariDownloadsBridgeHub
         public DateTimeOffset NextAllowed = DateTimeOffset.MinValue;
         public DateTimeOffset BlockedUntil = DateTimeOffset.MinValue;
         public string? BlockReason;
+        public bool IsRateLimit;
         public string? ActiveLeaseId;
         public DateTimeOffset LeaseAcquiredAt = DateTimeOffset.MinValue;
         public DateTimeOffset LeaseExpiresAt = DateTimeOffset.MinValue;
@@ -730,8 +733,22 @@ internal sealed class KariDownloadsBridgeHub
                 var siteKey = doc.RootElement.TryGetProperty("siteKey", out var sk) ? sk.GetString() : null;
                 if (!string.IsNullOrWhiteSpace(siteKey))
                 {
-                    _siteRevisions.AddOrUpdate(siteKey, 1L, (_, prev) => prev + 1);
+                    var normalizedSiteKey = KariDownloadsBridge.NormalizeSiteKey(siteKey) ?? siteKey;
+                    _siteRevisions.AddOrUpdate(normalizedSiteKey, 1L, (_, prev) => prev + 1);
                     _htmlCache.Clear();
+
+                    // Clear any non-rate-limit host gate blocks (e.g. stale challenge/age-gate/login blocks)
+                    // when a fresh session is pushed, while preserving active server 429 rate-limit deadlines.
+                    foreach (var kv in _gates)
+                    {
+                        var gateSiteKey = KariDownloadsBridge.NormalizeSiteKey(kv.Key);
+                        if (string.Equals(gateSiteKey, normalizedSiteKey, StringComparison.OrdinalIgnoreCase)
+                            && !kv.Value.IsRateLimit)
+                        {
+                            kv.Value.BlockedUntil = DateTimeOffset.MinValue;
+                            kv.Value.BlockReason = null;
+                        }
+                    }
                 }
                 return null;
             }
@@ -882,6 +899,11 @@ internal sealed class KariDownloadsBridgeHub
                 {
                     state.BlockedUntil = req.BlockedUntil.Value;
                     state.BlockReason = req.BlockReason;
+                    state.IsRateLimit = req.IsRateLimit;
+                }
+                else if (req.IsRateLimit && req.BlockedUntil.HasValue && req.BlockedUntil.Value > now)
+                {
+                    state.IsRateLimit = true;
                 }
 
                 var next = now + TimeSpan.FromMilliseconds(Math.Max(0, req.MinIntervalMs));
@@ -956,7 +978,7 @@ internal sealed class KariDownloadsBridgeHub
     private sealed record HtmlGetRequest(string Key, DateTimeOffset NowUtc);
     private sealed record HtmlPutRequest(string Key, string Html, DateTimeOffset NowUtc);
     private sealed record GateAcquireRequest(string Host, long MinIntervalMs, DateTimeOffset NowUtc);
-    private sealed record GateReleaseRequest(string Host, string? LeaseId, long MinIntervalMs, DateTimeOffset NowUtc, DateTimeOffset? BlockedUntil, string? BlockReason);
+    private sealed record GateReleaseRequest(string Host, string? LeaseId, long MinIntervalMs, DateTimeOffset NowUtc, DateTimeOffset? BlockedUntil, string? BlockReason, bool IsRateLimit = false);
     private sealed record GateBlockedRequest(string Host, DateTimeOffset NowUtc);
     private sealed record SessionHeadersRequest(string? OwnerScope, string TargetUrl, string? Operation);
     private sealed record SessionNetscapeRequest(string SiteKey, string[]? ApprovedDomains);

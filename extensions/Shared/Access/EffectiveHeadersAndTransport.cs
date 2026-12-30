@@ -436,10 +436,47 @@ internal static class AccessClassifier
         return status == 200 && body.Contains("sucuri_cloudproxy_js", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool HasSessionProbeContent(string siteKey, string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return false;
+
+        if (DefaultHasRealContent(body))
+            return true;
+
+        if (siteKey.Equals("boyfriend.tv", StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsCloudflareChallengeHtml(200, body)
+                || IsIdentityAgeVerificationWall(body)
+                || HasActiveBoyfriendtvConsentOverlay(body))
+            {
+                return false;
+            }
+
+            // Authenticated boyfriend.tv homepages render video links without an active age/RTA overlay.
+            return body.Contains("/videos/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
+
+    private static bool HasActiveBoyfriendtvConsentOverlay(string body)
+        => body.Contains("cb-rta-locked", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("id=\"ageNotice\" class=\"cb-show\"", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("id='ageNotice' class='cb-show'", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("rta-section cb-show", StringComparison.OrdinalIgnoreCase)
+        || System.Text.RegularExpressions.Regex.IsMatch(
+            body,
+            @"ageRequired\s*:\s*true[\s\S]{0,120}ageVerified\s*:\s*false",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
     private static bool IsIdentityAgeVerificationWall(string body)
         => body.Contains("Age verification required", StringComparison.OrdinalIgnoreCase)
         || body.Contains("/age-verification", StringComparison.OrdinalIgnoreCase)
-        || body.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase);
+        || body.Contains("age-verification-modal", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("api.ageverif.com", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("/api/age-verify/oauth2-callback", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("id=\"ageVerifyButton\"", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsConsentWall(string body)
         => body.Contains("cb-rta-locked", StringComparison.OrdinalIgnoreCase)
@@ -552,6 +589,7 @@ internal static class RequestExecutor
 
                 DateTimeOffset? blockedUntilToRelease = null;
                 string? blockReasonToRelease = null;
+                var isRateLimitToRelease = false;
                 try
                 {
                     if (acquire.WaitMs > 0)
@@ -637,18 +675,24 @@ internal static class RequestExecutor
                                 goto retryTransient;
                             }
 
-                            if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired or AccessKind.LoginRequired or AccessKind.AgeConfirmationRequired)
+                            if (failure.Kind is AccessKind.RateLimited or AccessKind.ChallengeRequired)
                             {
                                 blockedUntilToRelease = failure.RetryAt ?? SiteRequestGate.Clock() + AccessClassifier.DefaultRateLimitWindow;
                                 blockReasonToRelease = AccessWire.FormatUserMessage(failure);
-                                var legacyKind = failure.Kind switch
-                                {
-                                    AccessKind.RateLimited => SiteBarrierKind.RateLimited,
-                                    AccessKind.ChallengeRequired => SiteBarrierKind.ChallengeRequired,
-                                    AccessKind.LoginRequired => SiteBarrierKind.LoginRequired,
-                                    _ => SiteBarrierKind.AgeConfirmationRequired
-                                };
+                                isRateLimitToRelease = failure.Kind == AccessKind.RateLimited;
+                                var legacyKind = failure.Kind == AccessKind.RateLimited
+                                    ? SiteBarrierKind.RateLimited
+                                    : SiteBarrierKind.ChallengeRequired;
                                 await KariDownloadsBridge.ReportBarrierAsync(currentUri.AbsoluteUri, legacyKind, blockReasonToRelease, blockedUntilToRelease, ct);
+                            }
+                            else if (failure.Kind is AccessKind.LoginRequired or AccessKind.AgeConfirmationRequired or AccessKind.AgeVerificationRequired)
+                            {
+                                // User-action barriers do not impose a 20-minute host-gate rate-limit lockout;
+                                // once the user pushes/imports a fresh session, retries should run immediately.
+                                var legacyKind = failure.Kind == AccessKind.LoginRequired
+                                    ? SiteBarrierKind.LoginRequired
+                                    : SiteBarrierKind.AgeConfirmationRequired;
+                                await KariDownloadsBridge.ReportBarrierAsync(currentUri.AbsoluteUri, legacyKind, AccessWire.FormatUserMessage(failure), null, ct);
                             }
 
                             throw AccessWire.ToCompatibleException(failure);
@@ -669,7 +713,8 @@ internal static class RequestExecutor
                         SiteRequestGate.Clock(),
                         blockedUntilToRelease,
                         blockReasonToRelease,
-                        CancellationToken.None);
+                        CancellationToken.None,
+                        isRateLimitToRelease);
                 }
             }
 

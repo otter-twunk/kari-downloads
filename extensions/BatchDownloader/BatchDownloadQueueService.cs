@@ -972,6 +972,56 @@ public sealed class BatchDownloadQueueService
         }
     }
 
+    public async Task<int> WakeWaitingSiteAsync(string siteKey, CancellationToken ct = default)
+    {
+        var normalized = KariDownloadsBridge.NormalizeSiteKey(siteKey);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return 0;
+
+        var now = DateTimeOffset.UtcNow;
+        if (_sessionVault != null)
+        {
+            var barrier = await _sessionVault.TryGetActiveBarrierAsync(normalized, now, ct);
+            if (barrier.HasValue && string.Equals(barrier.Value.Code, "RATE_LIMITED", StringComparison.OrdinalIgnoreCase))
+                return 0;
+        }
+
+        var woken = 0;
+        await _stateLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            await EnsureHydratedUnlockedAsync();
+            for (var i = 0; i < _items.Count; i++)
+            {
+                var item = _items[i];
+                if (item.Status != "Pending" || item.Stage != "WaitingForAccess")
+                    continue;
+                if (!string.Equals(TryGetHostKey(item.Url), normalized, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                _items[i] = item with
+                {
+                    Stage = "Pending",
+                    AccessCode = null,
+                    ErrorCode = null,
+                    RetryAt = null,
+                    StatusMessage = "Session updated — ready to retry",
+                    UpdatedAt = now
+                };
+                woken++;
+            }
+
+            if (woken > 0)
+                await PersistUnlockedAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+
+        return woken;
+    }
+
     public async Task<BatchDownloadQueueStateDto> ResumeAsync(
         IExtensionServiceScopeFactory? scopeFactory = null,
         IJobService? jobService = null,
@@ -2049,6 +2099,7 @@ public sealed class BatchDownloadQueueService
                             }
                             else if (isBarrier)
                             {
+                                var barrierAt = DateTimeOffset.UtcNow;
                                 var blockedHost = TryGetHostKey(_items[idx].Url);
                                 var retryAt = accessFailure?.RetryAt;
                                 var accessCode = accessFailure?.Code ?? "BARRIER";
@@ -2065,6 +2116,7 @@ public sealed class BatchDownloadQueueService
                                     BytesTotal = null,
                                     EtaSeconds = null,
                                     StatusMessage = $"Waiting ({accessCode}) — {ex.Message}",
+                                    UpdatedAt = barrierAt,
                                 };
 
                                 // Mark any other queued items on the exact same blocked host as WaitingForAccess
@@ -2083,7 +2135,8 @@ public sealed class BatchDownloadQueueService
                                                 AccessCode = accessCode,
                                                 ErrorCode = errorCode,
                                                 RetryAt = retryAt,
-                                                StatusMessage = $"Waiting ({accessCode})"
+                                                StatusMessage = $"Waiting ({accessCode})",
+                                                UpdatedAt = barrierAt,
                                             };
                                         }
                                     }

@@ -80,7 +80,8 @@ internal static class SitePolicyRegistry
             },
             ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
             {
-                "PHPSESSID", "age_verified", "rta_terms_accepted", "remember_me", "kt_member", "kt_ips", "kt_tcookie"
+                "PHPSESSID", "SESS", "uLogged", "_csrf_token", "cookies_accepted",
+                "age_verified", "rta_terms_accepted", "remember_me", "kt_member", "kt_ips", "kt_tcookie"
             },
             CookiePrefixes: ["kt_"],
             PageInterval: TimeSpan.FromSeconds(2.5),

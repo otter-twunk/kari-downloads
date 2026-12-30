@@ -977,6 +977,114 @@ public sealed class BoyfriendtvDownloaderTests : IDisposable
         Assert.Equal([.. seg0, .. seg1], actual);
     }
 
+    [Fact]
+    public async Task DownloadAsync_UsesLegacyDomainCookies_WhenVaultOnlyHasBoyfriendtvComCookies()
+    {
+        var exchange = new ExtensionServiceExchange();
+        var batchExt = new BatchDownloader.BatchDownloaderExtension();
+        ((IManifestAware)batchExt).ApplyManifest(new ExtensionManifestFile
+        {
+            Id = "karinauts.tools.batch-downloader",
+            Name = "Batch URL Downloader",
+            Version = "0.1.22"
+        });
+        var sp = new ServiceCollection()
+            .AddSingleton<IExtensionServiceExchange>(exchange)
+            .BuildServiceProvider();
+        await batchExt.InitializeAsync(sp);
+
+        var push = await batchExt.SessionVault.PushV2Async("desktop-owner", new BatchDownloader.PushSiteSessionV2Request
+        {
+            ProtocolVersion = 2,
+            SiteKey = "boyfriend.tv",
+            UserAgent = "Mozilla/5.0 BoyfriendTestUA",
+            Cookies =
+            [
+                new BatchDownloader.IncomingSiteCookieV2Dto { Name = "PHPSESSID", Value = "php123", Domain = ".boyfriendtv.com", HostOnly = false, Secure = true, HttpOnly = true },
+                new BatchDownloader.IncomingSiteCookieV2Dto { Name = "SESS", Value = "sess456", Domain = ".boyfriendtv.com", HostOnly = false, Secure = true, HttpOnly = true },
+                new BatchDownloader.IncomingSiteCookieV2Dto { Name = "uLogged", Value = "1", Domain = ".boyfriendtv.com", HostOnly = false, Secure = true }
+            ]
+        });
+        Assert.True(push.Ok, push.Error);
+        Assert.Contains("SESS", push.Status!.CookieNames);
+        Assert.Contains("uLogged", push.Status.CookieNames);
+        Assert.Contains(".boyfriendtv.com", push.Status.CookieDomains);
+
+        string? observedHost = null;
+        string? observedCookie = null;
+        using var harness = new FakeDownloaderHost()
+            .MapBytes(Stream1080Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        harness.MapResponse(SampleVideoPageUrl, req =>
+        {
+            observedHost = req.RequestUri!.Host;
+            observedCookie = req.Headers.TryGetValues("Cookie", out var vals) ? string.Join("; ", vals) : null;
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(RealisticPageHtml)
+            };
+        });
+
+        var extServices = new ServiceCollection()
+            .AddSingleton(harness.HttpClients)
+            .AddSingleton<IExtensionServiceExchange>(exchange)
+            .BuildServiceProvider();
+
+        var extension = new BoyfriendtvDownloaderExtension();
+        await extension.InitializeAsync(extServices);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                SampleVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv", "boyfriendtv.com", "cdn.boyfriendtv.com"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("www.boyfriendtv.com", observedHost);
+        Assert.NotNull(observedCookie);
+        Assert.Contains("SESS=sess456", observedCookie);
+        Assert.Contains("uLogged=1", observedCookie);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_AgeVerifOAuthWall_ReportsIdentityAgeVerificationRequired()
+    {
+        const string ageVerifHtml = """
+            <html>
+            <head><title>Gay Tube - Free Gay Porn Videos at BoyFriendTV</title></head>
+            <body>
+                <div id="ageNotice" class="cb-show">
+                    <button id="ageVerifyButton" onclick="startAgeVerification();">Verify age with AgeVerif</button>
+                </div>
+                <script>
+                    window.location = "https://api.ageverif.com/v1/oauth2/checker?redirect_uri=https%3A%2F%2Fwww.boyfriend.tv%2Fapi%2Fage-verify%2Foauth2-callback%2F";
+                </script>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(CanonicalVideoPageUrl, ageVerifHtml);
+
+        var extension = new BoyfriendtvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
+            new DownloaderRequest(
+                BoyfriendtvDownloaderExtension.PrimaryDownloaderId,
+                CanonicalVideoPageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["boyfriend.tv"])),
+            harness,
+            CancellationToken.None));
+
+        Assert.Equal("AgeVerificationRequired", ex.Data["KariBarrier"]?.ToString());
+        Assert.Equal("AGE_VERIFICATION_REQUIRED", ex.Data["KariAccessCode"]?.ToString());
+    }
+
     private sealed class StubLoginProvider(Cove.Plugins.DownloaderSiteLogin login) : Cove.Plugins.IDownloaderSiteLoginProvider
     {
         public Cove.Plugins.DownloaderSiteLogin? FindForUrl(string url) => login;
