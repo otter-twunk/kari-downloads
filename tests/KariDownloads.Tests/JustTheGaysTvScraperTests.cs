@@ -11,7 +11,11 @@ public sealed class JustTheGaysTvScraperTests
     [Theory]
     [InlineData("https://justthegays.tv/video/alphabottomx-gets-double-penetrated-by-gael-riok-pxeg5", true)]
     [InlineData("https://www.justthegays.tv/embed/alphabottomx-gets-double-penetrated-by-gael-riok-pxeg5", true)]
+    [InlineData("https://justthegays.tv/video/watch-later/alphabottomx-gets-double-penetrated-by-gael-riok-pxeg5", true)]
+    [InlineData("https://justthegays.tv/playlists/12627-102/watch/alphabottomx-gets-double-penetrated-by-gael-riok-pxeg5", true)]
     [InlineData("https://justthegays.tv/clip/9mxPTAL3qskf", true)]
+    [InlineData("https://justthegays.tv/video/watch-later", false)]
+    [InlineData("https://justthegays.tv/playlists/12627-102", false)]
     [InlineData("https://justthegays.tv/categories", false)]
     [InlineData("https://justthegays.com/video/15307-danny-senpai-and-trent-benz-fuck-outside/", false)]
     [InlineData("https://example.com/video/123", false)]
@@ -540,5 +544,157 @@ public sealed class JustTheGaysTvScraperTests
 
         Assert.NotNull(parsed);
         Assert.Null(parsed.Details);
+    }
+
+    [Fact]
+    public async Task ScrapeVideoAsync_StripsPassionateAndStreamBoilerplateDescriptions()
+    {
+        const string pageUrl = "https://justthegays.tv/video/sean-ford-and-arlo-caputo-u43w0";
+        const string html = """
+            <!doctype html>
+            <html>
+            <head>
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@type": "VideoObject",
+                  "name": "Sean Ford and Arlo Caputo",
+                  "description": "Stream Sean Ford and Arlo Caputo in the sexy new video \"Sean Ford and Arlo Caputo\". This video has plenty of passionate Anal, Bareback and Young & Twink action that will help you lose a load. Find it here on JustTheGays - justthegays.tv",
+                  "uploadDate": "2026-12-25T05:55:08.560Z"
+                }
+                </script>
+            </head>
+            <body></body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html);
+
+        var extension = new JustTheGaysTvScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var parsed = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                new VideoScrapeInput { Url = pageUrl },
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.NotNull(parsed);
+        Assert.Null(parsed.Details);
+    }
+
+    [Fact]
+    public async Task ScrapeVideoAsync_ScansAllInputUrlsAndCanonicalizesPlaylistWatchUrl()
+    {
+        const string playlistWatchUrl = "https://justthegays.tv/playlists/12627-102/watch/target-scene-abc12";
+        const string canonicalUrl = "https://justthegays.tv/video/target-scene-abc12";
+        const string html = """
+            <!doctype html>
+            <html>
+            <head>
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@type": "VideoObject",
+                  "name": "Target Scene",
+                  "uploadDate": "2026-12-25T00:00:00Z"
+                }
+                </script>
+            </head>
+            <body></body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(canonicalUrl, html);
+
+        var extension = new JustTheGaysTvScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var scraped = await extension.ScrapeVideoAsync(
+            new ScraperRequest<VideoScrapeInput>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                new VideoScrapeInput
+                {
+                    Urls = ["https://justthegays.com/video/12345-other/", playlistWatchUrl]
+                },
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.NotNull(scraped);
+        Assert.Equal("Target Scene", scraped.Title);
+        Assert.Equal([canonicalUrl], scraped.Urls);
+    }
+
+    [Fact]
+    public async Task SearchVideosAsync_MatchesSvelteMetadataBySlugWhenShortSuffixCollides()
+    {
+        const string searchUrl = "https://justthegays.tv/search?q=collision";
+        const string searchHtml = """
+            <!doctype html>
+            <html>
+            <head>
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@type": "SearchResultsPage",
+                  "mainEntity": {
+                    "@type": "ItemList",
+                    "itemListElement": [
+                      {
+                        "@type": "ListItem",
+                        "position": 1,
+                        "item": {
+                          "@type": "VideoObject",
+                          "name": "Collision Scene One",
+                          "url": "https://justthegays.tv/video/collision-scene-one-52",
+                          "uploadDate": "2026-07-14T22:05:33.851Z"
+                        }
+                      },
+                      {
+                        "@type": "ListItem",
+                        "position": 2,
+                        "item": {
+                          "@type": "VideoObject",
+                          "name": "Collision Scene Two",
+                          "url": "https://justthegays.tv/video/collision-scene-two-52",
+                          "uploadDate": "2026-07-15T22:05:33.851Z"
+                        }
+                      }
+                    ]
+                  }
+                }
+                </script>
+            </head>
+            <body>
+                <script>
+                    videos:[{id:"1",slug:"collision-scene-one-52",title:"Collision Scene One",jtg_title:"Collision Scene One",thumbnail:"2026/07/one.jpg",upload_date:"2026-07-14T22:05:33.851Z",category_names:["Anal"],performer_names:["Alpha One"]},{id:"2",slug:"collision-scene-two-52",title:"Collision Scene Two",jtg_title:"Collision Scene Two",thumbnail:"2026/07/two.jpg",upload_date:"2026-07-15T22:05:33.851Z",category_names:["Oral"],performer_names:["Beta Two"]}],currentPage:1
+                </script>
+            </body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(searchUrl, searchHtml);
+
+        var extension = new JustTheGaysTvScraperExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var results = await extension.SearchVideosAsync(
+            new ScraperRequest<string>(
+                JustTheGaysTvScraperExtension.VideoScraperId,
+                "collision",
+                new ScraperPermissions(["justthegays.tv"])),
+            CancellationToken.None);
+
+        Assert.Equal(2, results.Count);
+        var one = Assert.Single(results, r => r.Urls[0].EndsWith("collision-scene-one-52", StringComparison.Ordinal));
+        var two = Assert.Single(results, r => r.Urls[0].EndsWith("collision-scene-two-52", StringComparison.Ordinal));
+        Assert.Equal(["Alpha One"], one.PerformerNames);
+        Assert.Equal(["Anal"], one.TagNames);
+        Assert.Equal(["Beta Two"], two.PerformerNames);
+        Assert.Equal(["Oral"], two.TagNames);
     }
 }

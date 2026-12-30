@@ -1616,7 +1616,7 @@ public sealed class BatchDownloadQueueService
                     else
                     {
                         candidates = _items
-                            .Where(c => c.Status == "Pending" && !(c.Stage == "WaitingForAccess" && c.RetryAt.HasValue && c.RetryAt.Value > now))
+                            .Where(c => c.Status == "Pending" && (c.Stage != "WaitingForAccess" || (c.RetryAt.HasValue && c.RetryAt.Value <= now)))
                             .Select(c => (c.Id, TryGetHostKey(c.Url)))
                             .ToList();
                     }

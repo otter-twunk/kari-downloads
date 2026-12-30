@@ -6,14 +6,37 @@ using KariDownloads.Tests.Infrastructure;
 namespace KariDownloads.Tests;
 
 [Collection("SiteRequestGate")]
-public sealed class JustTheGaysTvDownloaderTests
+public sealed class JustTheGaysTvDownloaderTests : IDisposable
 {
+    private static readonly Type DownloaderGateType =
+        typeof(JustTheGaysTvDownloaderExtension).Assembly.GetType("KariDownloads.Shared.SiteRequestGate", throwOnError: true)!;
+
+    public JustTheGaysTvDownloaderTests()
+    {
+        ResetDownloaderGate();
+    }
+
+    public void Dispose()
+    {
+        ResetDownloaderGate();
+    }
+
+    private static void ResetDownloaderGate()
+    {
+        DownloaderGateType
+            .GetMethod("ResetForTests", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!
+            .Invoke(null, null);
+    }
     [Theory]
     [InlineData("https://justthegays.tv/video/alex-doe-fucks-sam-roe-pxeg5", true)]
     [InlineData("https://www.justthegays.tv/embed/alex-doe-fucks-sam-roe-pxeg5", true)]
+    [InlineData("https://justthegays.tv/video/watch-later/alex-doe-fucks-sam-roe-pxeg5", true)]
+    [InlineData("https://justthegays.tv/playlists/12627-102/watch/alex-doe-fucks-sam-roe-pxeg5", true)]
     [InlineData("https://justthegays.tv/clip/9mxPTAL3qskf", true)]
     [InlineData("https://justthegays.tv/p6916/clip/9mxPTAL3qskf", true)]
     [InlineData("https://cdn.gff.network/019e29e2/videos/2026/10/sample/index.m3u8", true)]
+    [InlineData("https://justthegays.tv/video/watch-later", false)]
+    [InlineData("https://justthegays.tv/playlists/12627-102", false)]
     [InlineData("https://justthegays.tv/categories", false)]
     [InlineData("https://justthegays.tv/performer/alex-doe-101", false)]
     [InlineData("https://justthegays.com/video/15307-alex-doe-and-sam-roe-fuck-outside/", false)]
@@ -375,6 +398,9 @@ public sealed class JustTheGaysTvDownloaderTests
 
         string? capturedPlaybackBody = null;
         string? capturedChunkHeader = null;
+        string? capturedSecFetchSite = null;
+        string? capturedSecFetchMode = null;
+        string? capturedSecFetchDest = null;
 
         using var harness = new FakeDownloaderHost()
             .MapHtml(LockdownPageUrl, BuildLockdownEraHtml("true"))
@@ -382,6 +408,9 @@ public sealed class JustTheGaysTvDownloaderTests
             {
                 Assert.Equal(HttpMethod.Post, req.Method);
                 capturedPlaybackBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                capturedSecFetchSite = req.Headers.TryGetValues("sec-fetch-site", out var sfs) ? sfs.FirstOrDefault() : null;
+                capturedSecFetchMode = req.Headers.TryGetValues("sec-fetch-mode", out var sfm) ? sfm.FirstOrDefault() : null;
+                capturedSecFetchDest = req.Headers.TryGetValues("sec-fetch-dest", out var sfd) ? sfd.FirstOrDefault() : null;
                 return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
                 {
                     Content = new StringContent(
@@ -419,10 +448,101 @@ public sealed class JustTheGaysTvDownloaderTests
         Assert.NotNull(capturedPlaybackBody);
         Assert.Contains("\"videoId\":\"1794994975140-fq1ouxg\"", capturedPlaybackBody);
         Assert.Contains("\"native\":true", capturedPlaybackBody);
+        Assert.Equal("same-origin", capturedSecFetchSite);
+        Assert.Equal("cors", capturedSecFetchMode);
+        Assert.Equal("empty", capturedSecFetchDest);
         Assert.Equal(chunkToken, capturedChunkHeader);
         Assert.Equal("Alex Doe fucks Sam Roe.mp4", result.OriginalFilename);
         Assert.True(File.Exists(Path.Combine(harness.TempDirectory, result.LocalPath)));
         Assert.Equal(["Alex Doe", "Sam Roe"], result.InlineVideoMetadata!.PerformerNames);
+    }
+
+    [Fact]
+    public async Task JustTheGaysTv_PlaybackApiFirewallBlock_PropagatesBarrierInsteadOfPlaybackRestricted()
+    {
+        const string playbackApiUrl = "https://justthegays.tv/api/video/playback";
+        try
+        {
+            ResetDownloaderGate();
+            using var harness = new FakeDownloaderHost()
+                .MapHtml(LockdownPageUrl, BuildLockdownEraHtml("true"))
+                .MapHtml(
+                    playbackApiUrl,
+                    "<html><body><div class=\"eyebrow\">Request blocked</div><p>Our security systems stopped this request... looks automated.</p></body></html>",
+                    System.Net.HttpStatusCode.Forbidden);
+
+            var extension = new JustTheGaysTvDownloaderExtension();
+            await extension.InitializeAsync(harness.Services);
+
+            var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => extension.DownloadAsync(
+                new DownloaderRequest(
+                    JustTheGaysTvDownloaderExtension.PrimaryDownloaderId,
+                    LockdownPageUrl,
+                    DownloaderEntity.Video,
+                    new DownloaderPermissions(["justthegays.tv", "cdn.gff.network"])),
+                harness,
+                CancellationToken.None));
+
+            Assert.Equal("ChallengeRequired", ex.Data["KariBarrier"]?.ToString());
+            Assert.DoesNotContain("playback lockdown", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            ResetDownloaderGate();
+        }
+    }
+
+    [Theory]
+    [InlineData("https://justthegays.tv/video/watch-later/oliver-marks-vxast-6", "https://justthegays.tv/video/oliver-marks-vxast-6")]
+    [InlineData("https://justthegays.tv/playlists/12627-102/watch/personal-trainer-0gj8a", "https://justthegays.tv/video/personal-trainer-0gj8a")]
+    public void NormalizeSupportedUrl_CanonicalizesWatchLaterAndPlaylistWatchUrls(string input, string expected)
+    {
+        Assert.Equal(expected, JustTheGaysTvDownloaderExtension.NormalizeSupportedUrl(input));
+    }
+
+    [Fact]
+    public async Task JustTheGaysTv_InlineMetadata_StripsRotatedSeoBoilerplate()
+    {
+        const string pageUrl = "https://justthegays.tv/video/sean-ford-and-arlo-caputo-u43w0";
+        const string mediaMp4Url = "https://cdn.gff.network/site/videos/sample.mp4";
+        const string html = """
+            <!doctype html>
+            <html>
+            <head>
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@type": "VideoObject",
+                  "name": "Sean Ford rails Arlo Caputo",
+                  "description": "Watch now 100% free Sean Ford and Arlo Caputo in the erotic new video \"Sean Ford rails Arlo Caputo\". This video has plenty of passionate Anal, Bareback and Young & Twink action that will help you lose a load. Find it here on JustTheGays - justthegays.tv",
+                  "contentUrl": "https://cdn.gff.network/site/videos/sample.mp4",
+                  "uploadDate": "2026-12-25T00:00:00Z"
+                }
+                </script>
+            </head>
+            <body></body>
+            </html>
+            """;
+
+        using var harness = new FakeDownloaderHost()
+            .MapHtml(pageUrl, html)
+            .MapBytes(mediaMp4Url, [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4");
+
+        var extension = new JustTheGaysTvDownloaderExtension();
+        await extension.InitializeAsync(harness.Services);
+
+        var result = await extension.DownloadAsync(
+            new DownloaderRequest(
+                JustTheGaysTvDownloaderExtension.PrimaryDownloaderId,
+                pageUrl,
+                DownloaderEntity.Video,
+                new DownloaderPermissions(["justthegays.tv", "cdn.gff.network"])),
+            harness,
+            CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.NotNull(result.InlineVideoMetadata);
+        Assert.Null(result.InlineVideoMetadata.Details);
     }
 
     [Fact]

@@ -95,6 +95,64 @@ internal static class SiteRequestGate
         }
     }
 
+    public static async Task<(HttpStatusCode StatusCode, string Body)> PostJsonAsync(
+        HttpClient client,
+        string url,
+        string jsonPayload,
+        TimeSpan minInterval,
+        CancellationToken ct,
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        var uri = new Uri(url);
+        var host = HostKey(uri);
+        var minIntervalMs = (long)Math.Max(0, minInterval.TotalMilliseconds);
+
+        var session = await KariDownloadsBridge.GetSessionHeadersForUriAsync(uri, AccessOperation.Page, ct);
+        var acquire = await KariDownloadsBridge.AcquireHostGateAsync(host, minIntervalMs, Clock(), ct);
+        if (!acquire.Allowed)
+            ThrowBlocked(host, acquire.BlockedUntil ?? Clock() + DefaultBlock, acquire.BlockReason);
+
+        DateTimeOffset? blockedUntil = null;
+        string? blockReason = null;
+
+        try
+        {
+            if (acquire.WaitMs > 0)
+                await Delay(TimeSpan.FromMilliseconds(acquire.WaitMs), ct);
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(jsonPayload, System.Text.Encoding.UTF8, "application/json")
+            };
+            EffectiveHeaders.Apply(request, headers, session, DownloaderUtilities.DefaultUserAgent);
+
+            using var response = await client.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+
+            if (IsBackOffResponse(response, body, out var reason, out var barrierKind))
+            {
+                var retryDelta = RetryAfter(response);
+                blockedUntil = Clock() + retryDelta;
+                blockReason = reason;
+                await KariDownloadsBridge.ReportBarrierAsync(url, barrierKind, reason, blockedUntil, ct);
+                ThrowBlocked(host, blockedUntil.Value, blockReason, barrierKind);
+            }
+
+            return (response.StatusCode, body);
+        }
+        finally
+        {
+            await KariDownloadsBridge.ReleaseHostGateAsync(
+                host,
+                acquire.LeaseId,
+                minIntervalMs,
+                Clock(),
+                blockedUntil,
+                blockReason,
+                CancellationToken.None);
+        }
+    }
+
     /// <summary>True while the host is blocked; lets callers skip optional requests.</summary>
     public static bool IsBlocked(string url)
     {

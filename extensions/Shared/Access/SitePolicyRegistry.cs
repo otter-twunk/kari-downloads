@@ -147,9 +147,11 @@ internal static class SitePolicyRegistry
             },
             ExactCookieNames: new HashSet<string>(StringComparer.Ordinal)
             {
+                "__Secure-better-auth.session_token", "better-auth.session_token",
+                "jtg-returning", "jtg-vid",
                 "PHPSESSID", "age_verified", "rta_terms_accepted", "kt_member", "kt_ips", "kt_tcookie"
             },
-            CookiePrefixes: ["kt_"],
+            CookiePrefixes: ["better-auth.", "__Secure-better-auth.", "jtg-", "kt_"],
             PageInterval: TimeSpan.FromSeconds(2.5),
             MediaConcurrency: 2),
 

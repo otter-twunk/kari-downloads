@@ -28,7 +28,11 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
     ];
 
     private static readonly Regex SceneOrClipPathRegex = new(
-        @"^/(?:p\d+/)?(?<kind>video|embed|clip)/(?<slug>[a-zA-Z0-9_-]+)/?$",
+        @"^/(?:(?:p\d+/)?(?<kind>video|embed|clip)/(?:watch-later/)?|playlists/[a-zA-Z0-9_-]+/(?<kind>watch)/)(?<slug>(?!watch-later/?$)[a-zA-Z0-9_-]+)/?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex CdnThumbBaseRegex = new(
+        @"https://cdn\.gff\.network/[a-z0-9-]+/thumbnails/",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex TvVideoSrcRegex = new(
@@ -247,7 +251,7 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
                 PerformerNames = pageInfo.PerformerNames,
                 TagNames = pageInfo.TagNames,
                 Urls = [canonicalSourceUrl]
-            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.just-the-gays-tv"), ct);
+            }), host, FfmpegLocator.Resolve(_configuration, "karinauts.downloaders.just-the-gays-tv"), ct, requestUrl: request.Url);
     }
 
     public static bool IsSupportedUrl(string? url)
@@ -546,7 +550,15 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         imageUrl ??= DownloaderUtilities.ExtractMetaContent(html, "og:image")
             ?? DownloaderUtilities.ExtractMetaContent(html, "twitter:image");
         if (!string.IsNullOrWhiteSpace(imageUrl) && !imageUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            imageUrl = $"https://static.jtg.network/thumbnails/{imageUrl.TrimStart('/')}";
+        {
+            var rel = imageUrl.TrimStart('/');
+            if (rel.StartsWith("thumbnails/", StringComparison.OrdinalIgnoreCase))
+                rel = rel["thumbnails/".Length..];
+            var cdnThumbMatch = CdnThumbBaseRegex.Match(html);
+            imageUrl = cdnThumbMatch.Success
+                ? $"{cdnThumbMatch.Value}{rel}"
+                : $"https://static.jtg.network/thumbnails/{rel}";
+        }
 
         var code = ExtractTvCode(pageUrl);
         var qualityOptions = IsHlsUrl(mediaUrl) ? BuildTvQualityOptions(has720P, has1080P) : null;
@@ -622,7 +634,9 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
             headers: effectiveHeaders,
             qualityId: request.QualityId,
             maxHeight: request.MaxHeight,
-            ffmpegBinary: ffmpegBinary,
+            // FFmpeg cannot rewrite /c/<token> segment URLs into /c + X-Chunk headers;
+            // disable FFmpeg HLS fallback for chunk-header streams so real segment errors surface directly.
+            ffmpegBinary: useChunkHeader ? null : ffmpegBinary,
             progressStart: 10.0,
             progressEnd: 92.0,
             createSegmentRequest: segmentRequestFactory,
@@ -1458,9 +1472,17 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         if (string.IsNullOrWhiteSpace(text))
             return null;
 
-        text = Regex.Replace(text, @"\s+Find it here on JustTheGays.*$", string.Empty, RegexOptions.IgnoreCase);
-        text = Regex.Replace(text, @"^Get off while streaming .*? in the (?:steamy|erotic|hot|sexy|wild|insane|horny|sensual|naughty|mind-blowing) new video [""“].*?[""”]\.?\s*", string.Empty, RegexOptions.IgnoreCase);
-        text = Regex.Replace(text, @"(?:^|\s+)This video has plenty of (?:amazing|exciting|mind-blowing|wild|insane|hot|unbelievable|raw|intense|steamy) .*? action that will .*?\.(?:\s+|$)", " ", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"(?:^|\s+)Find it here on JustTheGays.*$", string.Empty, RegexOptions.IgnoreCase);
+        text = Regex.Replace(
+            text,
+            @"^(?:Get off while streaming|Make a mess while watching|Watch(?:\s+now\s+100%\s+free)?|Prepare to (?:blow a huge load while watching|enjoy watching)|Get hot and horny as you watch|Enjoy streaming|Stream)\s+.+?\s+in the [a-z-]+ new video [""“].*?[""”]\.?\s*",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+        text = Regex.Replace(
+            text,
+            @"(?:^|\s+)This video has plenty of [a-z-]+ .*? action that will .*?\.(?:\s+|$)",
+            " ",
+            RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\s*Stream '.*?' and more hot .*?$", string.Empty, RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\s*Watch all \d+ .*? videos streaming .*?$", string.Empty, RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\s*All \d+ .*? scenes stream free .*?$", string.Empty, RegexOptions.IgnoreCase);
@@ -1539,6 +1561,18 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
     internal sealed record PlaybackSource(string Src, bool UseChunkHeader);
 
+    private static readonly IReadOnlyDictionary<string, string> BrowserCorsJsonHeaders = new Dictionary<string, string>
+    {
+        ["Accept"] = "application/json",
+        ["Origin"] = "https://justthegays.tv",
+        ["sec-ch-ua"] = "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+        ["sec-ch-ua-mobile"] = "?0",
+        ["sec-ch-ua-platform"] = "\"macOS\"",
+        ["sec-fetch-dest"] = "empty",
+        ["sec-fetch-mode"] = "cors",
+        ["sec-fetch-site"] = "same-origin"
+    };
+
     private static async Task<PlaybackSource?> TryResolvePlaybackSourceAsync(
         HttpClient client,
         string videoId,
@@ -1546,6 +1580,10 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
         CancellationToken ct)
     {
         var payload = JsonSerializer.Serialize(new { videoId, native = true });
+        var headers = new Dictionary<string, string>(BrowserCorsJsonHeaders, StringComparer.OrdinalIgnoreCase)
+        {
+            ["Referer"] = refererUrl
+        };
 
         for (var attempt = 1; attempt <= 2; attempt++)
         {
@@ -1553,40 +1591,24 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
 
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Post, PlaybackApiUrl)
-                {
-                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
-                };
-                request.Headers.UserAgent.TryParseAdd(DownloaderUtilities.DefaultUserAgent);
-                request.Headers.AcceptLanguage.TryParseAdd("en-US,en;q=0.9");
-                request.Headers.TryAddWithoutValidation("Accept", "application/json");
-                request.Headers.TryAddWithoutValidation("Origin", "https://justthegays.tv");
-                request.Headers.TryAddWithoutValidation("Referer", refererUrl);
+                var (statusCode, json) = await SiteRequestGate.PostJsonAsync(
+                    client,
+                    PlaybackApiUrl,
+                    payload,
+                    SiteRequestInterval,
+                    ct,
+                    headers);
 
-                using var response = await client.SendAsync(request, ct);
-
-                if (response.StatusCode == HttpStatusCode.TooManyRequests)
-                {
-                    if (attempt == 1)
-                    {
-                        var retryAfter = response.Headers.RetryAfter?.Delta?.TotalSeconds ?? 2.0;
-                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(retryAfter, 8.0)), ct);
-                        continue;
-                    }
-
-                    return null;
-                }
-
-                if ((int)response.StatusCode is >= 500 and <= 504 && attempt == 1)
+                var code = (int)statusCode;
+                if (code is >= 500 and <= 504 && attempt == 1)
                 {
                     await Task.Delay(600, ct);
                     continue;
                 }
 
-                if (!response.IsSuccessStatusCode)
+                if (code < 200 || code >= 300)
                     return null;
 
-                var json = await response.Content.ReadAsStringAsync(ct);
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
 
@@ -1600,6 +1622,10 @@ public sealed class JustTheGaysTvDownloaderExtension : CoveExtensionBase, IDownl
                 return new PlaybackSource(src, chunkHeader);
             }
             catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (SiteRateLimitedException)
             {
                 throw;
             }
