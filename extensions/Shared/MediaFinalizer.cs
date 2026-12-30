@@ -134,7 +134,7 @@ internal static class MediaFinalizer
                 if (run.ExitCode != 0 || !File.Exists(tempOutput) || new FileInfo(tempOutput).Length == 0)
                     return new MediaFinalizeResult(MediaFinalizeOutcome.LeftUnchanged, path, [], [.. plan.Warnings, "FFmpeg remux failed: " + Tail(run.StdErr)]);
 
-                var verifyProblem = await VerifyAsync(ffprobePath, tempOutput, probe, ct);
+                var verifyProblem = await VerifyAsync(ffprobePath, tempOutput, probe, plan, ct);
                 if (verifyProblem is not null)
                     return new MediaFinalizeResult(MediaFinalizeOutcome.LeftUnchanged, path, [], [.. plan.Warnings, "remuxed file failed verification (" + verifyProblem + "); kept the original"]);
 
@@ -176,7 +176,8 @@ internal static class MediaFinalizer
     internal static async Task<MediaProbe?> ProbeAsync(string ffprobePath, string path, CancellationToken ct)
     {
         var info = await RunAsync(ffprobePath,
-            ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path], ProbeTimeout, ct);
+            ["-v", "error", "-analyzeduration", "20000000", "-probesize", "20000000", "-print_format", "json", "-show_format", "-show_streams", path],
+            ProbeTimeout, ct);
         if (info.ExitCode != 0 || string.IsNullOrWhiteSpace(info.StdOut))
             return null;
 
@@ -205,14 +206,14 @@ internal static class MediaFinalizer
     {
         var window = "%+" + MediaOutputSpec.KeyframeProbeWindowSeconds.ToString(CultureInfo.InvariantCulture);
         var run = await RunAsync(ffprobePath,
-            ["-v", "error", "-select_streams", "v:0", "-read_intervals", window, "-show_entries", "packet=flags", "-of", "csv=p=0", path],
+            ["-v", "error", "-select_streams", "V:0", "-read_intervals", window, "-show_entries", "packet=flags", "-of", "csv=p=0", path],
             ProbeTimeout, ct);
         if (run.ExitCode != 0)
             return null;
         return run.StdOut.Split('\n').Count(line => line.Contains('K'));
     }
 
-    private static async Task<string?> VerifyAsync(string ffprobePath, string output, MediaProbe source, CancellationToken ct)
+    private static async Task<string?> VerifyAsync(string ffprobePath, string output, MediaProbe source, MediaFixPlan plan, CancellationToken ct)
     {
         var result = await ProbeAsync(ffprobePath, output, ct);
         if (result is null)
@@ -221,6 +222,8 @@ internal static class MediaFinalizer
             return "not MP4";
         if (result.MoovBeforeMdat != true)
             return "index not at the front";
+        if (result.AttachedPicCount > 0)
+            return "embedded cover art still present";
         if (result.PrimaryVideo is null
             || !string.Equals(Normalize(result.PrimaryVideo.CodecName), Normalize(source.PrimaryVideo?.CodecName), StringComparison.OrdinalIgnoreCase))
             return "video stream changed";
@@ -228,7 +231,9 @@ internal static class MediaFinalizer
             return $"audio tracks {source.AudioStreams.Count} -> {result.AudioStreams.Count}";
         if (source.DurationSeconds is { } before && result.DurationSeconds is { } after)
         {
-            var tolerance = Math.Max(1.0, before * 0.01);
+            var tolerance = plan.IsMpegTsInput
+                ? Math.Max(12.0, before * 0.25)
+                : Math.Max(1.0, before * 0.01);
             if (Math.Abs(before - after) > tolerance)
                 return $"duration {before:0.##}s -> {after:0.##}s";
         }

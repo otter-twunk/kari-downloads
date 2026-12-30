@@ -163,6 +163,66 @@ public sealed class MediaFinalizerFixtureTests : IDisposable
         Assert.True(ProbeFile(path).MoovBeforeMdat);
     }
 
+    [RequiresFfmpegFact("libx264")]
+    public async Task GbrColorSpace_IsFixedToBt709Losslessly()
+    {
+        var path = PathFor("gbr.mp4");
+        TestFfmpeg.Make([.. Source(), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-bsf:v", "h264_metadata=matrix_coefficients=0", "-c:a", "aac", "-shortest", "-movflags", "+faststart", path]);
+        Assert.Equal("gbr", ProbeFile(path).PrimaryVideo!.ColorSpace);
+
+        var result = await Finalize(path);
+
+        AssertOutcome(MediaFinalizeOutcome.Optimized, result);
+        Assert.Contains(result.Changes, c => c.Contains("GBR"));
+        var after = ProbeFile(path);
+        Assert.Equal("bt709", after.PrimaryVideo!.ColorSpace);
+        Assert.True(after.MoovBeforeMdat);
+    }
+
+    [RequiresFfmpegFact("libx264")]
+    public async Task LowSampleRateAac_IsNormalizedTo48kHz()
+    {
+        var path = PathFor("lowsr.mp4");
+        TestFfmpeg.Make([.. Source(), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "22050", "-shortest", "-movflags", "+faststart", path]);
+        Assert.Equal(22050, ProbeFile(path).AudioStreams.Single().SampleRate);
+        var videoBefore = VideoStreamHash(path);
+
+        var result = await Finalize(path);
+
+        AssertOutcome(MediaFinalizeOutcome.Optimized, result);
+        var after = ProbeFile(path);
+        Assert.Equal(48000, after.AudioStreams.Single().SampleRate);
+        Assert.Equal(videoBefore, VideoStreamHash(path));
+    }
+
+    [RequiresFfmpegFact("libx264")]
+    public async Task AttachedCoverArt_IsStrippedLosslessly()
+    {
+        var cover = PathFor("cover.jpg");
+        var path = PathFor("with-cover.mp4");
+        TestFfmpeg.Make(["-f", "lavfi", "-i", "color=c=blue:s=64x64:d=1", "-frames:v", "1", cover]);
+        TestFfmpeg.Make([.. Source(), "-i", cover,
+            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:v:0",
+            "-c:v:0", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a:0", "aac", "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic",
+            "-movflags", "+faststart", path]);
+        var before = ProbeFile(path);
+        Assert.NotNull(before.PrimaryVideo);
+        Assert.Equal(1, before.AttachedPicCount);
+        var videoBefore = VideoStreamHash(path);
+
+        var result = await Finalize(path);
+
+        AssertOutcome(MediaFinalizeOutcome.Optimized, result);
+        Assert.Contains(result.Changes, c => c.Contains("cover-art"));
+        var after = ProbeFile(path);
+        Assert.Equal(0, after.AttachedPicCount);
+        Assert.True(after.MoovBeforeMdat);
+        Assert.Equal(videoBefore, VideoStreamHash(path));
+    }
+
     [RequiresFfmpegFact]
     public async Task CorruptFile_IsLeftUnchanged()
     {

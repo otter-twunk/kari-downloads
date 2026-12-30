@@ -1,7 +1,7 @@
 {
   "id": "karinauts.downloaders.xcom",
   "name": "X / Twitter Downloader",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Thin forwarding adapter routing X/Twitter status URLs to the canonical x-archive companion service (/api/intake/batches), with optional local yt-dlp fallback.",
   "author": "Kari",
   "url": "https://github.com/otter-twunk/kari-downloads",

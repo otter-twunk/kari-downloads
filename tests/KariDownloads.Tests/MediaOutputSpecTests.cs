@@ -70,13 +70,77 @@ public sealed class MediaOutputSpecTests
 
     [Theory]
     [InlineData("mpegts", "clip.ts")]
+    [InlineData("mpegts", "clip.mp4")]
     [InlineData("matroska,webm", "clip.mkv")]
     [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "clip.mov")]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "clip.m4v")]
     public void Plan_NonMp4ContainerOrExtension_Remuxes(string format, string file)
     {
         var plan = MediaOutputSpec.Plan(Probe(format: format, moov: null), file);
         Assert.True(plan.NeedsRemux);
         Assert.Contains(plan.Changes, c => c.Contains("container to MP4"));
+    }
+
+    [Fact]
+    public void Plan_H264GbrColorSpace_AddsBt709MetadataFilter()
+    {
+        var probe = Probe(video: new MediaStreamInfo(0, "h264", "avc1", "yuv420p", ColorSpace: "gbr"));
+        var plan = MediaOutputSpec.Plan(probe, "clip.mp4");
+        Assert.True(plan.NeedsRemux);
+        Assert.Equal("h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1", plan.VideoBitstreamFilter);
+        var args = string.Join(' ', MediaOutputSpec.BuildRemuxArguments("in.mp4", "out.mp4", probe, plan));
+        Assert.Contains("-bsf:v h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1", args);
+        Assert.DoesNotContain("-c:v", args);
+    }
+
+    [Fact]
+    public void Plan_4kH264LevelBelow50_BumpsLevelTo51()
+    {
+        var probe = Probe(video: new MediaStreamInfo(0, "h264", "avc1", "yuv420p", Level: 40, Width: 3840, Height: 2160));
+        var plan = MediaOutputSpec.Plan(probe, "clip.mp4");
+        Assert.True(plan.NeedsRemux);
+        Assert.Equal("h264_metadata=level=5.1", plan.VideoBitstreamFilter);
+        var args = string.Join(' ', MediaOutputSpec.BuildRemuxArguments("in.mp4", "out.mp4", probe, plan));
+        Assert.Contains("-bsf:v h264_metadata=level=5.1", args);
+    }
+
+    [Fact]
+    public void Plan_AttachedCoverArt_TriggersRemuxToStrip()
+    {
+        var probe = new MediaProbe("mov,mp4,m4a,3gp,3g2,mj2", 120, H264(), [Aac(1)], true, 30, AttachedPicCount: 1);
+        var plan = MediaOutputSpec.Plan(probe, "clip.mp4");
+        Assert.True(plan.NeedsRemux);
+        Assert.Contains(plan.Changes, c => c.Contains("cover-art"));
+    }
+
+    [Fact]
+    public void Plan_SpoofedMpegTsMp4_AddsHardeningAndAdtsToAsc()
+    {
+        var probe = Probe(format: "mpegts", moov: null);
+        var plan = MediaOutputSpec.Plan(probe, "spoofed.mp4");
+        Assert.True(plan.NeedsRemux);
+        Assert.True(plan.IsMpegTsInput);
+        var args = string.Join(' ', MediaOutputSpec.BuildRemuxArguments("spoofed.mp4", "out.mp4", probe, plan));
+        Assert.Contains("-probesize 50M -analyzeduration 30M -ss 0 -fflags +genpts+discardcorrupt -i spoofed.mp4", args);
+        Assert.Contains("-bsf:a:0 aac_adtstoasc", args);
+    }
+
+    [Theory]
+    [InlineData("HE-AAC", 2, 44100)]
+    [InlineData("LC", 2, 22050)]
+    [InlineData("LC", 8, 48000)]
+    public void Plan_NonStandardAacLayout_TranscodesAudio(string profile, int channels, int sampleRate)
+    {
+        var probe = Probe(audio: [new MediaStreamInfo(1, "aac", "mp4a", null, Profile: profile, Channels: channels, SampleRate: sampleRate)]);
+        var plan = MediaOutputSpec.Plan(probe, "clip.mp4");
+        Assert.True(plan.NeedsRemux);
+        Assert.Equal([0], plan.TranscodeAudioIndexes);
+        var args = string.Join(' ', MediaOutputSpec.BuildRemuxArguments("in.mp4", "out.mp4", probe, plan));
+        Assert.Contains("-c:a:0 aac", args);
+        if (sampleRate is not (44100 or 48000))
+            Assert.Contains("-ar:a:0 48000", args);
+        if (channels is < 1 or > 6)
+            Assert.Contains("-ac:a:0 2", args);
     }
 
     [Fact]
@@ -172,6 +236,7 @@ public sealed class MediaOutputSpecTests
         Assert.Equal(12.345, probe.DurationSeconds!.Value, 3);
         Assert.Equal(1, probe.PrimaryVideo!.Index);
         Assert.Null(probe.PrimaryVideo.CodecTag);
+        Assert.Equal(1, probe.AttachedPicCount);
         Assert.Single(probe.AudioStreams);
         Assert.Equal(4, probe.KeyframesInWindow);
     }

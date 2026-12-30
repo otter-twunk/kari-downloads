@@ -13,11 +13,11 @@ cove-apple-playback's `MediaClassifier`, so a file that passes here is "Tier 0" 
 
 | Property | Target | When a download does not match |
 |---|---|---|
-| Container | MP4 (`.mp4`/`.m4v`) | Remux TS / MKV / MOV / WebM / FLV into MP4, stream copy |
+| Container | MP4 (`.mp4`) | Remux TS / MKV / MOV / M4V / WebM / FLV (and spoofed MPEG-TS-in-MP4) into faststart MP4 via stream copy |
 | Index (`moov`) | Before the media data (`+faststart`) | Remux |
-| Video | H.264 8-bit 4:2:0, or HEVC 8/10-bit 4:2:0 tagged `hvc1` | `hev1` is retagged `hvc1`. Any other codec, bit depth or chroma (VP9, AV1, MPEG-4, 4:4:4, 10-bit H.264) is **left unchanged** with a warning; Cove's HLS transcode handles playback |
-| Audio | AAC, or no audio | Non-AAC tracks are converted to AAC 192k; AAC tracks are copied |
-| Subtitles / data streams | Not carried | Dropped by the remux |
+| Video | H.264 8-bit 4:2:0 (BT.709 / non-`gbr`, level >= 5.0 at 4K), or HEVC 8/10-bit 4:2:0 tagged `hvc1` | `hev1` is retagged `hvc1`; invalid `gbr` matrix and under-leveled 4K H.264 are fixed losslessly via `h264_metadata`. Any other codec, bit depth or chroma (VP9, AV1, MPEG-4, 4:4:4, 10-bit H.264) is **left unchanged** with a warning; Cove's HLS transcode handles playback |
+| Audio | Standard AAC-LC (44.1/48 kHz, 1–6 ch), or no audio | Non-AAC, HE-AAC, or non-standard sample rate/channel count tracks are converted to AAC-LC 192k (48 kHz / stereo normalized as needed); conformant AAC tracks are copied |
+| Subtitles / data / cover art | Not carried | Dropped by the remux (including `attached_pic` streams that break browser/Safari MSE/AVPlayer) |
 | Integrity | Probes cleanly; more than one keyframe in the first 60 s of a file of 30 s or longer | Warning only (a single-keyframe file breaks seeking and Cove preview generation, and fixing it needs a re-encode) |
 
 Guarantees:
